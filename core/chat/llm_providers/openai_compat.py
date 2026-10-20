@@ -598,6 +598,25 @@ class OpenAICompatProvider(BaseProvider):
         #  reliably worked. Thinking-disable now goes through _inject_thinking_control
         #  via extra_body, which is the mechanism Qwen/vLLM actually honor.)
         return clean
+
+    def _ensure_user_message(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Some local models (gpt-oss, LM Studio) reject requests where the
+        message history contains no user-role text (e.g. a turn that was
+        entirely tool-calls and tool-results). Inject a minimal user
+        message so the request is accepted. No-op if one already exists."""
+        has_user = any(
+            m.get('role') == 'user' and (m.get('content') or '').strip()
+            for m in messages
+        )
+        if has_user:
+            return messages
+        logger.info("[OPENAI-COMPAT] No user message in history - injecting placeholder")
+        placeholder = {'role': 'user', 'content': 'continue'}
+        for i, m in enumerate(messages):
+            if m.get('role') in ('assistant', 'tool'):
+                return messages[:i] + [placeholder] + messages[i:]
+        return [placeholder] + messages
+
     
     def chat_completion(
         self,
@@ -639,6 +658,7 @@ class OpenAICompatProvider(BaseProvider):
 
         # Sanitize messages - only keep fields the OpenAI API understands
         clean_messages = self._sanitize_messages(messages)
+        clean_messages = self._ensure_user_message(clean_messages)
         
         logger.debug(f"[OPENAI-COMPAT] Non-streaming: {len(clean_messages)} messages to {self.model}")
         
@@ -748,6 +768,7 @@ class OpenAICompatProvider(BaseProvider):
         
         # Sanitize messages - only keep fields the OpenAI API understands
         clean_messages = self._sanitize_messages(messages)
+        clean_messages = self._ensure_user_message(clean_messages)
         
         # DEBUG: Log message structure (reduced verbosity)
         logger.info(f"[OPENAI-COMPAT] Sending {len(clean_messages)} messages to {self.base_url} model={self.model}")
