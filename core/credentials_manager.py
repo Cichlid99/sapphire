@@ -17,6 +17,7 @@ import hashlib
 import base64
 import getpass
 import logging
+import re
 import socket
 import threading
 from pathlib import Path
@@ -72,6 +73,7 @@ DEFAULT_CREDENTIALS = {
     "github_accounts": {},
     "twilio_accounts": {},
     "discord_accounts": {},
+    "plugin_accounts": {},
     "ssh": {
         "servers": []
     },
@@ -107,6 +109,8 @@ def _get_env_var_for_provider(provider: str) -> str:
 class CredentialsManager:
     """Manages credentials stored outside project directory."""
 
+    corrupt_error = None     # why the file can't be read; while set, every save is refused
+
     def __init__(self):
         self._credentials = None
         self._scramble_key = None
@@ -119,25 +123,42 @@ class CredentialsManager:
         
         if CREDENTIALS_FILE.exists():
             try:
-                with open(CREDENTIALS_FILE, 'r', encoding='utf-8') as f:
-                    self._credentials = json.load(f)
-                # Ensure all expected keys exist
-                self._ensure_schema()
-                logger.info(f"Loaded credentials from {CREDENTIALS_FILE}")
+                # utf-8-sig: a BOM from a Notepad edit must not make every key unreadable
+                with open(CREDENTIALS_FILE, 'r', encoding='utf-8-sig') as f:
+                    loaded = json.load(f)
+                if not isinstance(loaded, dict):
+                    raise ValueError("the file is not a JSON object")
             except Exception as e:
-                logger.critical(f"Credentials file corrupted: {e}")
-                # Back up corrupt file before resetting (timestamped to preserve history)
+                # Never written over: the file is the person's keys. She keeps
+                # what was loaded before (a reload), or runs with none (boot),
+                # and refuses every save until it is fixed or start_fresh().
+                logger.critical(f"Credentials file can't be read: {e}")
+                backup = ''
                 try:
                     from datetime import datetime
                     import shutil
                     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
                     backup = CREDENTIALS_FILE.with_suffix(f'.json.corrupt.{timestamp}')
                     shutil.copy2(CREDENTIALS_FILE, backup)
-                    logger.critical(f"Corrupt credentials backed up to {backup}")
+                    logger.critical(f"Unreadable credentials copied to {backup}")
                 except Exception as backup_err:
-                    logger.error(f"Could not back up corrupt credentials: {backup_err}")
-                self._credentials = self._deep_copy(DEFAULT_CREDENTIALS)
-                self._save()
+                    logger.error(f"Could not copy the unreadable credentials: {backup_err}")
+                kept = self._credentials is not None
+                if not kept:
+                    self._credentials = self._deep_copy(DEFAULT_CREDENTIALS)
+                self.corrupt_error = (
+                    f"Your saved keys and passwords ({CREDENTIALS_FILE}) can't be read ({e}). Sapphire is "
+                    + ("keeping the ones she already had" if kept else "running without them")
+                    + " and won't save over the file. Fix the file and restart, or start fresh"
+                    + (f" (a copy is kept at {backup})." if backup else "."))
+                return
+            self._credentials = loaded
+            self.corrupt_error = None
+            try:
+                self._ensure_schema()      # fills what a newer version expects
+            except Exception as e:
+                logger.error(f"Credentials loaded, but the schema pass failed (file left as it is): {e}")
+            logger.info(f"Loaded credentials from {CREDENTIALS_FILE}")
         else:
             logger.info(f"Credentials file does not exist, creating with defaults")
             self._credentials = self._deep_copy(DEFAULT_CREDENTIALS)
@@ -145,6 +166,16 @@ class CredentialsManager:
             if not self._save():
                 logger.warning("Could not save initial credentials file - will operate in memory only")
     
+    def start_fresh(self) -> str:
+        """The repair for an unreadable file: begin again with no saved keys.
+        The unreadable file was already copied aside by _load()."""
+        with self._lock:
+            self.corrupt_error = None
+            self._credentials = self._deep_copy(DEFAULT_CREDENTIALS)
+            if not self._save():
+                raise RuntimeError("could not write a fresh credentials file")
+        return "Started fresh. Your old file is kept beside it as credentials.json.corrupt.<date>."
+
     def _deep_copy(self, d: dict) -> dict:
         """Deep copy a nested dict."""
         return json.loads(json.dumps(d))
@@ -416,6 +447,9 @@ class CredentialsManager:
         Uses atomic write (temp + rename) to prevent corruption on crash.
         Thread-safe: acquires _lock to serialize all mutation+save cycles."""
         with self._lock:
+            if self.corrupt_error:
+                logger.error("[CREDENTIALS] save refused: the credentials file is unreadable - fix it or start fresh")
+                return False
             try:
                 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -595,6 +629,14 @@ class CredentialsManager:
                 "Credential is encrypted but cannot be decrypted "
                 "(salt file may be missing or rotated)"
             ) from e
+
+    def scramble(self, value: str) -> str:
+        """Public door to the machine-bound scramble (core/devices/secret_store)."""
+        return self._scramble(value)
+
+    def unscramble_strict(self, value: str) -> str:
+        """Public door to the strict decrypt - raises DecryptionError."""
+        return self._unscramble_strict(value)
 
     # =========================================================================
     # LLM API Keys
@@ -1018,6 +1060,130 @@ class CredentialsManager:
         accounts = self._credentials.get('discord_accounts', {})
         return [{'name': name, 'bot_name': acct.get('bot_name', ''), 'bot_id': acct.get('bot_id', ''),
                  'created_at': acct.get('created_at', 0.0)} for name, acct in sorted(accounts.items())]
+
+    # ── Plugin accounts (2026-11-02): ONE encrypted account store for every plugin ──
+    # plugin_accounts[plugin][name] = {'fields': {plain}, 'secrets': {k: 'enc:..'}, 'created_at': t}
+    # A new plugin with accounts uses this instead of a hand-written section above
+    # (social is the first). Plugin state (user/plugin_state) is plaintext and inside
+    # backups; this file is neither. Names may hold '/' so "profile/connection" works.
+
+    _PLUGIN_ACCT_RE = re.compile(r'[a-z0-9][a-z0-9_./-]{0,80}$')
+
+    def _plugin_acct_ok(self, plugin: str, name: str = None) -> bool:
+        if not self._PLUGIN_ACCT_RE.fullmatch(str(plugin or '')):
+            logger.warning(f"plugin account: bad plugin name {plugin!r}")
+            return False
+        if name is not None and not self._PLUGIN_ACCT_RE.fullmatch(str(name or '')):
+            logger.warning(f"plugin account: bad account name {name!r}")
+            return False
+        return True
+
+    def get_plugin_account(self, plugin: str, name: str) -> dict:
+        """One account with its secrets in the clear: {'name', 'fields', 'secrets',
+        'created_at'}; {} when unknown. A secret this machine cannot unscramble
+        comes back as '' (the warning names it) - the caller sees 'not set'."""
+        if not self._plugin_acct_ok(plugin, name):
+            return {}
+        acct = self._credentials.get('plugin_accounts', {}).get(plugin, {}).get(name)
+        if not acct:
+            return {}
+        secrets = {}
+        for k, v in (acct.get('secrets') or {}).items():
+            try:
+                secrets[k] = self._unscramble_strict(v) if v else ''
+            except DecryptionError:
+                logger.warning(f"plugin account {plugin}/{name}: secret '{k}' cannot be read on this machine")
+                secrets[k] = ''
+        return {'name': name, 'fields': dict(acct.get('fields') or {}),
+                'secrets': secrets, 'created_at': acct.get('created_at', 0.0)}
+
+    def set_plugin_account(self, plugin: str, name: str, fields: dict = None,
+                           secrets: dict = None) -> bool:
+        """Create or update one account. `fields` (plain) merge over the stored
+        ones; `secrets` merge too: a str replaces, '' clears, None keeps.
+        Secrets are scrambled before save; created_at is set once."""
+        import time as _time
+        if not self._plugin_acct_ok(plugin, name):
+            return False
+        if fields is not None and not isinstance(fields, dict):
+            return False
+        if secrets is not None and not isinstance(secrets, dict):
+            return False
+        with self._lock:
+            try:
+                table = self._credentials.setdefault('plugin_accounts', {}).setdefault(plugin, {})
+                acct = dict(table.get(name) or {})
+                acct['fields'] = dict(acct.get('fields') or {})
+                acct['secrets'] = dict(acct.get('secrets') or {})
+                for k, v in (fields or {}).items():
+                    if v is None:
+                        acct['fields'].pop(k, None)
+                    else:
+                        acct['fields'][str(k)] = v
+                for k, v in (secrets or {}).items():
+                    if v is None:
+                        continue
+                    if v == '':
+                        acct['secrets'].pop(k, None)
+                    else:
+                        acct['secrets'][str(k)] = self._scramble(str(v))
+                json.dumps(acct['fields'])              # JSON-safe or refused
+                if not acct.get('created_at'):
+                    acct['created_at'] = _time.time()
+                table[name] = acct
+                if not self._save():
+                    logger.error(f"Failed to persist plugin account {plugin}/{name}")
+                    return False
+                logger.info(f"Set plugin account {plugin}/{name}")
+                return True
+            except Exception as e:
+                logger.error(f"Failed to set plugin account {plugin}/{name}: {e}")
+                return False
+
+    def delete_plugin_account(self, plugin: str, name: str) -> bool:
+        if not self._plugin_acct_ok(plugin, name):
+            return False
+        with self._lock:
+            table = self._credentials.get('plugin_accounts', {}).get(plugin, {})
+            if name not in table:
+                return False
+            del table[name]
+            if not self._save():
+                logger.error(f"Failed to persist deletion of plugin account {plugin}/{name}")
+                return False
+            logger.info(f"Deleted plugin account {plugin}/{name}")
+            return True
+
+    def rename_plugin_account(self, plugin: str, old: str, new: str) -> bool:
+        """Move an account to a new name. Never overwrites."""
+        if not self._plugin_acct_ok(plugin, old) or not self._plugin_acct_ok(plugin, new):
+            return False
+        with self._lock:
+            table = self._credentials.get('plugin_accounts', {}).get(plugin, {})
+            if old == new or old not in table:
+                return old == new and old in table
+            if new in table:
+                return False
+            table[new] = table.pop(old)
+            if self._save():
+                return True
+            table[old] = table.pop(new)
+            return False
+
+    def list_plugin_accounts(self, plugin: str) -> list:
+        """Every account of a plugin, no secret values: [{'name', 'fields',
+        'secrets': [names set], 'created_at'}], sorted by name."""
+        if not self._plugin_acct_ok(plugin):
+            return []
+        table = self._credentials.get('plugin_accounts', {}).get(plugin, {})
+        return [{'name': n, 'fields': dict(a.get('fields') or {}),
+                 'secrets': sorted((a.get('secrets') or {}).keys()),
+                 'created_at': a.get('created_at', 0.0)} for n, a in sorted(table.items())]
+
+    def has_plugin_account(self, plugin: str, name: str) -> bool:
+        if not self._plugin_acct_ok(plugin, name):
+            return False
+        return name in self._credentials.get('plugin_accounts', {}).get(plugin, {})
 
     def list_twilio_accounts(self) -> list:
         """List Twilio accounts (no secrets) — for the account dropdown + UI."""
@@ -1453,7 +1619,8 @@ class CredentialsManager:
             "email": {
                 "has_credentials": self.has_email_account('default'),
                 "accounts": len(self._credentials.get('email_accounts', {}))
-            }
+            },
+            "plugins": {p: len(t) for p, t in self._credentials.get('plugin_accounts', {}).items()}
         }
         
         for provider in self._credentials.get('llm', {}):

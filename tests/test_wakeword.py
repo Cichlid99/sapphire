@@ -175,6 +175,21 @@ class TestResolveModelPath:
         result = find_custom_model('hey_custom')
         assert result == str(model_file)
     
+    def test_user_file_wins_over_core_and_builtin_names(self, tmp_path, monkeypatch):
+        """A trained model installed under a shipped name (hey_sapphire, or a built-in like alexa) is the one that listens."""
+        import core.wakeword as ww
+        user_dir = tmp_path / 'user' / 'wakeword' / 'models'
+        user_dir.mkdir(parents=True)
+        monkeypatch.setattr(ww, 'USER_MODELS_DIR', user_dir)
+        core_name = next((f.stem for f in ww.CORE_MODELS_DIR.glob('*.onnx')), None) if ww.CORE_MODELS_DIR.exists() else None
+        for name in [n for n in (core_name, ww.BUILTIN_MODELS[0]) if n]:
+            before = ww.resolve_model_path(name)
+            mine = user_dir / f'{name}.onnx'
+            mine.touch()
+            assert ww.resolve_model_path(name) == str(mine), f'{name}: user file should win (was {before})'
+            mine.unlink()
+            assert ww.resolve_model_path(name) == before
+
     def test_prefers_onnx_over_tflite(self, tmp_path):
         """When both .onnx and .tflite exist, should prefer .onnx."""
         models_dir = tmp_path / 'user' / 'wakeword' / 'models'
@@ -251,3 +266,20 @@ class TestIntegration:
             path = resolve_model_path(model_name)
             assert path is not None
             assert len(path) > 0
+
+def test_wake_word_while_she_speaks_stops_her_and_records_nothing():
+    """Krem 2026-11-12: the wake word during her speech is the stop button."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from core.wakeword.wake_detector import WakeWordDetector
+
+    det = WakeWordDetector.__new__(WakeWordDetector)
+    tts = SimpleNamespace(_is_playing=True, stop=MagicMock())
+    chat = MagicMock()
+    chat.session_manager.get_active_chat_name.return_value = 'main'
+    det.system = SimpleNamespace(tts=tts, llm_chat=chat, _conversation_manager=None)
+    assert det._stop_her_voice() is True
+    tts.stop.assert_called_once()
+    chat.stop_tts_streams.assert_called_once()
+    tts._is_playing = False
+    assert det._stop_her_voice() is False          # quiet: the wake word is a wake word

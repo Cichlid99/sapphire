@@ -6,8 +6,10 @@
 # chat() below is a blocking CONSUMER of that pipeline, not a second one.
 # (Until the 2026-08-17 "Million Dollar Bug Hunt" merge this file carried a
 # parallel ~470-line blocking engine that drifted from streaming for a year.)
+import base64
 import logging
 import re
+import time
 from typing import Dict, Any, Optional, List
 
 import config
@@ -18,6 +20,10 @@ from .chat_streaming import StreamingChat
 from .chat_tool_calling import ToolCallingEngine
 
 logger = logging.getLogger(__name__)
+
+# Stop -> Send: the new turn waits for the stopped one's writes this long at
+# most (tools have no timeout of their own; one that hangs must not lock the chat).
+CANCEL_GRACE_S = 15.0
 
 
 def _detect_image_media_type(b64_data: str) -> str:
@@ -72,7 +78,7 @@ def _inject_tool_images(messages, tool_images, provider=None):
     supports = bool(provider and getattr(provider, 'supports_images', False))
     if not supports:
         messages.append({
-            "role": "user",
+            "role": "user", "_inject": True,
             "content": f"[Tool returned {len(tool_images)} image(s), saved and shown to the user. "
                        f"The current model does not support image inputs, so the image "
                        f"contents are not available for analysis this turn.]"
@@ -83,11 +89,14 @@ def _inject_tool_images(messages, tool_images, provider=None):
     # Self-labeling, non-imperative framing that carries the brake into the
     # highest-authority/most-recent message (where the model actually listens),
     # instead of leaving it stranded in the distrusted tool result.
+    # "You are seeing them" (2026-10-27): the old line said only "already shown
+    # to the user", and a vision model read that as "not for you" - Sapphire,
+    # handed her own browser screenshot, told the user she can't see images.
     note = (
-        "[These image(s) are the result of the tool call you just made and have "
-        "already been shown to the user. This is NOT a message from the user. No "
-        "further action is needed; do not call the tool again unless the user asks "
-        "for a change. Continue your reply.]"
+        "[The image(s) below came back from the tool call you just made. You are "
+        "seeing them now, and they have also been shown to the user. This is NOT a "
+        "message from the user. Use what you see; do not call the tool again unless "
+        "the user asks for a change. Continue your reply.]"
     )
     content = [{"type": "text", "text": note}]
     for img in tool_images:
@@ -98,7 +107,7 @@ def _inject_tool_images(messages, tool_images, provider=None):
             "data": data,
             "media_type": media_type,
         })
-    messages.append({"role": "user", "content": content})
+    messages.append({"role": "user", "content": content, "_inject": True})   # the app's row, not a turn (core/chat/budget.py)
     logger.info(f"[TOOL] Injected {len(tool_images)} tool image(s) into conversation")
 
 
@@ -110,84 +119,18 @@ class ChatBusy(Exception):
         super().__init__(f"chat '{chat_name}' already has a live turn")
 
 
-def friendly_llm_error(e):
-    """Convert LLM provider exceptions to user-friendly messages. Returns None if unrecognized."""
-    error_str = str(e).lower()
-    type_name = type(e).__name__
-
-    # Privacy/private chat blocks — pass through the specific message
-    if isinstance(e, ConnectionError) and ('privacy' in error_str or 'private' in error_str):
-        return str(e)
-
-    # Connection errors — detect local providers like LM Studio
-    if isinstance(e, ConnectionError) or 'ConnectError' in type_name or 'connection' in error_str:
-        if 'no llm' in error_str or 'no providers' in error_str:
-            return "No LLM providers are configured or available. Go to Settings to add an API key and enable a provider."
-        if any(h in error_str for h in ('127.0.0.1', 'localhost', '0.0.0.0')):
-            return "Can't reach LM Studio — open LM Studio, load a model, and enable its local server."
-        return "Lost connection to the LLM server. Check that the service is running."
-
-    status = getattr(e, 'status_code', None)
-    if not status:
-        return None
-
-    # Context size exceeded — catch before status code checks (some providers raise without HTTP status)
-    if any(k in error_str for k in ('context size', 'context length', 'context_length', 'maximum context', 'token limit')):
-        return "Context limit exceeded — conversation is too long for this model. Lower CONTEXT_LIMIT in Settings or start a new chat."
-
-    if status == 400:
-        if 'model' in error_str and any(k in error_str for k in ('not found', 'not loaded', 'does not exist')):
-            return "Model not found or not loaded. If using LM Studio, make sure a model is loaded and running."
-        if any(k in error_str for k in ('image', 'vision', 'multimodal', 'content_type')):
-            return "This model doesn't support images. Load a vision model to use image attachments."
-        if 'invalid tool call' in error_str or 'tool call arguments' in error_str:
-            return "This provider rejected a tool call in your chat history (strict tool-call validation). Try starting a new chat, or switch to a more lenient provider (OpenAI, Fireworks)."
-        if 'tool' in error_str and any(k in error_str for k in ('not support', "doesn't support", 'unsupported')):
-            return "This model doesn't support tool calls. Switch to a tool-capable model or disable your toolset."
-        return f"LLM request rejected (400). {str(e)[:200]}"
-
-    if status == 401:
-        return "API key is invalid or missing. Check your API key in Settings."
-
-    if status == 403:
-        return "Access denied. Your API key may not have permission for this model or resource."
-
-    if status == 404:
-        if 'model' in error_str:
-            return "Model not found. Check that the model name is correct in Settings."
-        return f"LLM endpoint not found (404). Check your API URL in Settings."
-
-    if status in (402, 429) and any(k in error_str for k in ('billing', 'quota', 'credit', 'insufficient', 'budget', 'exceeded')):
-        return "Account billing limit reached — out of credits or over budget. Check your provider's billing page."
-
-    if status == 429:
-        return "Rate limited — too many requests. Wait 30-60 seconds before trying again."
-
-    if status == 529:
-        return "Claude's servers are at capacity (529). This is temporary — wait a minute and resend."
-
-    if status >= 500:
-        return f"Server error ({status}) from LLM provider. The service may be experiencing issues."
-
-    return None
+def friendly_llm_error(e, provider_key=None):
+    """Plain words for a provider failure of a known shape, else None (callers
+    that keep the raw text for an unknown one). The words: core/chat/llm_errors.py."""
+    from core.chat.llm_errors import explain
+    w = explain(e, provider_key)
+    return w['text'] if w['known'] else None
 
 
-def fallback_error_text(e):
-    """The doors' never-raise contract: map ANY exception to a spoken/shown
-    string. friendly_llm_error first; the legacy blocking-lane heuristics
-    (timeout/swarm/connection/json) as the catch-all tail."""
-    friendly = friendly_llm_error(e)
-    if friendly:
-        return friendly
-    if "timeout" in str(e).lower() or "APITimeoutError" in str(type(e).__name__):
-        return "I ran into a timeout while processing your request. Please try breaking it into smaller parts."
-    if "swarm" in str(e).lower() or (hasattr(e, '__module__') and 'httpx' in str(e.__module__)):
-        return f"Local swarm server connection failed. Error: {str(e)}"
-    if "connection" in str(e).lower() or "ConnectError" in str(type(e).__name__):
-        return "I lost connection to my processing engine. Please check if services are running."
-    if "json" in str(e).lower() or "JSON" in str(e):
-        return "I encountered a data formatting issue while processing your request."
-    return f"I encountered an unexpected technical issue. Error: {str(e)[:200]}"
+def fallback_error_text(e, provider_key=None):
+    """The doors' never-raise contract: ANY exception -> words to show or speak."""
+    from core.chat.llm_errors import explain
+    return explain(e, provider_key)['text']
 
 
 # Extension → language map for fenced code blocks
@@ -257,6 +200,19 @@ class LLMChat:
 
     # ── Per-request streaming state API ──
 
+    def queued_target(self, chat_name):
+        """begin_stream's chat argument for a turn that waited in the inbox for
+        `chat_name`: None (pointer-bound, today's path) while that chat is still
+        the active one, the name itself (pinned, A1) once the pointer has moved.
+        None for no chat. The web door gets the same rule from operator=True."""
+        if not chat_name:
+            return None
+        try:
+            active = self.session_manager.get_active_chat_name() or ''
+        except Exception:
+            active = ''
+        return None if chat_name == active else chat_name
+
     def begin_stream(self, chat_name=None, exclusive=False, operator=False):
         """Create a fresh StreamingChat, register it. Caller owns the ref.
 
@@ -275,11 +231,14 @@ class LLMChat:
         cancelled — a second turn on a busy chat interleaves its rows into
         the first turn's history (user message inside an open tool cycle,
         a final landing between tool_use and tool_result → provider 400s
-        on the next turn). Cancelled streams don't count: Stop→immediate-
-        Send sets cancel_flag before the new send arrives. Check + register
+        on the next turn). A cancelled stream counts until its writes are
+        done, CANCEL_GRACE_S at most (see _live). Check + register
         are one critical section so two simultaneous sends can't both pass.
         2026-08-29.
         """
+        if getattr(self, 'closing', False):
+            # shutting down: nothing new starts while the live turns drain (2026-10-16)
+            raise ChatBusy(chat_name or '')
         import secrets as _secrets
         stream = StreamingChat(self)
         stream.operator_lane = bool(operator)
@@ -305,15 +264,18 @@ class LLMChat:
                 mine = [self._streams_by_id[i]
                         for i in self._streams_by_chat.get(chat_name, set())
                         if i in self._streams_by_id]
-                live = [s for s in mine if not s.cancel_flag and not s.llm_done]
+                live = [s for s in mine if self._live(s)]
                 if live:
                     logger.info(f"begin_stream: refused — chat '{chat_name}' "
                                 f"has {len(live)} live stream(s)")
                     raise ChatBusy(chat_name)
                 # Web tails only: a phone/driver stream (explicit target_chat)
                 # draining on the chat the operator happens to be viewing is
-                # the CALLER's voice — never muted by a web send (E1#4).
-                tails = [s for s in mine if s.llm_done and not s.cancel_flag and not s.target_chat]
+                # the CALLER's voice — never muted by a web send (E1#4). A
+                # typed turn's own tail (operator_lane, pinned once the view
+                # moved) is the operator's voice: the next turn cuts it.
+                tails = [s for s in mine if s.llm_done and not s.cancel_flag
+                         and (not s.target_chat or getattr(s, 'operator_lane', False))]
             self._streams_by_id[sid] = stream
             self._streams_by_chat.setdefault(chat_name, set()).add(sid)
         stream.active_chat_name = chat_name
@@ -328,7 +290,9 @@ class LLMChat:
         return stream, sid, chat_name
 
     def end_stream(self, stream_id, chat_name):
-        """Unregister a stream. Idempotent."""
+        """Unregister a stream. Idempotent. When the chat's last stream goes,
+        the inbox is told the chat may be free (core/chat/inbox.py)."""
+        freed = False
         with self._streams_lock:
             self._streams_by_id.pop(stream_id, None)
             ids = self._streams_by_chat.get(chat_name)
@@ -336,6 +300,13 @@ class LLMChat:
                 ids.discard(stream_id)
                 if not ids:
                     self._streams_by_chat.pop(chat_name, None)
+                    freed = True
+        if freed and chat_name:
+            try:
+                from core.chat import inbox
+                inbox.kick(chat_name)
+            except Exception as e:
+                logger.debug(f"inbox kick for '{chat_name}' failed: {e}")
 
     def _target_stream_ids(self, chat_name, exclude_chats):
         """Shared targeting for cancel/stop: one chat's streams, or all streams
@@ -411,6 +382,32 @@ class LLMChat:
             ids = list(self._streams_by_chat.get(chat_name, set()))
             return [self._streams_by_id[i] for i in ids if i in self._streams_by_id]
 
+    @staticmethod
+    def _live(s):
+        """begin_stream(exclusive)'s one rule: a stream occupies its chat until
+        its LLM half is over. Past llm_done it is an audio tail - the row is
+        written, the next turn preempts it. A STOPPED stream still occupies it
+        until its writes are done (a tool mid-run finishes, then the finally
+        closes its cycle): a Send right after Stop used to land between its
+        tool call and its result (release hunt 2026-11-06). The inbox re-asks
+        every sweep, so the Send just waits its turn. A tool that won't return
+        holds the chat at most CANCEL_GRACE_S."""
+        if s.llm_done:
+            return False
+        if not s.cancel_flag:
+            return True
+        if getattr(s, 'writes_done', True):
+            return False
+        seen = s.__dict__.setdefault('_cancel_seen', time.monotonic())
+        return time.monotonic() - seen < CANCEL_GRACE_S
+
+    def chat_free(self, chat_name):
+        """Would begin_stream(exclusive) take `chat_name` right now? The inbox's
+        idle hint (core/chat/inbox.py) asks THIS, not the session counters,
+        which stay up through the audio tail - the line used to wait for her
+        voice to finish, not her words (Krem, 2026-10-08)."""
+        return not any(self._live(s) for s in self.streams_for_chat(chat_name))
+
     def live_turn(self, chat_name):
         """The server-owned Turn (core/chat/turn.py) still running on a chat,
         or None. A viewer that lost its feed reattaches through this."""
@@ -455,10 +452,13 @@ class LLMChat:
                     logger.info("[SPICE] Spice disabled — cleared and reassembled prompt")
             return False
 
-        if not prompts.is_assembled_mode():
-            return False
-
-        spice_turns = chat_settings.get('spice_turns', 3)
+        # Spice rides the ghost rail (or the system weave), not the assembled
+        # prompt, so it rotates in BOTH prompt modes. A monolith chat used to
+        # stop here: no spice, or one frozen from an earlier assembled chat.
+        try:
+            spice_turns = max(1, int(chat_settings.get('spice_turns', 3)))
+        except (TypeError, ValueError):
+            spice_turns = 3
         current_spice = prompts.get_current_spice()
 
         # Pick spice if: none set (just enabled) OR rotation interval hit
@@ -466,9 +466,10 @@ class LLMChat:
             logger.info(f"[SPICE] SPICE REFRESH at turn {turn_count} (had_spice={bool(current_spice)})")
             try:
                 spice_result = prompts.set_random_spice()
-                prompt_data = prompts.get_current_prompt()
-                content = prompt_data['content'] if isinstance(prompt_data, dict) else str(prompt_data)
-                self.set_system_prompt(content)
+                if prompts.is_assembled_mode():
+                    prompt_data = prompts.get_current_prompt()
+                    content = prompt_data['content'] if isinstance(prompt_data, dict) else str(prompt_data)
+                    self.set_system_prompt(content)
                 logger.info(f"[SPICE] Spice refresh completed: {spice_result}")
                 return True
             except Exception as e:
@@ -583,11 +584,20 @@ class LLMChat:
             # it instead of continuing (the old flow re-sent the user text).
             messages = [
                 {"role": "system", "content": system_prompt},
-                *self.session_manager.get_messages_for_llm(count_tokens(system_prompt)),
+                *self.session_manager.get_messages_for_llm(context_limit=0),     # fit at send time (budget.py)
             ]
             if dynamic_context:
                 messages.insert(1, {"role": "system", "content": dynamic_context, "_dynamic": True})
             return messages
+
+        # A UI marker in the turn's own text (a plugin's turn that hands the
+        # user a player - FILES, GALLERY, ASK, <<IMG>>: core/ui_markers.py) is
+        # the browser's, not hers. History keeps it; this turn's wire copy
+        # drops it, as replay does - the ONE list, here too (seam scout, 2026-10-07).
+        if user_input:
+            from core.ui_markers import has_marker, UI_MARKER_RE
+            if has_marker(user_input):
+                user_input = UI_MARKER_RE.sub('', user_input).strip()
 
         # Receipts for pasted images (the store's img: handles) ride the wire
         # text too, so she can hand THIS turn's image to any image tool.
@@ -603,21 +613,29 @@ class LLMChat:
                 parts.append(f"```{lang}\n# {f['filename']}\n{f['text']}\n```")
             user_input = "\n\n".join(parts)
 
-        # Reserve space for system prompt + current user message in context budget
-        reserved_tokens = count_tokens(system_prompt) + count_tokens(user_input)
-        history_messages = self.session_manager.get_messages_for_llm(reserved_tokens)
+        # Whole history: chat_streaming fits what is really sent, at send time,
+        # against the real window and room for the reply (core/chat/budget.py)
+        history_messages = self.session_manager.get_messages_for_llm(context_limit=0)
 
         # Build user message content - list if images, string otherwise
         if images:
             user_content = []
             if user_input:
                 user_content.append({"type": "text", "text": user_input})
-            for img in images:
-                user_content.append({
+            handles = list(image_handles or [])
+            for idx, img in enumerate(images):
+                block = {
                     "type": "image",
                     "data": img.get("data", ""),
                     "media_type": img.get("media_type", "image/jpeg")
-                })
+                }
+                # A stored image names its row, so a model with no vision can be
+                # told what it shows (core.image_describe.caption_blind). Perception
+                # frames are never stored: no id, they stay blind.
+                handle = str(handles[idx] or '') if idx < len(handles) else ''
+                if handle.startswith('img:'):
+                    block["id"] = handle[4:]
+                user_content.append(block)
         else:
             user_content = user_input
 
@@ -630,18 +648,26 @@ class LLMChat:
         # build_ghost_message happy (its hook firing tolerates a None system).
         from core.ghost_messages import build_ghost_message
         chat_settings_for_ghost = self.session_manager.get_chat_settings()
+        try:
+            _ghost_chat = self.session_manager._effective_chat_name()
+        except Exception:
+            _ghost_chat = None
         ghost_text = build_ghost_message(
             getattr(self, 'system', None),
             chat_settings_for_ghost,
             user_input or "",
+            chat_name=_ghost_chat if isinstance(_ghost_chat, str) else None,
         )
+        if isinstance(_ghost_chat, str):
+            from core import ghost_messages as _gm
+            _gm.remember(_ghost_chat, ghost_text)     # the sidebar's "last ghost" (private: never kept)
 
         messages = [
             {"role": "system", "content": system_prompt},
             *history_messages,
         ]
         if ghost_text:
-            messages.append({"role": "user", "content": ghost_text})
+            messages.append({"role": "user", "content": ghost_text, "_inject": True})
         messages.append({"role": "user", "content": user_content})
 
         # Dynamic story context — injected as separate system content for cache efficiency
@@ -649,56 +675,54 @@ class LLMChat:
         if dynamic_context:
             messages.insert(1, {"role": "system", "content": dynamic_context, "_dynamic": True})
 
-        # RAG injection — if chat has uploaded documents, search and inject
-        rag_context = self._get_rag_context(user_input)
-        if rag_context:
-            messages.insert(-1, {"role": "user", "content": rag_context})
-
         return messages
 
-    # Per-chat RAG context levels: (top_k, max_tokens)
-    _RAG_LEVELS = {
-        'light':  (2, 1500),
-        'normal': (5, 4000),
-        'heavy':  (10, 8000),
-    }
+    def insert_documents(self, messages, live, words, provider=None, tools=True):
+        """This chat's documents, right before `live` (the person's row). Runs once the
+        provider is chosen: the budget needs the model's real window, or a small local
+        model is sent more than it holds and every turn fails the same way. Before the
+        person's row, not the tail, so a Continue has its documents too."""
+        at = next((i for i, m in enumerate(messages) if m is live), None)
+        if at is None:
+            return
+        doc_text, doc_pictures = self._get_rag_context(words, messages[:at], provider, tools)
+        rows = []
+        if doc_text:
+            rows.append({"role": "user", "content": doc_text, "_inject": True})
+        if doc_pictures:
+            blocks = [{"type": "image", "data": base64.b64encode(raw).decode('ascii'), "media_type": mt}
+                      for raw, mt in doc_pictures]
+            rows.append({"role": "user", "_inject": True, "content":
+                         [{"type": "text", "text": "[Pages of the scanned documents above]"}] + blocks})
+        messages[at:at] = rows
 
-    def _get_rag_context(self, user_input):
-        """Search per-chat RAG documents and return context string, or None."""
+    def _get_rag_context(self, words, history_messages=(), provider=None, tools=True):
+        """(text, pictures) from this chat's documents. `words` are what the person
+        typed, with no attached text or image receipts in them: those swamped the
+        search. The turn before rides along, so "and the second one?" can find it."""
         chat_settings = self.session_manager.get_chat_settings()
-        rag_level = chat_settings.get('rag_context', 'normal')
-        if rag_level == 'off':
-            return None
+        level = chat_settings.get('rag_context', 'normal')
+        if level == 'off':
+            return None, []
 
         # Effective chat, not active (matches the get_chat_settings() above): a phone
         # call / background conversation reads ITS chat's RAG docs, never the operator's
         # active-chat documents. Without this a stranger's call could pull owner files.
         chat_name = self.session_manager._effective_chat_name()
-        rag_scope = f"__rag__:{chat_name}"
-
+        previous = next((m.get('content') for m in reversed(history_messages)
+                         if m.get('role') == 'user' and not m.get('_inject')
+                         and isinstance(m.get('content'), str)), '')
+        query = f"{previous[-500:]}\n{words[-2000:]}" if words else ''
         try:
-            from plugins.memory.tools import knowledge_tools as knowledge
-            entries = knowledge.get_entries_by_scope(rag_scope)
-            if not entries:
-                return None
-
-            top_k, max_tokens = self._RAG_LEVELS.get(rag_level, self._RAG_LEVELS['normal'])
-
-            results = knowledge.search_rag(
-                user_input, rag_scope,
-                limit=top_k,
-                threshold=config.RAG_SIMILARITY_THRESHOLD,
-                max_tokens=max_tokens
-            )
-            if not results:
-                return None
-            parts = ["[Reference Documents]"]
-            for r in results:
-                parts.append(f"--- {r['filename']} (relevance: {r['score']:.0%}) ---\n{r['content']}")
-            return "\n\n".join(parts)
+            from core import documents
+            from core.chat import budget
+            from core.chat.llm_providers.resolve import provider_sees
+            window = min([n for n in (budget._limit(), budget.server_window(provider)) if n] or [0])
+            sees = provider is None or provider_sees(provider)
+            return documents.context(chat_name, query, level, tools=tools, window=window, sees=sees)
         except Exception as e:
             logger.error(f"[RAG] Failed to get context: {e}", exc_info=True)
-            return f"[RAG documents are configured but failed to load: {e}]"
+            return f"[Reference Documents]\nThis chat's documents failed to load: {e}", []
 
     def chat(self, user_input: str, on_event=None):
         """Blocking consumer of THE turn engine (chat_streaming.chat_stream).
@@ -723,8 +747,40 @@ class LLMChat:
         events). THE TURN PIPELINE EXISTS EXACTLY ONCE. A future
         non-streaming provider fakes chat_completion_stream in the provider
         layer (~15 lines) — it never gets a second pipeline here.
+
+        Inbox (2026-10-06): this door waits its turn. The LANDING chat (a chat
+        room open on the screen, else the active chat; history.landing_chat) is the
+        queue; the turn itself runs on the inbox's drainer thread in this
+        caller's context, exclusive like a typed turn — before this it began a
+        NON-exclusive stream and could land on top of a live turn (interleaved
+        rows, a tool_use split from its result, a provider 400).
         """
-        stream, sid, chat_name = self.begin_stream(None)
+        from core.chat import inbox
+        from core.chat.history import landing_chat
+        try:
+            chat_name = landing_chat(self.session_manager) or ''
+        except Exception:
+            chat_name = ''
+        if not chat_name:
+            return self._chat_turn(user_input, on_event)
+        try:
+            return inbox.turn(chat_name, lambda: self._chat_turn(user_input, on_event, chat_name),
+                              source='voice', lane='now', text=user_input)
+        except inbox.InboxRefused as e:
+            # the chat cannot take it (sealed, gone, or this is her own turn
+            # asking to wait on itself): say so - running it unqueued on the
+            # pointer bypassed the very refusal (seam scout, 2026-10-07)
+            logger.warning(f"chat: inbox refused the turn: {type(e).__name__}")
+            return str(e)
+
+    def _chat_turn(self, user_input, on_event=None, queued_on=None):
+        """The blocking turn itself (see chat()). Raises ChatBusy when the
+        chat already has a live turn - the inbox requeues on that.
+        queued_on: the chat this turn waited in line for. It runs THERE:
+        pointer-bound while that chat is still the active one (today's path),
+        pinned once the pointer moved - never in whatever chat happens to be
+        active when the line reaches it (2026-10-07)."""
+        stream, sid, chat_name = self.begin_stream(self.queued_target(queued_on), exclusive=True)
         stream.suppress_tts = True   # the caller voices the blob; pump stays inert
         final_text = None
         fallback_parts = []
@@ -767,9 +823,8 @@ class LLMChat:
         # the content stream — which wraps thinking in <think> tags for UI
         # rendering; strip them so voice doesn't read reasoning aloud.
         text = "".join(fallback_parts)
-        if "<think" in text.lower():
-            text = re.sub(r"<think>.*?(?:</think>|$)", "", text,
-                          flags=re.DOTALL | re.IGNORECASE).strip()
+        from core import think
+        text = think.strip(text)
         return text
 
     def _select_provider(self):
@@ -797,6 +852,9 @@ class LLMChat:
             # streams — the wrong chat).
             prompt_name=chat_settings.get('prompt') or GLOBAL,
             timeout=_rt,
+            # Session affinity ({session}): the EFFECTIVE chat, same one the
+            # settings above came from — a phone stream keys its own chat.
+            conversation=self.session_manager._effective_chat_name(),
         ).as_tuple()
 
     def reset(self):

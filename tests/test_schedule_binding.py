@@ -19,7 +19,7 @@ import pytest
 from core.plugin_loader import PluginLoader, _time_to_cron
 
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST = ROOT / "plugins" / "discord" / "plugin.json"
+MANIFEST = ROOT / "core" / "plugins" / "discord" / "plugin.json"
 
 
 @pytest.mark.parametrize("value,expected", [
@@ -100,12 +100,27 @@ def test_fixture_manifest_schedules_are_bound():
         assert _time_to_cron(settings[key]["default"], "BAD") == s["cron"], name
 
 
+def test_remembrance_schedule_is_bound_to_its_settings():
+    """1.1 ticked hourly and guarded the hour in the handler: 23 silent
+    'complete' rows a day in the notification center (2026-10-22)."""
+    caps = json.loads((ROOT / "core" / "plugins" / "remembrance" / "plugin.json").read_text(encoding="utf-8"))["capabilities"]
+    (s,) = caps["schedule"]
+    settings = {f["key"]: f for f in caps["settings"]}
+    assert s["time_setting"] == "offsite_cron_hour" and s["enabled_setting"] == "auto_enabled"
+    assert s["enabled"] is False and settings["auto_enabled"]["default"] is False
+    assert _time_to_cron(settings["offsite_cron_hour"]["default"], "BAD") == s["cron"]
+    assert "*" not in s["cron"].split()[1]          # one run a day, never an hourly poll
+
+
 def test_discord_manifest_has_no_proactive_legs_left():
     caps = json.loads(MANIFEST.read_text(encoding="utf-8"))["capabilities"]
     names = {s["name"] for s in caps["schedule"]}
     assert names == set()   # 2.0: no schedule legs at all — the message store and its purge are gone
     keys = {s["key"] for s in caps["settings"] if "key" in s}
-    assert not any(k.startswith(("proactive.", "presence.", "profile.")) for k in keys)
+    assert not any(k.startswith(("proactive.", "profile.")) for k in keys)
+    # 2.1.0 (2026-09-25): presence is back in the host, on the Chat task's Active hours — four keys, no clock of its own
+    assert {"presence.enabled", "presence.statuses", "presence.cycle_minutes", "presence.away_line"} <= keys
+    assert not any(k.startswith("presence.") and k.endswith(("_start", "_end", "_hour")) for k in keys)
     sources = {s["name"]: s for s in caps["daemon"]["event_sources"]}
     # One source, one mechanism: the combined "All interactions" source left 2026-09-22.
     assert set(sources) == {"discord_message", "discord_greetings", "discord_voice"}

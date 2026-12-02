@@ -2,17 +2,19 @@
 import * as api from '../api.js';
 import * as ui from '../ui.js';
 import * as eventBus from '../core/event-bus.js';
-import { getElements, getIsProc } from '../core/state.js';
-import { updateScene, updateSendButtonLLM } from '../features/scene.js';
+import { getElements, getIsProc, refresh } from '../core/state.js';
+import { updateScene, updateSendButtonLLM, setProviderMeta } from '../features/scene.js';
 import { applyTrimColor, applyBackground } from '../features/chat-settings.js';
 import { handleNewChat, handleDeleteChat, handleChatChange } from '../features/chat-manager.js';
 import { getInitData, refreshInitData, getInitDataSync } from '../shared/init-data.js';
 import { updateSettingsBatch } from '../shared/settings-api.js';
-import { switchView } from '../core/router.js';
+import { switchView, getCurrentView } from '../core/router.js';
 import { loadPersona, createFromChat, avatarImg, avatarFallback, avatarUrl } from '../shared/persona-api.js';
 import { initAgentStatus } from '../features/agent-status.js';
+import { initDocBar, refreshDocBar } from '../features/doc-bar.js';
+import { initGhostLast } from '../features/ghost-last.js';
 import { mountScenePicker } from '../shared/scene-picker.js';
-import { setupModalClose } from '../shared/modal.js';
+import { setupModalClose, escapeHtml as quoteSafe } from '../shared/modal.js';
 import { getMotions, setChatMotion, chatMotionId } from '../core/motions.js';
 import { initAccordions } from '../shared/accordion.js';
 import {
@@ -22,6 +24,8 @@ import {
     readScopeSettings
 } from '../shared/scope-dropdowns.js';
 import { deferWhileEditing, editableFocused } from '../shared/dom-guard.js';
+import { providerOptions, refreshModelControls, readModel } from '../shared/llm-picker.js';
+import { initStage, setStageVisible } from '../surface/stage.js';
 
 let sidebarLoaded = false;
 let _saveInFlight = 0;
@@ -61,6 +65,10 @@ export default {
     init(container) {
         // Agent pill bar
         initAgentStatus();
+        initDocBar();
+        initGhostLast();
+        // The stage: an app beside the chat (surface/stage.js)
+        initStage(container);
 
         // Sidebar collapse/expand
         const toggle = container.querySelector('#chat-sidebar-toggle');
@@ -171,12 +179,11 @@ export default {
             }
             // Foreign lane's write never repaints THIS chat's sidebar either
             // (the guard above covered background/motion but not this leg).
-            if (s.llm_primary && !foreign) {
-                // The badge itself — loadSidebar repaints dropdowns but never
-                // touches #send-btn, so a switch made elsewhere (her
-                // switch_model tool, another tab, a room-sidebar save) left
-                // the tint on the old provider (Krem 2026-08-23).
-                updateSendButtonLLM(s.llm_primary, s.llm_model || '');
+            if (('llm_primary' in s || 'llm_model' in s) && !foreign) {
+                // The badge now, when the pair rode along (her switch_model
+                // tool, another tab, a room-sidebar save); a model-only PUT
+                // carries no provider, so the sidebar reload paints it from truth.
+                if (s.llm_primary) updateSendButtonLLM(s.llm_primary, s.llm_model || '');
                 softSidebar();
             }
         });
@@ -289,9 +296,10 @@ export default {
         // "10 pounds of options in a 1 pound toggle switch" — no more).
         // Locked → unlock dialog. Unlocked → lock (server evicts a private
         // active chat itself). No vault → setup dialog. The eyeball NEVER
-        // touches any chat's private flag: membership is stamped by TALKING
-        // while the vault is open (server-side, chat_streaming) and unmade
-        // only in Chat Manager. Paint lives in scene.js (vault state).
+        // touches any chat's private flag itself: opening the vault while
+        // standing in a public chat opens the private picker (the person
+        // chooses — Teri's lockout 2026-11-07); unmade only in Chat Manager.
+        // Paint lives in scene.js (vault state).
         const eyeBtn = container.querySelector('#sb-privacy-eye');
         if (eyeBtn && window.__managed) eyeBtn.style.display = 'none';
 
@@ -308,20 +316,20 @@ export default {
                 if (!v.exists) {
                     const res = await keyPrompt({
                         title: 'Set up your vault',
-                        message: 'Private mode lives behind an encrypted vault. Pick a passphrase.',
+                        message: 'Pick a passphrase for your vault.',
                         mode: 'setup',
                         validate: async (key) => { await vaultSetup(key); return ''; }
                     });
                     if (!res?.key) return;
-                    ui.showToast('Vault created — private mode ON. Talking in a chat marks it private.', 'success');
+                    ui.showToast('Vault created — private mode ON', 'success');
                 } else if (!v.unlocked) {
                     const res = await keyPrompt({
                         title: 'Unlock the vault',
-                        message: 'Enter your vault passphrase.',
+                        message: "Enter your vault passphrase. Your private chats will show up, and public chats won't send while it's open.",
                         validate: async (key) => { await vaultUnlock(key); return ''; }
                     });
                     if (!res?.key) return;
-                    ui.showToast('Private mode ON — talking in a chat marks it private', 'success');
+                    ui.showToast('Private mode ON', 'success');
                 } else {
                     await vaultLock();
                     ui.showToast('Vault locked', 'success');
@@ -329,6 +337,11 @@ export default {
                 const { populateChatDropdown } = await import('../features/chat-manager.js');
                 await populateChatDropdown();
                 await updateScene();
+                // Opened while standing in a public chat: choose where to talk.
+                // A fresh status, not the painted flag (updateScene may have
+                // been superseded by the vault_changed repaint).
+                const { gateFrom, openPrivatePicker } = await import('../shared/private-picker.js');
+                if (gateFrom(await api.fetchStatus())) openPrivatePicker({ reason: 'unlock' });
             } catch (err) {
                 console.error('Vault toggle failed:', err);
                 ui.showToast(err?.message || 'Vault toggle failed', 'error');
@@ -423,69 +436,24 @@ export default {
         // Listen for persona-loaded events (added/removed in show/hide)
         _personaHandler = () => loadSidebar();
 
-        // Save As New Persona button
-        // Document upload handler
-        const docUpload = container.querySelector('#sb-doc-upload');
-        if (docUpload) {
-            docUpload.addEventListener('change', async () => {
-                const file = docUpload.files[0];
-                if (!file) return;
-                const chatName = (getElements().chatSelect || document.getElementById('chat-select'))?.value;
-                if (!chatName) return;
-                const form = new FormData();
-                form.append('file', file);
-                try {
-                    const resp = await fetch(`/api/chats/${encodeURIComponent(chatName)}/documents`, {
-                        method: 'POST', body: form
-                    });
-                    if (resp.ok) {
-                        const data = await resp.json();
-                        ui.showToast(`Uploaded ${data.filename} (${data.chunks} chunks)`, 'success');
-                        loadDocuments(container, chatName);
-                    } else {
-                        const err = await resp.json().catch(() => ({}));
-                        ui.showToast(err.detail || 'Upload failed', 'error');
-                    }
-                } catch (e) {
-                    ui.showToast('Upload failed', 'error');
-                }
-                docUpload.value = '';
-            });
-        }
-
-        // Document delete handler (event delegation)
-        const docList = container.querySelector('#sb-doc-list');
-        if (docList) {
-            docList.addEventListener('click', async e => {
-                const btn = e.target.closest('.sb-doc-del');
-                if (!btn) return;
-                const filename = btn.dataset.filename;
-                const chatName = (getElements().chatSelect || document.getElementById('chat-select'))?.value;
-                if (!chatName || !filename) return;
-                try {
-                    const resp = await fetch(`/api/chats/${encodeURIComponent(chatName)}/documents/${encodeURIComponent(filename)}`, {
-                        method: 'DELETE'
-                    });
-                    if (resp.ok) {
-                        ui.showToast(`Removed ${filename}`, 'success');
-                        loadDocuments(container, chatName);
-                    }
-                } catch (e) {
-                    ui.showToast('Delete failed', 'error');
-                }
-            });
-        }
     },
 
     async show() {
+        setStageVisible(true);
         if (_docClickHandler) document.addEventListener('click', _docClickHandler);
         if (_personaHandler) window.addEventListener('persona-loaded', _personaHandler);
         await steerOffGameChat();
         await refreshInitData();
+        refreshDocBar();    // a lent composer came home
         await loadSidebar();
+        // the rail is painted for the chat the picker shows, every time this view
+        // opens: a rail lent to a room or a game comes home empty (surface/organs.js)
+        // and this tab's own pointer moves publish no CHAT_SWITCHED to repaint on
+        await refresh(false);
     },
 
     hide() {
+        setStageVisible(false);
         if (_docClickHandler) document.removeEventListener('click', _docClickHandler);
         if (_personaHandler) window.removeEventListener('persona-loaded', _personaHandler);
     }
@@ -497,11 +465,24 @@ export default {
 // SERVER-active chat must not render it here: steer to the most recent
 // regular chat instead (the list is updated_at DESC). No eligible target,
 // or a turn mid-stream → leave things alone; the picker still hides it.
+// A room's turn that was in flight when the user came here kept the steer
+// from running (a turn mid-stream leaves things alone); when it settles, try
+// again (main.js dispatches this on the END of a room turn the rail no longer owns).
+eventBus.on('room_turn_settled', () => { if (getCurrentView() === 'chat') steerOffGameChat(); });
+
 async function steerOffGameChat() {
     try {
+        // a room's exit returns the pointer to the chat it came from (views/rooms.js
+        // hide); read the list after that lands, or the steer and the return race
+        // for the pointer and the picker ends up on neither
+        for (let i = 0; i < 100 && api.hasPendingActivate(); i++) await new Promise(r => setTimeout(r, 50));
         const data = await api.fetchChatList();
+        // Superseded: the user has already gone on to another view (the Chat
+        // flyout passes THROUGH the chat view on the way to Chat Room). This
+        // steer must not move the pointer under the view they are in now.
+        if (getCurrentView() !== 'chat') return;
         const active = (data.chats || []).find(c => c.name === data.active_chat);
-        if (!active || active.mode !== 'game') return;
+        if (!active || !['game', 'room', 'seat'].includes(active.mode)) return;   // a room and a seat's chat are Chat > Chat Room's (2026-10-11, seats 2026-10-13)
         // !c.mode, not just !=='game' — the picker's filter. mode:limbo
         // ('backrooms', freshest after its landing wipe bumps updated_at)
         // must never be the steer target.
@@ -526,31 +507,6 @@ function toggleSidebar(container) {
     if (!sidebar) return;
     const collapsed = sidebar.classList.toggle('collapsed');
     localStorage.setItem('sapphire-chat-sidebar', collapsed ? 'collapsed' : 'expanded');
-}
-
-async function loadDocuments(container, chatName) {
-    const list = container.querySelector('#sb-doc-list');
-    const badge = container.querySelector('#sb-doc-count');
-    if (!list) return;
-    try {
-        const resp = await fetch(`/api/chats/${encodeURIComponent(chatName)}/documents`);
-        if (!resp.ok) return;
-        const data = await resp.json();
-        const docs = data.documents || [];
-        list.innerHTML = docs.map(d => {
-            const fn = escapeHtml(d.filename);
-            return `<div class="sb-doc-item">
-                <span title="${fn} (${d.chunks} chunks)">${fn}</span>
-                <button class="sb-doc-del" data-filename="${fn}" title="Remove">&times;</button>
-            </div>`;
-        }).join('');
-        if (badge) {
-            badge.textContent = docs.length;
-            badge.style.display = docs.length ? '' : 'none';
-        }
-    } catch (e) {
-        console.warn('Failed to load documents:', e);
-    }
 }
 
 // ── Sidebar accordion open/closed memory ──────────────────────────────
@@ -683,6 +639,12 @@ async function loadSidebar(overrideSettings = null, overrideChat = null) {
             console.log(`[SIDEBAR] Chat changed during load (${chatName} → ${chatNow}), discarding`);
             return;
         }
+        // The send button wears THIS chat's brain: every door that shows a chat
+        // (own switch, a remote switch, boot, a settings echo) lands here with
+        // its truth. Before the editing hold below, the badge is no field.
+        if (llmResp.status === 'fulfilled' && llmResp.value) setProviderMeta(llmResp.value.providers);
+        const painted = settingsResp.status === 'fulfilled' ? settingsResp.value?.settings : null;
+        if (painted) updateSendButtonLLM(painted.llm_primary || 'auto', painted.llm_model || '');
         // softSidebar checked the hold at CALL time; the user may have moved
         // into a sidebar field (or a save may be pending) during the seven
         // fetches above. Don't paint under them — re-arm the soft refresh and
@@ -718,7 +680,7 @@ async function loadSidebar(overrideSettings = null, overrideChat = null) {
         const promptSel = container.querySelector('#sb-prompt');
         if (promptSel && init?.prompts?.list) {
             promptSel.innerHTML = init.prompts.list.map(p =>
-                `<option value="${p.name}">${p.name.charAt(0).toUpperCase() + p.name.slice(1)}${p.vault ? ' \u{1F5DD}' : ''}</option>`
+                `<option value="${escapeHtml(p.name)}">${escapeHtml(p.name.charAt(0).toUpperCase() + p.name.slice(1))}${p.vault ? ' \u{1F5DD}' : ''}</option>`
             ).join('');
             setSelect(promptSel, settings.prompt || 'sapphire');
             // Dangling vault name (locked): setSelect synthesized a bare
@@ -761,22 +723,9 @@ async function loadSidebar(overrideSettings = null, overrideChat = null) {
             llmMetadata = llmData.metadata || {};
             const llmSel = container.querySelector('#sb-llm-primary');
             if (llmSel) {
-                const coreProv = llmProviders.filter(p => p.enabled && p.is_core);
-                const customProv = llmProviders.filter(p => p.enabled && !p.is_core);
-                let llmOpts = '<option value="auto">Auto</option><option value="none">None</option>';
-                if (coreProv.length) {
-                    llmOpts += coreProv.map(p =>
-                        `<option value="${p.key}">${p.display_name}${p.is_local ? ' \uD83C\uDFE0' : ' \u2601\uFE0F'}</option>`
-                    ).join('');
-                }
-                if (customProv.length) {
-                    llmOpts += '<option disabled>\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500</option>';
-                    llmOpts += customProv.map(p => {
-                        const model = p.model ? ` (${p.model.split('/').pop()})` : '';
-                        return `<option value="${p.key}">${p.display_name}${model}${p.is_local ? ' \uD83C\uDFE0' : ' \u2601\uFE0F'}</option>`;
-                    }).join('');
-                }
-                llmSel.innerHTML = llmOpts;
+                // THE picker (shared/llm-picker.js): one list, one model rule,
+                // every surface \u2014 the sidebar's behavior is the canon it keeps.
+                llmSel.innerHTML = providerOptions(llmData, settings.llm_primary || 'auto');
                 setSelect(llmSel, settings.llm_primary || 'auto');
                 updateModelSelector(container, settings.llm_primary || 'auto', settings.llm_model || '');
             }
@@ -868,12 +817,6 @@ async function loadSidebar(overrideSettings = null, overrideChat = null) {
 
         renderPersonaStrip(container, settings, init);
 
-        // RAG context level
-        setVal(container, '#sb-rag-context', settings.rag_context || 'normal');
-
-        // Load per-chat documents
-        loadDocuments(container, chatName);
-
         // Inject plugin-registered accordions
         await _loadPluginAccordions(container, init);
 
@@ -907,7 +850,6 @@ const _KEY_BY_ID = {
     'sb-custom-context': ['custom_context'], 'sb-ghost-context': ['ghost_context'],
     'sb-llm-primary': ['llm_primary', 'llm_model'],
     'sb-llm-model': ['llm_model'], 'sb-llm-model-custom': ['llm_model'],
-    'sb-rag-context': ['rag_context'],
 };
 function keysFor(el) {
     const id = el?.id || '';
@@ -1135,7 +1077,6 @@ function collectSettings(container) {
         llm_primary: getVal(container, '#sb-llm-primary') || 'auto',
         llm_model: getSelectedModel(container),
         ...scopeValues,
-        rag_context: getVal(container, '#sb-rag-context') || 'normal'
     };
 }
 
@@ -1147,55 +1088,22 @@ function pickSettings(container, keys) {
     return out;
 }
 
+function _llmEls(container) {
+    return {
+        select: container.querySelector('#sb-llm-model'),
+        group: container.querySelector('#sb-model-group'),
+        custom: container.querySelector('#sb-llm-model-custom'),
+        customGroup: container.querySelector('#sb-model-custom-group'),
+    };
+}
+
 function updateModelSelector(container, providerKey, currentModel) {
-    const group = container.querySelector('#sb-model-group');
-    const customGroup = container.querySelector('#sb-model-custom-group');
-    const select = container.querySelector('#sb-llm-model');
-    const custom = container.querySelector('#sb-llm-model-custom');
-
-    if (group) group.style.display = 'none';
-    if (customGroup) customGroup.style.display = 'none';
-
-    if (providerKey === 'auto' || providerKey === 'none' || !providerKey) return;
-
-    const meta = llmMetadata[providerKey];
-    const conf = llmProviders.find(p => p.key === providerKey);
-
-    if (meta?.model_options && Object.keys(meta.model_options).length > 0) {
-        const defaultModel = conf?.model || '';
-        const defaultLabel = defaultModel ?
-            `Default (${meta.model_options[defaultModel] || defaultModel})` : 'Default';
-
-        select.innerHTML = `<option value="">${defaultLabel}</option>` +
-            Object.entries(meta.model_options).map(([k, v]) =>
-                `<option value="${k}" ${k === currentModel ? 'selected' : ''}>${v}</option>`
-            ).join('');
-
-        if (currentModel && !meta.model_options[currentModel]) {
-            select.innerHTML += `<option value="${currentModel}" selected>${currentModel}</option>`;
-        }
-        if (group) group.style.display = '';
-    } else {
-        // Custom/generic providers — free-text model input
-        if (custom) custom.value = currentModel || '';
-        if (customGroup) customGroup.style.display = '';
-    }
+    refreshModelControls({ providers: llmProviders, metadata: llmMetadata },
+                         _llmEls(container), providerKey, currentModel);
 }
 
 function getSelectedModel(container) {
-    const provider = getVal(container, '#sb-llm-primary');
-    if (provider === 'auto' || provider === 'none') return '';
-
-    const group = container.querySelector('#sb-model-group');
-    if (group && group.style.display !== 'none') {
-        return getVal(container, '#sb-llm-model') || '';
-    }
-
-    const customGroup = container.querySelector('#sb-model-custom-group');
-    if (customGroup && customGroup.style.display !== 'none') {
-        return (container.querySelector('#sb-llm-model-custom')?.value || '').trim();
-    }
-    return '';
+    return readModel(_llmEls(container), getVal(container, '#sb-llm-primary'));
 }
 
 // === Faces strip ===
@@ -1215,6 +1123,10 @@ function initPersonaStrip(container) {
                 const res = await createFromChat(name.trim());
                 if (res?.name) {
                     ui.showToast(`Persona "${res.name}" created`, 'success');
+                    // The pending slot survives a Personas view that hasn't
+                    // been opened yet (its listener registers on first show);
+                    // the event alone was lost and personas[0] got edited.
+                    window._pendingPersonaSelect = res.name;
                     window.dispatchEvent(new CustomEvent('persona-select', { detail: { name: res.name } }));
                     switchView('personas');
                 }
@@ -1305,6 +1217,7 @@ function renderPersonaStrip(container, settings, init) {
     // the faces. Empty list = show all (fresh installs unchanged). The ⭐
     // default and the ACTIVE persona always show even when unfavorited.
     const favs = init?.settings?.PERSONA_FAVORITES || [];
+    _stripFavs = favs;
     let shown = personasList;
     if (favs.length) {
         const byName = new Map(personasList.map(p => [p.name, p]));
@@ -1340,6 +1253,7 @@ function renderPersonaStrip(container, settings, init) {
 // mode a drag adopts the full roster in your order; stars later prune it.
 let _stripDragName = null;
 let _stripDragFrom = null;
+let _stripFavs = [];   // the curation the strip was drawn from
 function _bindStripDnD(gridEl) {
     gridEl.querySelectorAll('.sb-pgrid-cell[data-name]').forEach(cell => {
         // Browsers native-drag <img> — that would hijack the cell drag
@@ -1372,8 +1286,11 @@ function _bindStripDnD(gridEl) {
         gridEl.querySelector('.sb-pgrid-cell.dragging')?.classList.remove('dragging');
         if (!_stripDragName) return;
         _stripDragName = null;
-        const names = [...gridEl.querySelectorAll('.sb-pgrid-cell[data-name]')].map(c => c.dataset.name);
+        let names = [...gridEl.querySelectorAll('.sb-pgrid-cell[data-name]')].map(c => c.dataset.name);
         if (names.join(',') === _stripDragFrom) return;   // no-op drag: don't adopt the roster
+        // Curated mode: the default and active faces ride along unstarred —
+        // reordering must not star them (scout S3, 2026-11-08).
+        if (_stripFavs.length) names = names.filter(n => _stripFavs.includes(n));
         try {
             await updateSettingsBatch({ PERSONA_FAVORITES: names });
             await refreshInitData();
@@ -1384,9 +1301,7 @@ function _bindStripDnD(gridEl) {
 }
 
 function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str || '';
-    return div.innerHTML;
+    return quoteSafe(String(str || ''));     // quote-safe: names land inside value="..." (hunt 19)
 }
 
 // Helpers

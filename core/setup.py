@@ -164,8 +164,15 @@ def verify_password(password: str, hash_str: str) -> bool:
 
 
 def is_setup_complete() -> bool:
-    """Check if initial setup has been completed."""
-    return get_password_hash() is not None
+    """Setup is done once secret_key exists. A present-but-unreadable or garbled
+    file is NOT "no setup": that served the unauthenticated /setup form and let
+    any LAN host set a new password. It locks login instead (error=config);
+    deleting secret_key is still the reset."""
+    try:
+        return SECRET_KEY_FILE.exists()
+    except OSError as e:
+        logger.error(f"Could not check secret_key ({e}): treating setup as done")
+        return True
 
 
 def delete_password_hash() -> bool:
@@ -302,16 +309,35 @@ def ensure_wakeword_models() -> bool:
         # On Windows, tqdm progress bars crash with [WinError 1] when running
         # in a non-console thread (e.g. from asyncio.to_thread via API endpoint).
         # Suppress stderr during download to avoid this.
+        def _download():
+            # A lazy progress row in the notification center (core/notify.py):
+            # born on the first byte, so a boot with every model cached makes
+            # no row. The bound tqdm is disabled and never writes to stderr.
+            from core.notify import progress, tqdm_for
+            from openwakeword import utils as oww_utils
+            with progress("Downloading wake word models", source='core', lazy=True,
+                          go={'view': 'settings', 'tab': 'wakeword'}, key='wakeword-models',
+                          done_title='Wake word models ready',
+                          stall=30, hosts=('github.com', 'objects.githubusercontent.com')) as p:
+                rep = tqdm_for(p)
+                real = oww_utils.tqdm
+                if rep:
+                    oww_utils.tqdm = rep
+                try:
+                    download_models()
+                finally:
+                    oww_utils.tqdm = real
+
         if sys.platform == 'win32':
             import io
             _real_stderr = sys.stderr
             try:
                 sys.stderr = io.StringIO()
-                download_models()
+                _download()
             finally:
                 sys.stderr = _real_stderr
         else:
-            download_models()
+            _download()
 
         logger.info("OpenWakeWord models ready")
         return True

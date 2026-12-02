@@ -1,0 +1,32 @@
+{
+  "plugin": "social",
+  "version": "1.0.0",
+  "files": {
+    "README.md": "sha256:34a02e26659a7e6cb4f0a37ec64829de6c841425b1a30706249aac1a54c6092b",
+    "__init__.py": "sha256:84355aa4c56a063575c1ac9381d630c56d7bf693dd94523b8e5b02fedcfd1547",
+    "app/index.js": "sha256:698ee5bc22df008a4cae9566fd802ab7baa874de12401e75e110aedf06f27742",
+    "drop.py": "sha256:bc95b9d7142dad501f64ba8430c2d3923a1b065f16ab1817d273203263a8ee51",
+    "engine.py": "sha256:2d171ba7c40ce4c7421660fe9ee9611280754e33c85bb543e249a826e836632a",
+    "errors.py": "sha256:da617f55c9de0abe3d2cccd56f8c1ffe84df7f07bf4cf24aaba04836329e9037",
+    "hooks/ready.py": "sha256:3951ca27ac1074a3f5c75c2d6973ef2e68f1bcdaa6e4219a0fc71225fe315088",
+    "outbox.py": "sha256:00121f96de8c5752fcee963cca0b27db5b1e797d2acf1756ae49fca63b1ddc9f",
+    "plugin.json": "sha256:93a1d6a2a6fbc33188f0d493e03c916079e0e33d22793197cab55b31d38e03a1",
+    "providers/__init__.py": "sha256:475d9b94d1684f5d2947ebbe9d45ac09d8f72c0f3e46903a5c9a104ffc4c623a",
+    "providers/_common.py": "sha256:a1ea8d819d0bbf51a696269e48f1ce4e402e8b5d061bcbd7f13279e0a8310ba3",
+    "providers/_meta.py": "sha256:a50584652bfab64fcf626417d0445f3e3fca24f2610fc897a6fbf70540f52d00",
+    "providers/facebook.py": "sha256:bcb734727301593cf842358859301841419d52230186838e0fdf8a6d0533fb6e",
+    "providers/instagram.py": "sha256:42bd8b3a95c848d6216926bd767dd788959aaaef316195e3d734c1ba34cb932c",
+    "providers/linkedin.py": "sha256:5055efcef84a7e95c540d4cbd886a9d1bdeacd70a4d551335418ad233b902907",
+    "providers/x.py": "sha256:fb239f16c27b2721dc94e324c297c5f6a28c347f9cbdd59f7756b4ea75938fae",
+    "providers/youtube.py": "sha256:a197e6cde1391735d7fdacfe16c6dff3236dff3f0a5d19de025837dd73a2ba4b",
+    "registry.py": "sha256:9c6006eef12c44431559d3b557163579972eb9df39160ef4e1db2b69fd35fee5",
+    "routes/manage.py": "sha256:1b1c7ac4765d7ba749be1818ae5bd2a820a2b2017d1e36887bd8d317a267b9f6",
+    "routes/oauth.py": "sha256:edd8fb4f8b5a6ec56964fb4c99fb8446455e52d1e345ce1c5bed25059fe9996a",
+    "scan.py": "sha256:de38ce022f896aa246c8e5646d77065d2461d2e0566052bdd3cdc01cd631cd6a",
+    "store.py": "sha256:cf4a4f3c08d6760cd44415cbafaf3cc38e5b5426d631e9a1bf516da64e615510",
+    "tests/test_social_core.py": "sha256:8e468d439f82c59f5b03c8defe7b9a2bf9deae3e10127f845198eb255bf4fad1",
+    "tools/social.py": "sha256:095d6a9a40bf6f06f8c7db7c4eadc0e2b5a6f644a0fec63800a6bcf418aa64a3",
+    "web/index.js": "sha256:34e923bd21b77d34a8bca1fe0038a486db2faed5fbec209e70a94b98261a08c5"
+  },
+  "signature": "vrE48NBDqBMX4AISitG4ujdUZgyBif3+7dHABKLadFF/wb5GaoI01ygJQxbCLOYUloEe7s6+Kk2K/0XgmfHICg=="
+}

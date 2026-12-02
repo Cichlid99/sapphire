@@ -9,6 +9,7 @@ import { showExportDialog, showImportDialog } from '../shared/import-export.js';
 import * as ui from '../ui.js';
 import { updateScene } from '../features/scene.js';
 import { snapScroll } from '../shared/dom-guard.js';
+import { errWords } from '../shared/fetch.js';
 
 const DEFAULT_ICONS = {
     default: '\u{1F336}\u{FE0F}', companion: '\u{1F49C}', professional: '\u{1F4BC}',
@@ -189,7 +190,7 @@ function showEmojiPicker() {
             try {
                 await setSpiceSetEmoji(selectedSetName, btn.dataset.emoji);
                 selected.emoji = btn.dataset.emoji;
-            } catch (err) { ui.showToast('Failed to save emoji', 'error'); }
+            } catch (err) { ui.showToast(`Couldn't save emoji. ${errWords(err, 'Try again.')}`, 'error'); }
             render();
         });
     });
@@ -199,7 +200,7 @@ function showEmojiPicker() {
         try {
             await setSpiceSetEmoji(selectedSetName, '');
             selected.emoji = '';
-        } catch (err) { ui.showToast('Failed to save emoji', 'error'); }
+        } catch (err) { ui.showToast(`Couldn't save emoji. ${errWords(err, 'Try again.')}`, 'error'); }
         render();
     });
 
@@ -238,7 +239,7 @@ function bindEvents() {
                 selectedSetName = 'default';
                 await loadData();
                 render();
-            } catch (e) { ui.showToast('Failed to delete', 'error'); }
+            } catch (e) { ui.showToast(`Couldn't delete. ${errWords(e, 'Try again.')}`, 'error'); }
         },
     });
 
@@ -254,7 +255,7 @@ function bindEvents() {
             ui.showToast(`Activated: ${selectedSetName}`, 'success');
             updateScene();
             render();
-        } catch (e) { ui.showToast('Failed to activate', 'error'); }
+        } catch (e) { ui.showToast(`Couldn't activate. ${errWords(e, 'Try again.')}`, 'error'); }
     });
 
     // Export
@@ -328,17 +329,20 @@ function bindEvents() {
                         await setCategoryEmoji(catName, catData.emoji);
                     }
 
-                    // Add spices (replace if overwrite, skip if exists)
-                    if (overwrite && existing) {
-                        // Delete existing spices first (reverse order to keep indices stable)
-                        for (let i = (existing.spices?.length || 0) - 1; i >= 0; i--) {
-                            await deleteSpice(catName, i);
-                        }
-                    }
-
+                    // Add spices (replace if overwrite, skip if exists). New ones
+                    // go in FIRST: if one is refused the import stops with the old
+                    // spices still there (deleting first left the category empty).
                     if (overwrite || !existing) {
                         for (const spiceText of (catData.spices || [])) {
                             await addSpice(catName, spiceText);
+                        }
+                    }
+
+                    if (overwrite && existing) {
+                        // The old ones sit at the front (adds append); reverse
+                        // order keeps their indices stable.
+                        for (let i = (existing.spices?.length || 0) - 1; i >= 0; i--) {
+                            await deleteSpice(catName, i);
                         }
                     }
 
@@ -506,7 +510,7 @@ function showCatEmojiPicker(anchor, catName) {
                 ui.showToast(`Emoji set for ${catName}`, 'success');
                 await loadData();
                 render();
-            } catch (err) { ui.showToast('Failed', 'error'); }
+            } catch (err) { ui.showToast(errWords(err), 'error'); }
             picker.remove();
         });
     });

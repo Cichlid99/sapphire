@@ -2,6 +2,7 @@
 // Used by: views/settings-tabs/llm.js, setup-wizard
 
 import { fetchWithTimeout } from './fetch.js';
+import { wordsOf } from './fetch.js';
 
 // ============================================================================
 // API Functions
@@ -32,7 +33,7 @@ export async function updateProvider(key, updates) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `Failed to update provider: ${res.status}`);
+    throw new Error(wordsOf(err, res.status));
   }
   return await res.json();
 }
@@ -48,7 +49,7 @@ export async function updateFallbackOrder(order) {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(err.error || `Failed to update fallback order: ${res.status}`);
+    throw new Error(wordsOf(err, res.status));
   }
   return await res.json();
 }
@@ -81,7 +82,8 @@ export async function saveGenerationParams(modelName, params, allProfiles) {
     body: JSON.stringify({ value: updated })
   });
   if (!res.ok) {
-    throw new Error('Failed to save generation profiles');
+    const err = await res.json().catch(() => ({}));
+    throw new Error(wordsOf(err, res.status));
   }
   return updated;
 }
@@ -106,7 +108,7 @@ export function renderProviderCard(key, config, meta, idx, genProfiles = {}) {
   const useAsFallback = config.use_as_fallback !== false;
 
   return `
-    <div class="provider-card ${isEnabled ? 'enabled' : 'disabled'}" data-provider="${key}">
+    <div class="provider-card ${isEnabled ? 'enabled' : 'disabled'}" data-provider="${key}" data-key="provider:${key}">
       <div class="provider-header" data-provider="${key}">
         <div class="provider-title">
           <span class="provider-drag-handle" title="Drag to reorder">⋮⋮</span>
@@ -120,7 +122,7 @@ export function renderProviderCard(key, config, meta, idx, genProfiles = {}) {
         </label>
       </div>
       
-      <div class="provider-fields collapsed" data-provider="${key}">
+      <div class="provider-fields collapsed" data-provider="${key}" data-open-on-arrive>
         <div class="provider-fields-grid">
           ${renderProviderFields(key, config, meta)}
         </div>
@@ -274,11 +276,11 @@ export function renderGenerationParams(providerKey, modelName, genProfiles = {})
   // The old 0.1 seed here was harvested by collectGenParamsFromCard on any
   // touch and rode every request from then on (scout S12, 2026-09-20).
   const fallback = genProfiles['__fallback__'] || {};
-  const defaults = { temperature: 0.7, top_p: 0.9, max_tokens: 4096, ...fallback };
+  const defaults = { max_tokens: 8192, ...fallback };   // no temp / top_p: blank = the server's default (hunt 20)
   const params = genProfiles[modelName] || defaults;
 
-  const temp = params.temperature ?? defaults.temperature;
-  const topP = params.top_p ?? defaults.top_p;
+  const temp = params.temperature ?? defaults.temperature ?? '';
+  const topP = params.top_p ?? defaults.top_p ?? '';
   const maxTokens = params.max_tokens ?? defaults.max_tokens;
   const presencePen = params.presence_penalty ?? defaults.presence_penalty ?? '';
   const freqPen = params.frequency_penalty ?? defaults.frequency_penalty ?? '';
@@ -290,12 +292,12 @@ export function renderGenerationParams(providerKey, modelName, genProfiles = {})
         <div class="gen-param">
           <label>Temp</label>
           <input type="number" class="gen-param-input" data-provider="${providerKey}" data-param="temperature" 
-                 value="${temp}" step="0.05" min="0" max="2">
+                 value="${temp}" step="0.05" min="0" max="2" placeholder="default">
         </div>
         <div class="gen-param">
           <label>Top P</label>
           <input type="number" class="gen-param-input" data-provider="${providerKey}" data-param="top_p" 
-                 value="${topP}" step="0.05" min="0" max="1">
+                 value="${topP}" step="0.05" min="0" max="1" placeholder="default">
         </div>
         <div class="gen-param">
           <label>Max Tok</label>
@@ -367,8 +369,9 @@ export function renderProviderToggles(key, config) {
   }
 
   // OpenAI-compatible providers (LM Studio, generic openai-compat) get the
-  // universal best-effort disable-thinking toggle (family-gated in the backend,
-  // so it's harmless on models that don't support it). Advanced extra_body lives
+  // universal best-effort disable-thinking toggle (openai_compat
+  // _inject_thinking_control: a family's own switch, else the open-server pair;
+  // a strict endpoint that refuses one is retried without it). Advanced extra_body lives
   // in the edit-provider modal.
   const isOpenAITemplate = config.template === 'openai';   // custom cards only — core OpenAI ignores it (scout U15)
   if (isOpenAITemplate) {
@@ -382,7 +385,7 @@ export function renderProviderToggles(key, config) {
             <span>Disable thinking (best effort)</span>
           </label>
           <div class="toggle-value-hint" style="margin-left: 12px;">
-            Tries the right switch per model (GLM, Qwen, …). Cuts latency by skipping the reasoning phase.
+            Works with llama.cpp (Sapphire Launcher), Ollama, vLLM and the GLM, DeepSeek and Fireworks APIs, any model name. LM Studio ignores it: use its own Enable Thinking switch when loading the model. Cuts latency by skipping the reasoning phase.
           </div>
         </div>
       </div>
@@ -401,7 +404,7 @@ export function renderProviderToggles(key, config) {
  */
 export function getGenerationParams(modelName, genProfiles) {
   const fallback = genProfiles['__fallback__'] || {};
-  const defaults = { temperature: 0.7, top_p: 0.9, max_tokens: 4096, ...fallback };
+  const defaults = { max_tokens: 8192, ...fallback };   // no temp / top_p: blank = the server's default (hunt 20)
   return genProfiles[modelName] || defaults;
 }
 
@@ -425,8 +428,8 @@ export function loadModelGenParamsIntoCard(card, modelName, genProfiles) {
     if (input) input.value = val;
   };
 
-  setVal('temperature', params.temperature ?? defaults.temperature);
-  setVal('top_p', params.top_p ?? defaults.top_p);
+  setVal('temperature', params.temperature ?? defaults.temperature ?? '');
+  setVal('top_p', params.top_p ?? defaults.top_p ?? '');
   setVal('max_tokens', params.max_tokens ?? defaults.max_tokens);
   setVal('presence_penalty', params.presence_penalty ?? defaults.presence_penalty ?? '');
   setVal('frequency_penalty', params.frequency_penalty ?? defaults.frequency_penalty ?? '');

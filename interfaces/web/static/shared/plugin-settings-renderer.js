@@ -23,6 +23,9 @@ const psSel = key => '#' + CSS.escape('ps-' + key);
  * Render a settings form from a manifest schema array.
  * @param {HTMLElement} container - Where to render
  * @param {Array} schema - [{key, type, label, default, help?, widget?, options?, placeholder?, confirm?, tab?}]
+ *   type "found": a live pick list. found_url answers {found: [{id, name, kind, note?, actions?}]};
+ *     a thing's actions ([{do, label}]) are buttons that POST {id, do} to found_do_url,
+ *   the value is {all, only: [{id, name}]}. many:false makes it "pick one".
  * @param {Object} values - Current setting values (merged with defaults by backend)
  * @param {Object} [opts] - {onChange: (key, value) => void, managed, slots}
  *   slots: [{tab, mount(el)}] — caller-rendered widget sections (dynamic
@@ -32,7 +35,7 @@ const psSel = key => '#' + CSS.escape('ps-' + key);
  */
 export function renderSettingsForm(container, schema, values = {}, { onChange, managed, slots = [] } = {}) {
     // hidden:true fields never render here — they belong to a dedicated UI
-    // (e.g. Mind → Admin) and are skipped by readSettingsForm too, so a
+    // (e.g. Mind → Settings) and are skipped by readSettingsForm too, so a
     // Settings-page save can't clobber them with defaults.
     schema = (schema || []).filter(f => !f.hidden);
     if (!schema?.length && !slots.length) {
@@ -43,7 +46,7 @@ export function renderSettingsForm(container, schema, values = {}, { onChange, m
     const rowHTML = field => {
         const val = values[field.key] ?? field.default ?? '';
         return `
-            <div class="setting-row" data-key="${escapeHtml(field.key)}">
+            <div class="setting-row" data-key="${escapeHtml(field.key)}"${showIfAttr(field)}>
                 <div class="setting-label">
                     <label>${escapeHtml(field.label)}</label>
                     ${field.help ? `<div class="setting-help">${escapeHtml(field.help)}</div>` : ''}
@@ -210,6 +213,32 @@ export function renderSettingsForm(container, schema, values = {}, { onChange, m
         wireListField(container, field);
     }
 
+    // Wire up rows fields (a list of objects)
+    for (const field of schema) {
+        if ((field.widget || inferWidget(field)) !== 'rows') continue;
+        wireRowsField(container, field);
+    }
+
+    // Wire up found fields (a live pick list)
+    for (const field of schema) {
+        if ((field.widget || inferWidget(field)) !== 'found') continue;
+        wireFoundField(container, field);
+    }
+
+    // show_if: a row is visible only while its controlling field has the
+    // named value. Hidden rows stay in the DOM and still save.
+    if (schema.some(f => f.show_if)) {
+        const apply = () => container.querySelectorAll('[data-show-if]').forEach(row => {
+            let cond = {};
+            try { cond = JSON.parse(row.dataset.showIf); } catch { /* shown */ }
+            const ok = Object.entries(cond).every(([k, want]) => String(
+                getFieldValue(container, k, schema.find(f => f.key === k))) === String(want));
+            row.toggleAttribute('hidden', !ok);
+        });
+        container.addEventListener('change', apply);
+        apply();
+    }
+
     if (onChange) {
         container.addEventListener('change', e => {
             const key = e.target.closest('[data-key]')?.dataset.key;
@@ -272,12 +301,245 @@ function wireListField(container, field) {
     render();
 }
 
+function showIfAttr(field) {
+    if (!field.show_if || typeof field.show_if !== 'object') return '';
+    return ` data-show-if="${escapeHtml(JSON.stringify(field.show_if))}"`;
+}
+
+// rows: a list of objects, one text input per column, "+ Add" and a delete
+// per row. The value lives as JSON in a hidden input (the list widget's
+// pattern) so readSettingsForm/getFieldValue work unchanged.
+function rowsColumns(field) {
+    return (field.columns || []).map(c => typeof c === 'string'
+        ? { key: c, label: c } : { key: String(c.key || ''), label: c.label || c.key, placeholder: c.placeholder })
+        .filter(c => c.key);
+}
+
+function wireRowsField(container, field) {
+    const wrap = container.querySelector(`.ps-rows[data-rows-key="${CSS.escape(field.key)}"]`);
+    if (!wrap) return;
+    const hidden = wrap.querySelector(psSel(field.key));
+    const body = wrap.querySelector('.ps-rows-body');
+    const cols = rowsColumns(field);
+
+    const read = () => { try { const a = JSON.parse(hidden.value); return Array.isArray(a) ? a : []; } catch { return []; } };
+    const write = (items, redraw) => {
+        hidden.value = JSON.stringify(items);
+        if (redraw) render();
+        hidden.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    const render = () => {
+        const items = read();
+        body.innerHTML = items.map((row, i) => `
+            <div class="ps-rows-row" data-row="${i}" style="display:flex;gap:6px;margin-bottom:6px;align-items:center">
+                ${cols.map((c, n) => `<input type="text" class="ps-rows-cell" data-col="${escapeHtml(c.key)}"
+                    value="${escapeHtml(String(row?.[c.key] ?? ''))}" placeholder="${escapeHtml(c.placeholder || c.label)}"
+                    style="flex:${n === 0 ? 1 : 2};min-width:0">`).join('')}
+                <a href="#" class="ps-rows-del" title="Remove" style="color:var(--text-muted);text-decoration:none">\u2715</a>
+            </div>`).join('') || '<div style="color:var(--text-muted);font-size:var(--font-sm,13px);margin-bottom:6px">None added</div>';
+    };
+
+    // Cell edits write through without a redraw, so typing keeps its focus.
+    // stopPropagation: the cell's own change event carries no data-key value.
+    body.addEventListener('input', e => {
+        const cell = e.target.closest('.ps-rows-cell');
+        if (!cell) return;
+        const items = read();
+        const i = Number(cell.closest('.ps-rows-row').dataset.row);
+        items[i] = { ...(items[i] || {}), [cell.dataset.col]: cell.value };
+        write(items, false);
+    });
+    body.addEventListener('change', e => { if (e.target.closest('.ps-rows-cell')) e.stopPropagation(); });
+    body.addEventListener('click', e => {
+        const del = e.target.closest('.ps-rows-del');
+        if (!del) return;
+        e.preventDefault();
+        const i = Number(del.closest('.ps-rows-row').dataset.row);
+        write(read().filter((_, n) => n !== i), true);
+    });
+    wrap.querySelector('.ps-rows-add')?.addEventListener('click', () => {
+        write([...read(), Object.fromEntries(cols.map(c => [c.key, '']))], true);
+        body.querySelector('.ps-rows-row:last-child .ps-rows-cell')?.focus();
+    });
+    render();
+}
+
+// found: a pick list of what is here right now (a keyboard, a board). The
+// value lives as JSON in a hidden input, like rows. "all" counts everything
+// that is found. The ticks are kept while "all" is on, so they are still
+// there when the user switches back.
+export function foundPicks(value) {
+    let v = value;
+    if (typeof v === 'string') { try { v = JSON.parse(v); } catch { v = null; } }
+    const only = Array.isArray(v?.only)
+        ? v.only.filter(p => p && p.id).map(p => ({ id: String(p.id), name: String(p.name || p.id) }))
+        : [];
+    return { all: v?.all !== false, only };
+}
+
+// What is here, then what was picked and is away.
+export function foundRows(picks, found) {
+    const here = (found || []).filter(t => t && t.id)
+        .map(t => ({ id: String(t.id), name: String(t.name || t.id), kind: String(t.kind || ''),
+                     note: String(t.note || ''), actions: Array.isArray(t.actions) ? t.actions : [] }));
+    const away = picks.only.filter(p => !here.some(t => t.id === p.id))
+        .map(p => ({ ...p, kind: '', note: '', actions: [], away: true }));
+    return [...here, ...away];
+}
+
+// A thing may be set up before it is a device (a phone is paired): the words
+// under it and its buttons come from the driver (`note`, `actions`).
+function foundAbout(t) {
+    const buttons = (t.actions || []).map(a => `<button type="button" class="btn-action ps-found-do"
+        data-id="${escapeHtml(t.id)}" data-do="${escapeHtml(a.do)}" style="margin:4px 6px 0 0">${escapeHtml(a.label || a.do)}</button>`).join('');
+    if (!t.note && !buttons) return '';
+    return `<div class="ps-found-about" style="margin:4px 0 6px 0;font-size:var(--font-sm,13px)">
+            ${t.note ? `<span style="color:var(--text-muted)">${escapeHtml(t.note)}</span>` : ''}${buttons ? `<div>${buttons}</div>` : ''}</div>`;
+}
+
+export function foundHTML(field, picks, found, problem = '', word = '') {
+    const name = `ps-${field.key}-mode`;
+    const every = field.all_label || 'Everything that is found';
+    const rows = foundRows(picks, found);
+    const note = t => t.away ? 'not here now' : t.kind;
+    const looking = found === null;
+    const again = `<button type="button" class="btn-action ps-found-look" style="margin-top:6px">Look again</button>`;
+    const trouble = problem
+        ? `<div style="color:var(--error,#e53935);font-size:var(--font-sm,13px)">${escapeHtml(problem)}</div>` : '';
+    const said = word ? `<div class="ps-found-word" style="font-size:var(--font-sm,13px);margin-top:4px">${escapeHtml(word)}</div>` : '';
+    if (field.many === false) {
+        const chosen = picks.all ? '' : (picks.only[0]?.id || '');
+        const about = rows.filter(t => !t.away && (t.note || t.actions.length)).map(t =>
+            `<div style="margin-top:6px"><b style="font-size:var(--font-sm,13px)">${escapeHtml(t.name)}</b>${foundAbout(t)}</div>`).join('');
+        return `<select class="ps-found-one">
+                <option value="">${escapeHtml(field.all_label || 'Whichever is found')}</option>
+                ${rows.map(t => `<option value="${escapeHtml(t.id)}" ${t.id === chosen ? 'selected' : ''}>${
+                    escapeHtml(t.name)}${note(t) ? ` (${escapeHtml(note(t))})` : ''}</option>`).join('')}
+            </select> ${again}${about}${said}${trouble}`;
+    }
+    const ticked = t => picks.all ? !t.away : picks.only.some(p => p.id === t.id);
+    const list = looking ? '<span style="color:var(--text-muted)">Looking...</span>'
+        : rows.map(t => `<label style="display:block;margin:2px 0">
+                <input type="checkbox" class="ps-found-tick" data-id="${escapeHtml(t.id)}" data-name="${escapeHtml(t.name)}"
+                    ${ticked(t) ? 'checked' : ''} ${picks.all ? 'disabled' : ''}>
+                ${escapeHtml(t.name)} <span style="color:var(--text-muted);font-size:var(--font-sm,13px)">${escapeHtml(note(t))}</span>
+            </label>${t.away ? '' : foundAbout(t)}`).join('') || '<span style="color:var(--text-muted)">Nothing is here right now.</span>';
+    return `<label style="display:block"><input type="radio" name="${escapeHtml(name)}" value="all" ${picks.all ? 'checked' : ''}> ${escapeHtml(every)}</label>
+            <label style="display:block"><input type="radio" name="${escapeHtml(name)}" value="only" ${picks.all ? '' : 'checked'}> ${escapeHtml(field.only_label || 'Only these')}</label>
+            <div class="ps-found-list" style="margin:6px 0 0 22px">${list}</div>${again}${said}${trouble}`;
+}
+
+function wireFoundField(container, field) {
+    const wrap = container.querySelector(`.ps-found[data-found-key="${CSS.escape(field.key)}"]`);
+    if (!wrap) return;
+    const hidden = wrap.querySelector(psSel(field.key));
+    const body = wrap.querySelector('.ps-found-body');
+    let found = null, problem = '', word = '';           // null = still looking; word = the last button's answer
+
+    const read = () => foundPicks(hidden.value);
+    const draw = () => { body.innerHTML = foundHTML(field, read(), found, problem, word); };
+    const write = picks => {
+        hidden.value = JSON.stringify(picks);
+        draw();
+        hidden.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    // quiet=true: a look on the clock, redrawn only when something changed
+    const look = async (quiet = false) => {
+        const before = JSON.stringify(found);
+        if (!quiet) { found = null; problem = ''; draw(); }
+        try {
+            if (field.found_url) {
+                const res = await fetch(field.found_url);
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || `The look failed (${res.status}).`);
+                found = Array.isArray(data.found) ? data.found : [];
+                problem = '';
+            } else found = [];
+        } catch (e) { if (!quiet) { found = []; problem = String(e.message || e); } }
+        if (!quiet || JSON.stringify(found) !== before) draw();
+    };
+    // a thing with a button is a thing whose state changes on the other side
+    // (a phone answering a pairing): keep looking while one is shown
+    const clock = setInterval(() => {
+        if (!document.body.contains(wrap)) return clearInterval(clock);
+        if ((found || []).some(t => Array.isArray(t.actions) && t.actions.length)) look(true);
+    }, 3000);
+    const press = async btn => {
+        if (!field.found_do_url) return;
+        // acting on a thing means this thing: it is picked (a paired phone that
+        // was never chosen in the dropdown refused to be added, 2026-10-12)
+        const { id, do: action } = btn.dataset;
+        const row = foundRows(read(), found).find(t => t.id === id);
+        if (row) {
+            const picks = read();
+            hidden.value = JSON.stringify(field.many === false
+                ? { all: false, only: [{ id: row.id, name: row.name }] }
+                : { all: false, only: [...picks.only.filter(p => p.id !== row.id), { id: row.id, name: row.name }] });
+            hidden.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        word = 'One moment...'; draw();
+        try {
+            const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
+            const res = await fetch(field.found_do_url, { method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+                body: JSON.stringify({ id, do: action }) });
+            const data = await res.json().catch(() => ({}));
+            word = res.ok ? String(data.text || (data.ok ? 'Done.' : 'That did not work.'))
+                          : String(data.detail || `That did not work (${res.status}).`);
+        } catch (e) { word = String(e.message || e); }
+        await look(true);
+        draw();
+    };
+    // The inner inputs carry no value of their own: the hidden input speaks.
+    body.addEventListener('change', e => {
+        e.stopPropagation();
+        const picks = read();
+        if (e.target.matches('.ps-found-one')) {
+            const row = foundRows(picks, found).find(t => t.id === e.target.value);
+            return write(row ? { all: false, only: [{ id: row.id, name: row.name }] }
+                             : { all: true, only: picks.only });
+        }
+        if (e.target.matches('input[type="radio"]')) return write({ ...picks, all: e.target.value === 'all' });
+        if (e.target.matches('.ps-found-tick')) {
+            const { id, name } = e.target.dataset;
+            const only = picks.only.filter(p => p.id !== id);
+            if (e.target.checked) only.push({ id, name });
+            write({ all: false, only });
+        }
+    });
+    body.addEventListener('click', e => {
+        const btn = e.target.closest('.ps-found-do');
+        if (btn) return press(btn);
+        if (e.target.closest('.ps-found-look')) look();
+    });
+    look();
+}
+
 function renderWidget(field, value) {
     const id = `ps-${field.key}`;
     const widget = field.widget || inferWidget(field);
 
     switch (widget) {
+        case 'rows': {
+            const items = Array.isArray(value) ? value : [];
+            return `<div class="ps-rows" data-rows-key="${escapeHtml(field.key)}">
+                <input type="hidden" id="${id}" value="${escapeHtml(JSON.stringify(items))}">
+                <div class="ps-rows-body"></div>
+                <button type="button" class="btn-action ps-rows-add">${escapeHtml(field.add_label || '+ Add')}</button>
+            </div>`;
+        }
+
         case 'textarea':
+            // secret textarea (a pasted multi-line key): never echoed. Shows
+            // "Set" + clear, like the password widget, which cannot hold
+            // line breaks.
+            if (field.secret) {
+                const isSet = value && String(value).trim();
+                const mark = isSet
+                    ? '<small style="color:var(--success,#4caf50);margin-left:6px">\u2713 Set</small> <a href="#" class="ps-clear-key" data-field="' + id + '" style="font-size:var(--font-xs);margin-left:4px;color:var(--text-muted)">clear</a>'
+                    : '';
+                return `<textarea id="${id}" rows="${field.rows || 4}" placeholder="${isSet ? 'Set. Paste a new one to replace it.' : escapeHtml(field.placeholder || 'Paste here')}" style="width:100%;background:var(--bg-secondary,#1a1b2e);color:var(--text,#e1e1e6);border:1px solid var(--border,#333);border-radius:6px;padding:8px;font-family:monospace;font-size:var(--font-sm,13px);resize:vertical"></textarea>${mark}`;
+            }
             return `<textarea id="${id}" rows="${field.rows || 8}" placeholder="${escapeHtml(field.placeholder || '')}" style="width:100%;background:var(--bg-secondary,#1a1b2e);color:var(--text,#e1e1e6);border:1px solid var(--border,#333);border-radius:6px;padding:8px;font-family:monospace;font-size:var(--font-sm,13px);resize:vertical">${escapeHtml(String(value))}</textarea>`;
 
         case 'password': {
@@ -333,6 +595,12 @@ function renderWidget(field, value) {
             </div>`;
         }
 
+        case 'found':
+            return `<div class="ps-found" data-found-key="${escapeHtml(field.key)}">
+                <input type="hidden" id="${id}" value="${escapeHtml(JSON.stringify(foundPicks(value)))}">
+                <div class="ps-found-body"></div>
+            </div>`;
+
         case 'button':
             return `<button type="button" id="${id}" class="btn-action" data-action-url="${escapeHtml(field.action || '')}" data-status-url="${escapeHtml(field.status || '')}">${escapeHtml(field.button_label || field.label || 'Action')}</button>`;
 
@@ -346,6 +614,8 @@ function inferWidget(field) {
     if (field.type === 'number') return 'number';
     if (field.type === 'textarea') return 'textarea';
     if (field.type === 'list') return 'list';
+    if (field.type === 'rows') return 'rows';
+    if (field.type === 'found') return 'found';
     // type:"password" without an explicit widget fell through to 'text' and
     // rendered the stored secret in a plaintext value="..." (live: the
     // ElevenLabs API key on screen — HDF scout, 2026-07-19).
@@ -370,7 +640,8 @@ export function readSettingsForm(container, schema) {
         // sentinel. Keyed off the RESOLVED widget, not just type — a
         // widget:"password" field with a non-password type would otherwise
         // wipe its stored secret on any unrelated save (scout, 2026-07-20).
-        if (field.type === 'password' || (field.widget || inferWidget(field)) === 'password') {
+        const w = field.widget || inferWidget(field);
+        if (field.type === 'password' || w === 'password' || (w === 'textarea' && field.secret)) {
             if (val === '__CLEAR__') { result[field.key] = ''; continue; }
             if (!val) continue;
         }
@@ -407,6 +678,13 @@ function coerce(value, field) {
     if (field.type === 'boolean') return Boolean(value);
     if (field.type === 'list') {
         try { const a = JSON.parse(value); return Array.isArray(a) ? a : []; } catch { return []; }
+    }
+    if (field.type === 'found' || field.widget === 'found') return foundPicks(value);
+    if (field.type === 'rows' || field.widget === 'rows') {
+        try {
+            const a = JSON.parse(value);
+            return Array.isArray(a) ? a.filter(r => r && typeof r === 'object') : [];
+        } catch { return []; }
     }
     return value;
 }

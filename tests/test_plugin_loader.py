@@ -235,6 +235,37 @@ class TestHookLoading:
             runner.fire("pre_chat", event)
             assert event.metadata.get("reached") is True
 
+    def test_hooks_from_one_file_share_its_state(self, temp_dirs, runner):
+        """tts_stream_start's state is tts_chunk_audio's: one module per file (2026-10-19,
+        FlashHead's ready flag never reached its chunk hook)."""
+        _make_plugin(temp_dirs["plugins"], "shared-hooks", {
+            "name": "shared-hooks",
+            "version": "1.0.0",
+            "capabilities": {
+                "hooks": {
+                    "tts_stream_start": "hooks/voice.py",
+                    "tts_chunk_audio": "hooks/voice.py",
+                }
+            }
+        }, hooks_code={
+            "voice.py": "seen = {'ok': False}\n"
+                        "def tts_stream_start(event): seen['ok'] = True\n"
+                        "def tts_chunk_audio(event): event.metadata['saw'] = seen['ok']\n"
+        })
+        temp_dirs["plugins_json"].write_text(
+            json.dumps({"enabled": ["shared-hooks"]}), encoding="utf-8"
+        )
+        loader = PluginLoader()
+        with patch("core.plugin_loader.SYSTEM_PLUGINS_DIR", temp_dirs["plugins"]), \
+             patch("core.plugin_loader.USER_PLUGINS_DIR", temp_dirs["user_plugins"]), \
+             patch("core.plugin_loader.USER_PLUGINS_JSON", temp_dirs["plugins_json"]), \
+             patch("core.plugin_loader.hook_runner", runner):
+            loader.scan()
+            runner.fire("tts_stream_start", HookEvent())
+            event = HookEvent()
+            runner.fire("tts_chunk_audio", event)
+            assert event.metadata.get("saw") is True
+
     def test_voice_command_registers_as_pre_chat(self, temp_dirs, runner):
         _make_plugin(temp_dirs["plugins"], "stop", {
             "name": "stop",
@@ -721,6 +752,34 @@ class TestPluginToolIntegration:
             assert "test_tool" not in fm.execution_map
             assert len(fm.all_possible_tools) == 0
 
+    def test_refused_plugin_reports_once_with_its_own_reason(self, temp_dirs, runner):
+        """Two plugins sharing a tool name take turns (the memory engines).
+        The second one's refusal used to get a second row beside it, reading
+        "Blocked at boot: verified" (migration walk 2026-11-02)."""
+        for name in ("engine-a", "engine-b"):
+            plugin_dir = _make_plugin(temp_dirs["plugins"], name, {
+                "name": name, "version": "1.0.0",
+                "capabilities": {"tools": ["tools/my_tool.py"]}
+            })
+            _make_tool_file(plugin_dir, "tools/my_tool.py", [SAMPLE_TOOL])
+        temp_dirs["plugins_json"].write_text(
+            json.dumps({"enabled": ["engine-a", "engine-b"]}), encoding="utf-8"
+        )
+
+        fm = _make_mock_fm()
+        loader = PluginLoader()
+        with patch("core.plugin_loader.SYSTEM_PLUGINS_DIR", temp_dirs["plugins"]), \
+             patch("core.plugin_loader.USER_PLUGINS_DIR", temp_dirs["user_plugins"]), \
+             patch("core.plugin_loader.USER_PLUGINS_JSON", temp_dirs["plugins_json"]), \
+             patch("core.plugin_loader.hook_runner", runner):
+            loader.scan(function_manager=fm)
+
+        rows = [e for e in loader.get_load_errors() if e.get("plugin") == "engine-b"]
+        assert len(rows) == 1, rows
+        assert "verified" not in rows[0]["error"]
+        assert "test_tool" in rows[0]["error"]      # the refusal names the clash
+        assert not [e for e in loader.get_load_errors() if e.get("plugin") == "engine-a"]
+
     def test_disabled_plugin_tools_not_loaded(self, temp_dirs, runner):
         plugin_dir = _make_plugin(temp_dirs["plugins"], "disabled-tool", {
             "name": "disabled-tool", "version": "1.0.0",
@@ -1141,6 +1200,55 @@ def execute(function_name, arguments, config):
         finally:
             sys.modules.pop(canonical, None)
 
+    def test_on_load_runs_fresh_and_on_a_reused_module(self, temp_dirs):
+        """A tool module's optional on_load() runs every time the loader
+        registers it, including when it reuses a copy already in sys.modules:
+        a copy imported while the plugin was off registered nothing at import
+        and was then reused silent all session (hunt of the hunt 2026-11-01, H2)."""
+        import types
+        from core.chat.function_manager import FunctionManager
+        plugin_dir = self._make_tool_plugin(temp_dirs["plugins"], "hook_a", """
+CALLS = []
+TOOLS = [{"type": "function", "function": {"name": "hook_a_ping", "description": "ping", "parameters": {"type": "object", "properties": {}}}}]
+def execute(function_name, arguments, config):
+    return "ok", True
+def on_load():
+    CALLS.append("loaded")
+""")
+        canonical = "plugins.hook_a.tools.hook_a_tool"
+        sys.modules.pop(canonical, None)
+
+        def _fm():
+            with patch.object(FunctionManager, "__init__", lambda self: None):
+                fm = FunctionManager()
+            fm._tools_lock = __import__("threading").Lock()
+            fm.function_modules = {}
+            fm.execution_map = {}
+            fm.all_possible_tools = []
+            fm._enabled_tools = []
+            fm._mode_filters = {}
+            fm._network_functions = set()
+            fm._hidden_tools = set()
+            fm._is_local_map = {}
+            fm._loop_warn_map = {}
+            fm._function_module_map = {}
+            fm._settings_gates = {}
+            fm.current_toolset_name = "none"
+            return fm
+        try:
+            _fm().register_plugin_tools("hook_a", plugin_dir, ["tools/hook_a_tool.py"])
+            assert sys.modules[canonical].CALLS == ["loaded"]           # fresh
+            stub = types.ModuleType(canonical)                           # a stray import's leftover copy
+            stub.CALLS = []
+            stub.TOOLS = sys.modules[canonical].TOOLS
+            stub.execute = lambda fn, args, cfg: ("stub", True)
+            stub.on_load = lambda: stub.CALLS.append("loaded again")
+            sys.modules[canonical] = stub
+            _fm().register_plugin_tools("hook_a", plugin_dir, ["tools/hook_a_tool.py"])
+            assert sys.modules[canonical] is stub and stub.CALLS == ["loaded again"]   # reused, still hooked
+        finally:
+            sys.modules.pop(canonical, None)
+
     def test_unregister_purges_sys_modules(self, temp_dirs):
         """unregister_plugin_tools must purge sys.modules entries so reload actually reloads."""
         from core.chat.function_manager import FunctionManager
@@ -1199,3 +1307,89 @@ class TestMinCoreVersion:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# =============================================================================
+# Client mode (manifest environment.client)
+# =============================================================================
+
+def _client_loader(settings):
+    loader = PluginLoader.__new__(PluginLoader)
+    manifest = {"name": "face", "environment": {"python": "3.10", "client": {"setting": "client", "label": "Client only"}},
+                "capabilities": {"services": [{"name": "server", "entry": "server.py"}]}}
+    loader._plugins = {"face": {"manifest": manifest, "path": Path("/nonexistent"), "loaded": True}}
+    loader._scheduler = object()
+    loader.get_plugin_settings = lambda name: settings
+    return loader
+
+
+def test_client_mode_keeps_services_off_and_says_so():
+    loader = _client_loader({"client": True})
+    loader._start_services("face")
+    info = loader._plugins["face"]
+    assert info["services_blocked"] == "client" and not info.get("service_managers")
+    status = loader.get_env_status("face")
+    assert status["state"] == "client"
+    assert status["client"]["setting"] == "client" and status["client"]["label"] == "Client only"
+
+
+def test_client_mode_flip_stops_and_starts_services():
+    settings = {"client": True}
+    loader = _client_loader(settings)
+    calls = []
+    loader._stop_services = lambda name: (calls.append("stop"), loader._plugins[name].pop("service_managers", None))
+    loader._plugins["face"]["service_managers"] = {"server": object()}
+    loader.sync_client_mode("face")
+    assert calls == ["stop"] and loader._plugins["face"]["services_blocked"] == "client"
+    settings["client"] = False
+    loader._start_services = lambda name: calls.append("start")
+    loader.sync_client_mode("face")
+    assert calls == ["stop", "start"] and "services_blocked" not in loader._plugins["face"]
+
+
+# =============================================================================
+# A voice plugin's services follow the voice in use (2026-11-15: Audio8's model
+# server kept 2.9 GB of VRAM while Kokoro was the voice)
+# =============================================================================
+
+def _voice_loader(monkeypatch, configured):
+    import config
+    monkeypatch.setattr(config, "TTS_PROVIDER", configured, raising=False)
+    loader = PluginLoader.__new__(PluginLoader)
+    loader._lock = __import__("threading").Lock()
+    voice = {"name": "clone", "capabilities": {"providers": {"tts": {"key": "clone"}},
+                                               "services": [{"name": "server", "entry": "server.py"}]}}
+    face = {"name": "face", "capabilities": {"services": [{"name": "server", "entry": "server.py"}]}}
+    loader._plugins = {"clone": {"manifest": voice, "path": Path("/nonexistent"), "loaded": True},
+                       "face": {"manifest": face, "path": Path("/nonexistent"), "loaded": True}}
+    loader._scheduler = object()
+    loader.get_plugin_settings = lambda name: {}
+    return loader
+
+
+def test_a_voice_that_is_not_in_use_starts_no_server(monkeypatch):
+    loader = _voice_loader(monkeypatch, "kokoro")
+    loader._start_services("clone")
+    assert loader._plugins["clone"]["services_blocked"] == "idle" and not loader._plugins["clone"].get("service_managers")
+    assert loader._voice_idle(loader._plugins["face"]["manifest"]) is False     # not a voice: never held back
+    monkeypatch.setattr(__import__("config"), "TTS_PROVIDER", "clone")
+    assert loader._voice_idle(loader._plugins["clone"]["manifest"]) is False    # boot: the setting is the voice
+
+
+def test_a_voice_switch_stops_the_old_voices_server_and_starts_the_new(monkeypatch):
+    loader = _voice_loader(monkeypatch, "clone")
+    calls = []
+    loader._stop_services = lambda name: (calls.append(("stop", name)), loader._plugins[name].pop("service_managers", None))
+    loader._start_services = lambda name: calls.append(("start", name))
+    for name in ("clone", "face"):
+        loader._plugins[name]["service_managers"] = {"server": object()}
+    loader.sync_voice_services("kokoro")
+    assert calls == [("stop", "clone")] and loader._plugins["clone"]["services_blocked"] == "idle"
+    assert loader._plugins["face"].get("service_managers")                      # another plugin's server is not a voice's
+    loader.sync_voice_services("kokoro")
+    assert calls == [("stop", "clone")]                                         # nothing to do twice
+    loader.sync_voice_services("clone")                                         # config still says the old voice: the switch decides
+    assert calls == [("stop", "clone"), ("start", "clone")] and "services_blocked" not in loader._plugins["clone"]
+    loader._plugins["clone"]["services_blocked"] = "missing"                    # its environment is not built: not ours to start
+    loader.sync_voice_services("clone")
+    assert len(calls) == 2

@@ -1,0 +1,196 @@
+{
+  "name": "ssh",
+  "short_display_name": "SSH",
+  "version": "1.3.0",
+  "description": "SSH — remote command execution on configured servers",
+  "author": "sapphire",
+  "icon": "🖥️",
+  "url": "https://sapphireblue.dev",
+  "priority": 50,
+  "capabilities": {
+    "tools": [
+      "tools/ssh_tool.py"
+    ],
+    "devices": [
+      {
+        "driver": "ssh",
+        "label": "SSH connection",
+        "kind": "Computer",
+        "icon": "🖥️",
+        "module": "device_driver.py",
+        "capabilities": [
+          "ssh",
+          "power",
+          "storage"
+        ],
+        "config_schema": [
+          {
+            "key": "host",
+            "type": "string",
+            "label": "Host",
+            "placeholder": "192.168.1.10",
+            "setup": true
+          },
+          {
+            "key": "user",
+            "type": "string",
+            "label": "User",
+            "setup": true
+          },
+          {
+            "key": "port",
+            "type": "number",
+            "label": "Port",
+            "default": 22,
+            "min": 1,
+            "max": 65535
+          },
+          {
+            "key": "auth",
+            "type": "string",
+            "widget": "select",
+            "label": "Login",
+            "default": "auto",
+            "help": "Auto uses the keys already set up for the user Sapphire runs as.",
+            "options": [
+              {
+                "label": "Auto (keys already set up)",
+                "value": "auto"
+              },
+              {
+                "label": "Key file",
+                "value": "key_file"
+              },
+              {
+                "label": "Pasted key",
+                "value": "key_paste"
+              },
+              {
+                "label": "Password",
+                "value": "password"
+              }
+            ],
+            "setup": true
+          },
+          {
+            "key": "key_path",
+            "type": "string",
+            "label": "Key file",
+            "placeholder": "~/.ssh/id_ed25519",
+            "show_if": {
+              "auth": "key_file"
+            }
+          },
+          {
+            "key": "private_key",
+            "type": "string",
+            "widget": "textarea",
+            "secret": true,
+            "label": "Private key",
+            "rows": 5,
+            "help": "Stored scrambled. Never shown again.",
+            "show_if": {
+              "auth": "key_paste"
+            }
+          },
+          {
+            "key": "password",
+            "type": "string",
+            "widget": "password",
+            "secret": true,
+            "label": "Password",
+            "help": "Stored scrambled. Never shown again.",
+            "show_if": {
+              "auth": "password"
+            }
+          },
+          {
+            "key": "allow_all",
+            "type": "boolean",
+            "label": "Allow any command",
+            "default": false,
+            "help": "Off: Sapphire can run only the premade commands below. On: she can also run any command, checked against the SSH plugin's blacklist."
+          },
+          {
+            "key": "commands",
+            "widget": "rows",
+            "label": "Premade commands",
+            "help": "A name and the command it runs. Put {value} where her input goes, e.g. pactl set-sink-volume @DEFAULT_SINK@ {value}%",
+            "columns": [
+              {
+                "key": "name",
+                "label": "name",
+                "placeholder": "close_firefox"
+              },
+              {
+                "key": "command",
+                "label": "command",
+                "placeholder": "pkill firefox"
+              }
+            ],
+            "add_label": "+ Add Command"
+          },
+          {
+            "key": "restart_command",
+            "type": "string",
+            "label": "Restart command",
+            "capability": "power",
+            "default": "sudo -n shutdown -r +1",
+            "help": "What restarts this machine. The default waits one minute, so it can be cancelled with: sudo shutdown -c. Empty = no restart."
+          },
+          {
+            "key": "shutdown_command",
+            "type": "string",
+            "label": "Shutdown command",
+            "capability": "power",
+            "default": "sudo -n shutdown -h +1",
+            "help": "What shuts this machine down. Empty = no shutdown."
+          },
+          {
+            "key": "backup_dir",
+            "type": "string",
+            "label": "Backup folder",
+            "capability": "storage",
+            "tab": "Backup",
+            "placeholder": "backups/sapphire",
+            "help": "A folder on that machine, absolute or relative to the user's home. Set it and this machine holds sealed backups: the nightly one after each 3am run, 'backup' on demand, and Send to devices."
+          },
+          {
+            "key": "keep_daily",
+            "type": "number",
+            "label": "Daily backups to keep",
+            "default": 7,
+            "min": 0,
+            "max": 60,
+            "capability": "storage",
+            "tab": "Backup",
+            "help": "How many of each are kept there before the oldest goes. 0 = keep none new, delete none."
+          },
+          {
+            "key": "keep_weekly",
+            "type": "number",
+            "label": "Weekly backups to keep",
+            "default": 4,
+            "min": 0,
+            "max": 60,
+            "capability": "storage",
+            "tab": "Backup"
+          },
+          {
+            "key": "keep_monthly",
+            "type": "number",
+            "label": "Monthly backups to keep",
+            "default": 3,
+            "min": 0,
+            "max": 60,
+            "capability": "storage",
+            "tab": "Backup"
+          }
+        ],
+        "locked_by_default": [
+          "power"
+        ]
+      }
+    ]
+  }
+}

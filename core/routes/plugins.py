@@ -9,10 +9,11 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from fastapi import APIRouter, Request, Depends, HTTPException, UploadFile, File, Form
+from fastapi import APIRouter, Request, Depends, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
 
 import config
+from core.http_words import server_error
 from core.auth import require_login, check_endpoint_rate
 from core.api_fastapi import get_system
 from core.fs_utils import replace_with_retry
@@ -31,23 +32,37 @@ _toggle_locks_guard = threading.Lock()
 # plugins — both reads see the same disk snapshot, both writes replace the
 # file, the second writer's payload was computed from pre-first-write state,
 # so the first toggle vanishes from disk silently. This guards the disk file
-# itself across plugin names. Witch-hunt 2026-04-21 finding H10.
-_user_plugins_file_mutex = threading.Lock()
+# itself across plugin names. Witch-hunt 2026-04-21 finding H10. One lock,
+# shared with the loader's own writers and the install doors.
+from core.plugin_loader import PLUGINS_JSON_LOCK as _user_plugins_file_mutex
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
-STATIC_DIR = PROJECT_ROOT / "interfaces" / "web" / "static"
 
 _install_lock = threading.Lock()
 
 
 def _move_dir(src, dst):
     """Directory move for the install swap: rename when possible, copy-move
-    when user/ spans filesystems (symlinked setups)."""
-    try:
-        os.rename(src, dst)
-    except OSError:
-        import shutil
-        shutil.move(str(src), str(dst))
+    only when user/ spans filesystems (symlinked setups). On Windows a rename
+    fails while anything inside is open (a log, a .pyd, Defender scanning):
+    retried, and never answered with copy-then-delete, whose delete hits the
+    same lock halfway and leaves the live plugin mutilated (windows scout
+    2026-10-27). A rename that can't happen raises with both trees whole."""
+    import errno
+    import time as _time
+    for attempt in range(6):
+        try:
+            os.rename(src, dst)
+            return
+        except OSError as e:
+            cross = e.errno == errno.EXDEV or getattr(e, 'winerror', 0) == 17   # ERROR_NOT_SAME_DEVICE
+            if cross:
+                break
+            if attempt == 5:
+                raise
+            _time.sleep(0.5)
+    import shutil
+    shutil.move(str(src), str(dst))
 
 
 def _staging_signature_gate(staging_dir):
@@ -192,46 +207,23 @@ def _enforce_locked(result):
 
 
 def _get_merged_plugins():
-    """Merge static and user plugins.json into the shape the UI consumes.
+    """The plugin enable state the UI consumes: {"enabled": [...], "plugins": {}}.
 
-    The `enabled` list reflects what's ACTUALLY RUNNING, not just what's in
-    the user file. Backends with `default_enabled: true` + no explicit user
-    toggle are live via scan() semantics but won't appear in the user file
-    until the user clicks the toggle — previously this meant /api/init's
-    `plugins_config.enabled` missed them, and the frontend's
-    `enabledPlugins` Set (which drives scope-dropdown visibility in
-    scope-dropdowns.js:64) hid their scopes. Tools worked via SCOPE_REGISTRY
-    but the Mind dropdowns ghosted. Toggle-off-then-on wrote the plugin to
-    disk and the mismatch resolved. TODO L132 — 2026-04-21.
+    `enabled` is what is ACTUALLY RUNNING, not just the user file: a backend
+    with `default_enabled: true` and no explicit toggle is live via scan()
+    semantics but absent from the file until the user clicks — /api/init's
+    `plugins_config.enabled` drives scope-dropdown visibility (scope-dropdowns.js),
+    so missing them ghosted the Mind dropdowns. TODO L132 — 2026-04-21.
+    `plugins` is empty since the core-UI class retired (2026-10-25): every
+    plugin is the loader's; the key stays for the shape's consumers.
     """
-    static_plugins_json = STATIC_DIR / 'core-ui' / 'plugins.json'
-    try:
-        with open(static_plugins_json, encoding='utf-8') as f:
-            static = json.load(f)
-    except Exception:
-        static = {"enabled": [], "plugins": {}}
-
+    merged = {"enabled": [], "plugins": {}}
     if USER_PLUGINS_JSON.exists():
         try:
-            with open(USER_PLUGINS_JSON, encoding='utf-8') as f:
-                user = json.load(f)
+            with open(USER_PLUGINS_JSON, encoding='utf-8-sig') as f:
+                merged["enabled"] = list(json.load(f).get("enabled", []))
         except Exception:
-            user = None
-    else:
-        user = None
-
-    if user is None:
-        merged = {
-            "enabled": list(static.get("enabled", [])),
-            "plugins": dict(static.get("plugins", {}))
-        }
-    else:
-        merged = {
-            "enabled": list(user.get("enabled", static.get("enabled", []))),
-            "plugins": dict(static.get("plugins", {})),
-        }
-        if "plugins" in user:
-            merged["plugins"].update(user["plugins"])
+            pass
 
     # Augment with runtime-enabled plugins the user file doesn't yet list
     # (default_enabled semantics). The plugin_loader is the source of truth
@@ -268,16 +260,41 @@ def _is_core_essential(name: str) -> bool:
     try:
         from core.plugin_loader import plugin_loader
         info = plugin_loader.get_plugin_info(name)
-        if info and info.get("manifest", {}).get("essential") is True:
-            return True
-    except Exception:
-        pass
-    # Static core-ui plugins carry the flag in their plugins.json meta
-    try:
-        merged = _get_merged_plugins()
-        return merged.get("plugins", {}).get(name, {}).get("essential") is True
+        return bool(info and info.get("manifest", {}).get("essential") is True)
     except Exception:
         return False
+
+
+def _group_partner_on(name: str):
+    """The ENABLED plugin sharing this one's group-string `essential`
+    (memory / mindpalace are alternate engines with the same tool names),
+    or None. Turning the second one on used to write it enabled, THEN fail
+    the load on the tool collision — and the next boot's engine pin read
+    the stale 'enabled' as the user's choice and pinned the palace off
+    with a false 'holds your data' notice (fresh-install scout, 2026-10-31)."""
+    try:
+        from core.plugin_loader import plugin_loader
+        info = plugin_loader.get_plugin_info(name)
+        group = ((info or {}).get("manifest") or {}).get("essential")
+        if not isinstance(group, str) or not group:
+            return None
+        for other in plugin_loader.get_all_plugin_info():
+            if (other and other.get("name") != name and other.get("enabled")
+                    and (other.get("manifest") or {}).get("essential") == group):
+                return other["name"]
+    except Exception:
+        return None
+    return None
+
+
+def _engine_title(name: str) -> str:
+    """A plugin's display title for words a person reads, never its id."""
+    try:
+        from core.plugin_loader import plugin_loader
+        info = plugin_loader.get_plugin_info(name) or {}
+        return _plugin_display_title(info.get("manifest") or {}, name)
+    except Exception:
+        return name
 
 
 def _cap_title(s: str, n: int = 40) -> str:
@@ -305,81 +322,65 @@ def _plugin_display_title(fields: dict, name: str) -> str:
 
 @router.get("/api/webui/plugins")
 async def list_plugins(request: Request, _=Depends(require_login)):
-    """List all plugins (core-ui + backend plugins)."""
-    merged = _get_merged_plugins()
-    enabled_set = set(merged.get("enabled", []))
-
+    """List the plugins the loader knows: every plugin is the loader's since the
+    core-UI class retired (2026-10-25). A LOCKED_PLUGINS name reads on and locked."""
+    enabled_set = set(_get_merged_plugins().get("enabled", []))
     result = []
-    seen = set()
-    for name, meta in merged.get("plugins", {}).items():
-        result.append({
-            "name": name,
-            "enabled": name in enabled_set,
-            "locked": name in LOCKED_PLUGINS,
-            "title": _plugin_display_title(meta, name),
-            "showInSidebar": meta.get("showInSidebar", True),
-            "collapsible": meta.get("collapsible", True),
-            "settingsUI": "core",
-            "essential": meta.get("essential", False)
-        })
-        seen.add(name)
-
-    # Include backend plugins discovered by plugin_loader
     try:
         from core.plugin_loader import plugin_loader, PLUGIN_PREV_DIR
         for info in plugin_loader.get_all_plugin_info():
-            if info["name"] not in seen:
-                manifest = info.get("manifest", {})
-                plugin_dir = info.get("path", "")
-                has_web = (Path(plugin_dir) / "web" / "index.js").exists() if plugin_dir else False
-                has_script = (Path(plugin_dir) / "web" / "main.js").exists() if plugin_dir else False
-                settings_schema = manifest.get("capabilities", {}).get("settings")
-                # Respect manifest settingsUI — null means no separate settings page
-                manifest_ui = manifest.get("settingsUI", "auto")
-                if manifest_ui is None or manifest_ui == "none":
-                    settings_ui = None
-                elif manifest_ui in ("plugin", "manifest", "core"):
-                    settings_ui = manifest_ui
-                elif has_web:
-                    settings_ui = "plugin"
-                elif settings_schema:
-                    settings_ui = "manifest"
-                else:
-                    settings_ui = None
-                result.append({
-                    "name": info["name"],
-                    "enabled": info.get("enabled", info["name"] in enabled_set),
-                    "locked": False,
-                    "title": _plugin_display_title(manifest, info["name"]),
-                    "showInSidebar": False,
-                    "collapsible": True,
-                    "settingsUI": settings_ui,
-                    "settings_schema": settings_schema,
-                    "verified": info.get("verified"),
-                    "verify_msg": info.get("verify_msg"),
-                    "verify_tier": info.get("verify_tier", "unsigned"),
-                    "verified_author": info.get("verified_author"),
-                    "url": _safe_http_url(manifest.get("url")),
-                    "version": manifest.get("version"),
-                    "author": manifest.get("author"),
-                    "description": (manifest.get("description") or ""),
-                    "icon": _safe_emoji_icon(manifest.get("icon")),
-                    "band": info.get("band"),
-                    "has_script": has_script,
-                    "sidebar_accordion": manifest.get("capabilities", {}).get("sidebar_accordion"),
-                    # plugin surfaces (2026-08-23): manifest default + the
-                    # effective list (user override wins); None = everywhere
-                    "surfaces": manifest.get("surfaces") if isinstance(manifest.get("surfaces"), list) else None,
-                    "surfaces_active": plugin_loader.effective_surfaces(info["name"], manifest),
-                    "missing_deps": info.get("missing_deps", []),
-                    "essential": manifest.get("essential", False),
-                    "env": info.get("env"),
-                    "has_prev": (info.get("band") == "user"
-                                 and (PLUGIN_PREV_DIR / info["name"] / "plugin.json").exists()),
-                })
+            manifest = info.get("manifest", {})
+            plugin_dir = info.get("path", "")
+            has_web = (Path(plugin_dir) / "web" / "index.js").exists() if plugin_dir else False
+            has_script = (Path(plugin_dir) / "web" / "main.js").exists() if plugin_dir else False
+            settings_schema = manifest.get("capabilities", {}).get("settings")
+            # Respect manifest settingsUI — null means no separate settings page
+            manifest_ui = manifest.get("settingsUI", "auto")
+            if manifest_ui is None or manifest_ui == "none":
+                settings_ui = None
+            elif manifest_ui in ("plugin", "manifest", "core"):
+                settings_ui = manifest_ui
+            elif has_web:
+                settings_ui = "plugin"
+            elif settings_schema:
+                settings_ui = "manifest"
+            else:
+                settings_ui = None
+            result.append({
+                "name": info["name"],
+                "enabled": bool(info.get("enabled", info["name"] in enabled_set)) or info["name"] in LOCKED_PLUGINS,
+                "locked": info["name"] in LOCKED_PLUGINS,
+                "title": _plugin_display_title(manifest, info["name"]),
+                "showInSidebar": False,
+                "collapsible": True,
+                "settingsUI": settings_ui,
+                "settings_schema": settings_schema,
+                "verified": info.get("verified"),
+                "verify_msg": info.get("verify_msg"),
+                "verify_tier": info.get("verify_tier", "unsigned"),
+                "verified_author": info.get("verified_author"),
+                "url": _safe_http_url(manifest.get("url")),
+                "version": manifest.get("version"),
+                "author": manifest.get("author"),
+                "description": (manifest.get("description") or ""),
+                "icon": _safe_emoji_icon(manifest.get("icon")),
+                "band": info.get("band"),
+                "has_script": has_script,
+                "sidebar_accordion": manifest.get("capabilities", {}).get("sidebar_accordion"),
+                # plugin surfaces (2026-08-23): manifest default + the
+                # effective list (user override wins); None = everywhere
+                "surfaces": manifest.get("surfaces") if isinstance(manifest.get("surfaces"), list) else None,
+                "surfaces_active": plugin_loader.effective_surfaces(info["name"], manifest),
+                "missing_deps": info.get("missing_deps", []),
+                "extra": _plugin_extra(info["name"]),
+                "essential": manifest.get("essential", False),
+                "env": info.get("env"),
+                "has_prev": (info.get("band") == "user"
+                             and (PLUGIN_PREV_DIR / info["name"] / "plugin.json").exists()),
+            })
     except Exception as e:
-        # A throw mid-loop truncates the listing to core-UI entries only —
-        # if that ever happens the user must at least see why in the log.
+        # A throw mid-loop truncates the listing — if that ever happens the
+        # user must at least see why in the log.
         logger.warning(f"[PLUGINS] Backend plugin listing failed mid-loop: {e}", exc_info=True)
 
     from core.hooks import SURFACES
@@ -448,9 +449,7 @@ def toggle_plugin(plugin_name: str, request: Request, _=Depends(require_login)):
         return {"status": "success", "plugin": plugin_name, "enabled": None, "reload_required": False, "note": "toggle already in progress"}
 
     try:
-        merged = _get_merged_plugins()
-        # Accept both static (plugins.json) and backend (plugin_loader) plugins
-        known = set(merged.get("plugins", {}).keys())
+        known = set()
         try:
             from core.plugin_loader import plugin_loader
             known.update(info["name"] for info in plugin_loader.get_all_plugin_info())
@@ -470,10 +469,12 @@ def toggle_plugin(plugin_name: str, request: Request, _=Depends(require_login)):
             user_data = {}
             if USER_PLUGINS_JSON.exists():
                 try:
-                    with open(USER_PLUGINS_JSON, encoding='utf-8') as f:
+                    with open(USER_PLUGINS_JSON, encoding='utf-8-sig') as f:
                         user_data = json.load(f)
-                except Exception:
-                    pass
+                except Exception as e:
+                    # Writing back from {} would wipe every other plugin's state.
+                    logger.error(f"plugins.json unreadable, toggle refused: {e}")
+                    raise HTTPException(status_code=500, detail="plugins.json is unreadable; fix or remove it, then retry")
             enabled = list(user_data.get("enabled", []))
             disabled = list(user_data.get("disabled", []))
 
@@ -488,6 +489,14 @@ def toggle_plugin(plugin_name: str, request: Request, _=Depends(require_login)):
             except Exception:
                 pass
 
+            if not currently_enabled:
+                partner = _group_partner_on(plugin_name)
+                if partner:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(f"Turn off {_engine_title(partner)} first: it and "
+                                f"{_engine_title(plugin_name)} take turns, so only one "
+                                f"runs at a time."))
             if currently_enabled:
                 if plugin_name in enabled:
                     enabled.remove(plugin_name)
@@ -524,27 +533,20 @@ def toggle_plugin(plugin_name: str, request: Request, _=Depends(require_login)):
                     if new_state:
                         with plugin_loader._lock:
                             plugin_loader._plugins[plugin_name]["enabled"] = True
-                        # Re-verify signature on toggle-on — files may have been
-                        # tampered between the original scan and now (e.g. user
-                        # disabled, edited plugin.json, re-enabled). Mirrors
-                        # the re-verify reload_plugin already does.
+                        # The record brought up to date with the folder, as a reload
+                        # does: the signature checked again (files may have changed
+                        # since the scan) and the manifest re-read (a route or setting
+                        # added while it was disabled came up missing, 2026-11-04).
                         try:
-                            from core.plugin_verify import verify_plugin
-                            from pathlib import Path as _Path
-                            plugin_path = _Path(plugin_loader._plugins[plugin_name]["path"])
-                            verified, verify_msg, verify_meta = verify_plugin(plugin_path)
-                            with plugin_loader._lock:
-                                plugin_loader._plugins[plugin_name]["verified"] = verified
-                                plugin_loader._plugins[plugin_name]["verify_msg"] = verify_msg
-                                plugin_loader._plugins[plugin_name]["verified_author"] = verify_meta.get("author")
+                            plugin_loader.refresh_from_disk(plugin_name)
                         except Exception as _verr:
-                            logger.warning(f"[PLUGINS] toggle re-verify failed for {plugin_name}: {_verr}")
+                            logger.warning(f"[PLUGINS] toggle refresh failed for {plugin_name}: {_verr}")
                         loaded = plugin_loader._load_plugin(plugin_name)
                         if loaded:
                             # Manifest-only registration just replaced whatever
                             # the plugin had rendered at runtime — let it
                             # re-assert (Sapph-not-Rose toggle leg, 2026-08-05).
-                            plugin_loader._fire_plugins_ready("toggle")
+                            plugin_loader._fire_plugins_ready("toggle", plugin=plugin_name)
                         if not loaded:
                             # Load failed (verification/deps). Leave plugins.json
                             # alone — user intent (enabled) survives so a fix +
@@ -554,9 +556,11 @@ def toggle_plugin(plugin_name: str, request: Request, _=Depends(require_login)):
                                 plugin_loader._plugins[plugin_name]["enabled"] = False
                                 verify_msg = plugin_loader._plugins[plugin_name].get("verify_msg", "unknown")
                             if "unsigned" in verify_msg:
-                                detail = "Unsigned plugin — enable 'Allow Unsigned Plugins' first"
+                                detail = ("This plugin isn't signed, so it's blocked for safety. To run it anyway, "
+                                          "allow unsigned plugins with the switch at the top of Settings › Plugins.")
                             elif "hash mismatch" in verify_msg or "tamper" in verify_msg.lower():
-                                detail = "Plugin signature is invalid — files were modified after signing"
+                                detail = ("This plugin's files changed after it was signed (its signature no longer matches), so it's blocked for safety. "
+                                          "Reinstall it, or ask its author for a fresh copy.")
                             else:
                                 # A VERIFIED plugin refused at load (tool-name
                                 # collision, deps) used to report "Plugin
@@ -574,7 +578,7 @@ def toggle_plugin(plugin_name: str, request: Request, _=Depends(require_login)):
                                     detail = f"Plugin blocked: {verify_msg}"
                             raise HTTPException(status_code=403, detail=detail)
                     else:
-                        plugin_loader.unload_plugin(plugin_name)
+                        plugin_loader.unload_plugin(plugin_name, forget=True)
                         with plugin_loader._lock:
                             plugin_loader._plugins[plugin_name]["enabled"] = False
                 reload_required = False
@@ -610,6 +614,40 @@ def toggle_plugin(plugin_name: str, request: Request, _=Depends(require_login)):
         except Exception as e:
             logger.warning(f"Live plugin toggle failed for {plugin_name}: {e}")
 
+        # A group member (the memory engines) turned off while its partner is
+        # off too leaves Sapphire with no engine, and nothing said so: the
+        # next boot's pin takes the silence as a choice (hunt 2026-11-01, B5).
+        warning = None
+        try:
+            from core.plugin_loader import plugin_loader as _pl2
+            group = ((_pl2.get_plugin_info(plugin_name) or {}).get("manifest") or {}).get("essential")
+            if isinstance(group, str) and group:
+                from core import notify
+                if group == "memory":
+                    # The verdict's durable home (hunt of the hunt H8): the
+                    # loader makes the lists agree with it at every boot.
+                    _pl2.write_engine(plugin_name if new_state else (_group_partner_on(plugin_name) or "none"),
+                                      "toggle")
+                    try:                         # toolsets still naming the other engine's tools
+                        from core.toolsets import engine_drift
+                        engine_drift.register()
+                        engine_drift.check()
+                    except Exception as _derr:
+                        logger.warning(f"[PLUGINS] toolset engine check failed: {_derr}")
+                if new_state:
+                    notify.forget(f"{group}-engine-off")
+                elif not _group_partner_on(plugin_name):
+                    others = [p["name"] for p in _pl2.get_all_plugin_info()
+                              if p and p.get("name") != plugin_name
+                              and (p.get("manifest") or {}).get("essential") == group]
+                    warning = (f"{_engine_title(plugin_name)} is off and "
+                               f"{' / '.join(_engine_title(o) for o in others) or 'no alternate'} is not on, "
+                               f"so Sapphire has no {group} now. Turn one on; only one runs at a time.")
+                    notify.notify(f"No {group} engine is on", level="warning", body=warning, source="plugins",
+                                  key=f"{group}-engine-off", go={'view': 'settings', 'tab': 'plugins'})
+        except Exception as e:
+            logger.debug(f"engine-off notice skipped: {e}")
+
         # Check for missing deps + env status after toggle-on
         missing_deps = []
         env_info = None
@@ -625,15 +663,40 @@ def toggle_plugin(plugin_name: str, request: Request, _=Depends(require_login)):
 
         return {"status": "success", "plugin": plugin_name, "enabled": new_state,
                 "reload_required": reload_required, "missing_deps": missing_deps,
-                "env": env_info}
+                "env": env_info, "warning": warning}
     finally:
         lock.release()
 
 
-@router.get("/api/apps")
-async def list_apps(_=Depends(require_login)):
-    """List available plugin apps (plugins with an app/ directory)."""
+# The Apps menu (the rail's Apps flyout, 2026-11-02): the person pins apps
+# to it from the Apps page. A SHIPPED plugin may start pinned with
+# `nav: "apps"`; a user-band plugin saying the same lands on the grid like any
+# other, or the menu would fill with every install. The file holds only the
+# person's own choices, name -> pinned, so a shipped default still applies to
+# an app they never touched.
+APPS_PINS_FILE = USER_WEBUI_DIR / 'apps_pins.json'
+
+
+def _read_pins():
+    try:
+        with open(APPS_PINS_FILE, encoding='utf-8') as f:
+            raw = json.load(f)
+        return {k: bool(v) for k, v in raw.items() if isinstance(k, str)} if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_pins(pins):
+    APPS_PINS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = APPS_PINS_FILE.with_suffix('.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(pins, f, indent=2)
+    replace_with_retry(tmp, APPS_PINS_FILE)
+
+
+def _list_apps():
     from core.plugin_loader import plugin_loader
+    pins = _read_pins()
     apps = []
     for name, info in list(plugin_loader._plugins.items()):
         if not info.get("loaded"):
@@ -646,14 +709,54 @@ async def list_apps(_=Depends(require_login)):
             if not app_dir.exists():
                 continue
             app_config = {}
+        nav = app_config.get("nav", False)
+        wants_menu = nav == "apps"
+        if wants_menu:
+            nav = False            # the menu is reached through `pinned`, never the flyout path
+        default_pin = wants_menu and info.get("band") == "system"
         apps.append({
             "name": name,
             "label": app_config.get("label", manifest.get("display_name", name)),
             "icon": _safe_emoji_icon(app_config.get("icon", manifest.get("emoji", ""))),
             "description": app_config.get("description", manifest.get("description", "")),
-            "nav": app_config.get("nav", False),
+            "nav": nav,
+            # Where the app may appear: the Apps page and/or the Chat page's
+            # stage, beside the conversation (surface/stage.js, 2026-10-25).
+            "places": _app_places(app_config),
+            # In the Apps menu? An app with a nav home of its own is never pinned.
+            "pinned": (not nav) and pins.get(name, default_pin),
         })
-    return {"apps": apps}
+    return apps
+
+
+@router.get("/api/apps")
+async def list_apps(_=Depends(require_login)):
+    """List available plugin apps (plugins with an app/ directory)."""
+    return {"apps": _list_apps()}
+
+
+@router.put("/api/apps/pins")
+async def set_app_pin(request: Request, _=Depends(require_login)):
+    """Pin or unpin one app on the Apps menu: {"name": ..., "pinned": bool}.
+    Answers like GET /api/apps so the page repaints from one truth."""
+    body = await request.json()
+    name = body.get("name") if isinstance(body, dict) else None
+    app = next((a for a in _list_apps() if a["name"] == name), None)
+    if not app:
+        raise HTTPException(status_code=404, detail=f"No app named {name!r}")
+    if app["nav"]:
+        raise HTTPException(status_code=400, detail=f"{app['label']} already has a place in the rail")
+    pins = _read_pins()
+    pins[name] = bool(body.get("pinned"))
+    _write_pins(pins)
+    return {"apps": _list_apps()}
+
+
+def _app_places(app_config):
+    places = app_config.get("places")
+    if not isinstance(places, list):
+        return ["apps"]
+    return [p for p in places if p in ("apps", "stage")] or ["apps"]
 
 
 @router.get("/api/games")
@@ -942,7 +1045,7 @@ def rescan_plugins(_=Depends(require_login)):
         result = plugin_loader.rescan()
         return {"status": "ok", "added": result["added"], "removed": result["removed"]}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("rescan plugins", e)
 
 
 @router.post("/api/plugins/{plugin_name}/reload")
@@ -959,7 +1062,7 @@ def reload_plugin(plugin_name: str, _=Depends(require_login)):
         plugin_loader.reload_plugin(plugin_name)
         return {"status": "ok", "plugin": plugin_name}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("reload that plugin", e)
 
 
 @router.post("/api/plugins/install")
@@ -1007,6 +1110,14 @@ def install_plugin(
 
     tmp_zip = None
     tmp_dir = None
+    # One row in the notification center from the download to the rescan
+    # (core/notify.py). The installing tab flashes its own words and skips the
+    # end's echo (origin); every other tab hears it.
+    from core import notify as _notify
+    from core.request_context import session_origin
+    _origin = session_origin.get()
+    nid = _notify.begin(f"Installing a plugin from {'an upload' if file else (url or '').strip()[:80]}",
+                        go={'view': 'settings', 'tab': 'plugins'})
     try:
         # ── Download or receive zip ──
         url_install_method = None  # 'github_url' | 'gitlab_url' | 'zip_url' (set below)
@@ -1022,17 +1133,25 @@ def install_plugin(
             # signed-URL tokens reach the server. 2026-04-26 enhancement.
             _parsed = urlparse(clean_url)
             _path_lower = (_parsed.path or '').lower()
-            # Strip query/fragment for regex matching against repo URL shapes
-            # (GitHub/GitLab repo URLs don't use meaningful params for cloning).
-            _url_for_match = f"{_parsed.scheme}://{_parsed.netloc}{_parsed.path}"
 
+            # Repo URL (GitHub/GitLab, optionally pinned to a branch) first, so
+            # a GitHub branch-zip link gets the codeload redirect allowance
+            # instead of the redirect-refusing direct-zip path. Parsing lives
+            # in core/repo_url.py, shared with check-update and the store.
+            from core import repo_url
+            src = repo_url.parse(clean_url)
+            if src:
+                url_install_method = f"{src['host']}_url"
+                r = repo_url.open_archive(src)
+                if r.status_code != 200:
+                    raise HTTPException(status_code=400, detail=f"Failed to download from {src['label']} (HTTP {r.status_code})")
             # Direct .zip URL — undocumented fallback for plugin authors without
             # a reachable GitHub. Downstream validation (zip structure, manifest,
             # signing gate) catches bad content. Two guards here against SSRF:
             # require https:// (no plain http) and reject obvious localhost
             # variants. Doesn't catch DNS rebinding or redirect-to-localhost,
             # but the realistic attack surface for a single-user app is small.
-            if _path_lower.endswith('.zip') and clean_url.startswith('https://'):
+            elif _path_lower.endswith('.zip') and clean_url.startswith('https://'):
                 _lower = clean_url.lower()
                 if any(bad in _lower for bad in (
                     '://localhost', '://127.', '://0.0.0.0', '://169.254.',
@@ -1042,7 +1161,8 @@ def install_plugin(
                     '://172.26.', '://172.27.', '://172.28.', '://172.29.',
                     '://172.30.', '://172.31.',
                 )):
-                    raise HTTPException(status_code=400, detail="Refusing to fetch from localhost / private IP range")
+                    raise HTTPException(status_code=400, detail="Plugins can only be installed from a public web address, "
+                                                                "not this computer or your local network.")
                 zip_url = clean_url
                 url_install_method = 'zip_url'
                 # allow_redirects=False — a 302 from an attacker's https URL to an
@@ -1052,61 +1172,7 @@ def install_plugin(
                 if r.status_code != 200:
                     raise HTTPException(status_code=400, detail=f"Failed to download zip (HTTP {r.status_code})")
             else:
-                # Parse GitHub URL → zip download
-                m_gh = re.match(r'https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$', _url_for_match)
-                # Parse GitLab URL → zip download. GitLab supports nested subgroups
-                # so the pre-repo path can have multiple segments (e.g.
-                # gitlab.com/group/subgroup/repo). Capture the full path before
-                # the last segment as <gl_path>, last segment as <gl_repo>.
-                # 2026-04-26 — GitLab support added.
-                m_gl = re.match(r'https?://gitlab\.com/(.+?)/([^/]+?)(?:\.git)?/?$', _url_for_match)
-                if m_gh:
-                    owner, repo = m_gh.group(1), m_gh.group(2)
-                    zip_url = f"https://github.com/{owner}/{repo}/archive/refs/heads/main.zip"
-                    url_install_method = 'github_url'
-                    # GitHub serves the zip via 302 -> codeload.github.com; explicit allowlist.
-                    r = net.get(zip_url, stream=True, timeout=30, allow_redirects=False)
-                    if r.status_code in (301, 302, 303, 307, 308):
-                        loc = r.headers.get('Location', '')
-                        if loc.startswith('https://codeload.github.com/'):
-                            r = net.get(loc, stream=True, timeout=30, allow_redirects=False)
-                    if r.status_code == 404:
-                        zip_url = f"https://github.com/{owner}/{repo}/archive/refs/heads/master.zip"
-                        r = net.get(zip_url, stream=True, timeout=30, allow_redirects=False)
-                        if r.status_code in (301, 302, 303, 307, 308):
-                            loc = r.headers.get('Location', '')
-                            if loc.startswith('https://codeload.github.com/'):
-                                r = net.get(loc, stream=True, timeout=30, allow_redirects=False)
-                    if r.status_code != 200:
-                        raise HTTPException(status_code=400, detail=f"Failed to download from GitHub (HTTP {r.status_code})")
-                elif m_gl:
-                    gl_path, gl_repo = m_gl.group(1), m_gl.group(2)
-                    full_path = f"{gl_path}/{gl_repo}"
-                    # GitLab archive URL pattern. The archive filename inside the
-                    # zip is <repo>-<branch>-<sha>/, which the downstream extract
-                    # already handles via the "find plugin.json at root or one
-                    # level deep, hoist wrapper" logic. allow_redirects=False to
-                    # preserve the SSRF guard pattern from the GitHub branch.
-                    zip_url = f"https://gitlab.com/{full_path}/-/archive/main/{gl_repo}-main.zip"
-                    url_install_method = 'gitlab_url'
-                    r = net.get(zip_url, stream=True, timeout=30, allow_redirects=False)
-                    # GitLab may redirect within gitlab.com (e.g. moved repos).
-                    # Allow only same-host redirects.
-                    if r.status_code in (301, 302, 303, 307, 308):
-                        loc = r.headers.get('Location', '')
-                        if loc.startswith('https://gitlab.com/'):
-                            r = net.get(loc, stream=True, timeout=30, allow_redirects=False)
-                    if r.status_code == 404:
-                        zip_url = f"https://gitlab.com/{full_path}/-/archive/master/{gl_repo}-master.zip"
-                        r = net.get(zip_url, stream=True, timeout=30, allow_redirects=False)
-                        if r.status_code in (301, 302, 303, 307, 308):
-                            loc = r.headers.get('Location', '')
-                            if loc.startswith('https://gitlab.com/'):
-                                r = net.get(loc, stream=True, timeout=30, allow_redirects=False)
-                    if r.status_code != 200:
-                        raise HTTPException(status_code=400, detail=f"Failed to download from GitLab (HTTP {r.status_code})")
-                else:
-                    raise HTTPException(status_code=400, detail="Invalid URL format. Supported: github.com/<owner>/<repo>, gitlab.com/<path>/<repo>, or a direct https:// .zip URL")
+                raise HTTPException(status_code=400, detail="Invalid URL format. Supported: github.com/<owner>/<repo>, gitlab.com/<path>/<repo> (either with /tree/<branch>), or a direct https:// .zip URL")
             try:
                 content_length = int(r.headers.get("Content-Length", 0))
             except (TypeError, ValueError):
@@ -1122,6 +1188,7 @@ def install_plugin(
                     if downloaded > MAX_ZIP_SIZE:
                         raise HTTPException(status_code=400, detail="Zip exceeds 50MB limit")
                     f.write(chunk)
+                    _notify.tick(nid, done=downloaded, total=content_length or None)
         else:
             # File upload — streamed in chunks with a running cap. The old
             # `await file.read()` pulled the ENTIRE upload into one bytes
@@ -1174,13 +1241,14 @@ def install_plugin(
                     break
 
         if not plugin_root:
-            raise HTTPException(status_code=400, detail="No plugin.json found in zip")
+            raise HTTPException(status_code=400, detail="That zip isn't a Sapphire plugin (it has no plugin.json).")
 
         # ── Validate manifest ──
         try:
             manifest = json.loads((plugin_root / "plugin.json").read_text(encoding="utf-8"))
         except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Invalid plugin.json: {e}")
+            raise HTTPException(status_code=400, detail=f"That plugin is broken: its plugin.json can't be read ({e}). "
+                                                        f"Ask its author for a fixed version.")
 
         name = manifest.get("name")
         version = manifest.get("version")
@@ -1194,16 +1262,11 @@ def install_plugin(
         if not re.match(r'^[a-zA-Z0-9_-]+$', name):
             raise HTTPException(status_code=400, detail=f"Invalid plugin name: '{name}'. Only alphanumeric, dash, underscore allowed.")
 
-        # ── Name collision checks ──
-        # Block system plugins
-        if (PROJECT_ROOT / "plugins" / name).exists():
-            raise HTTPException(status_code=409, detail=f"'{name}' conflicts with a system plugin")
-        # Block core functions
-        if (PROJECT_ROOT / "functions" / f"{name}.py").exists():
-            raise HTTPException(status_code=409, detail=f"'{name}' conflicts with a core function")
-        # Block core-ui plugins
-        if (PROJECT_ROOT / "interfaces" / "web" / "static" / "core-ui" / name).exists():
-            raise HTTPException(status_code=409, detail=f"'{name}' conflicts with a core UI plugin")
+        # ── Name collision checks: one rule for every install door ──
+        from core.plugin_loader import core_name_collision
+        why = core_name_collision(name)
+        if why:
+            raise HTTPException(status_code=409, detail=why)
 
         # ── Size checks on extracted content ──
         total_size = 0
@@ -1274,8 +1337,8 @@ def install_plugin(
             if is_update:
                 # Unload before replacing
                 info = plugin_loader.get_plugin_info(name)
-                if info and info.get("loaded"):
-                    plugin_loader.unload_plugin(name)
+                if info:
+                    plugin_loader.unload_plugin(name)     # "loaded" or not (hunt 21)
 
                 # Drop stale cache entry so rescan re-reads the new manifest
                 with plugin_loader._lock:
@@ -1286,6 +1349,9 @@ def install_plugin(
                 # never deleted before its verified replacement is in place.
                 if prev.exists():
                     _rmtree_robust(prev)
+                if prev.exists():                  # a locked file kept it: moving into it would nest
+                    raise RuntimeError(f"couldn't clear the previous copy of {name} (a file in it is in use); "
+                                       f"the installed version is untouched")
                 _move_dir(dest, prev)
                 try:
                     _move_dir(staging, dest)
@@ -1324,6 +1390,9 @@ def install_plugin(
         # ── Sync active toolset so new tools are immediately available ──
         _sync_toolset_after_change("plugin_install")
 
+        _notify.finish(nid, title=f"Plugin '{name}' {'updated' if is_update else 'installed'} (v{version})",
+                       origin=_origin)
+
         return {
             "status": "ok",
             "plugin_name": name,
@@ -1334,11 +1403,13 @@ def install_plugin(
             "prev_kept": is_update,
         }
 
-    except HTTPException:
+    except HTTPException as e:
+        _notify.finish(nid, failed=True, title='Plugin install failed', body=str(e.detail), origin=_origin)
         raise
     except Exception as e:
         logger.error(f"[PLUGINS] Install failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        _notify.finish(nid, failed=True, title='Plugin install failed', body=str(e), origin=_origin)
+        raise server_error("install the plugin", e)
     finally:
         # Cleanup temp files
         import shutil
@@ -1367,7 +1438,23 @@ def uninstall_plugin_endpoint(plugin_name: str, _=Depends(require_login)):
         _sync_toolset_after_change("plugin_uninstall")
         return {"status": "ok", "plugin": plugin_name}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("uninstall that plugin", e)
+
+
+@router.post("/api/plugins/{plugin_name}/purge")
+def purge_plugin_data_endpoint(plugin_name: str, _=Depends(require_login)):
+    """Delete everything a plugin stores about the user — plugin_state file
+    + siblings + its plugin_chat_data rows — leaving it installed and
+    configured. Any band: system plugins (game-room) hold user data too.
+    Sealed chats' rows are skipped and counted (unlock, purge again)."""
+    from core.plugin_loader import plugin_loader
+    if not plugin_loader.get_plugin_info(plugin_name):
+        raise HTTPException(status_code=404, detail=f"Unknown plugin: {plugin_name}")
+    try:
+        return {"status": "ok", "plugin": plugin_name,
+                **plugin_loader.purge_plugin_data(plugin_name)}
+    except Exception as e:
+        raise server_error("delete that plugin's data", e)
 
 
 @router.post("/api/plugins/{plugin_name}/revert")
@@ -1391,8 +1478,7 @@ def revert_plugin_update(plugin_name: str, _=Depends(require_login)):
 
     dest = USER_PLUGINS_DIR / plugin_name
     with _install_lock:
-        if info.get("loaded"):
-            plugin_loader.unload_plugin(plugin_name)
+        plugin_loader.unload_plugin(plugin_name)          # "loaded" or not (hunt 21)
         with plugin_loader._lock:
             plugin_loader._plugins.pop(plugin_name, None)
 
@@ -1427,7 +1513,6 @@ def check_plugin_update(plugin_name: str, _=Depends(require_login)):
 
     Plain `def` — up to four sequential 10s network fetches; threadpool keeps
     the event loop live (C3)."""
-    import re
     from core.plugin_loader import plugin_loader
 
     info = plugin_loader.get_plugin_info(plugin_name)
@@ -1438,49 +1523,20 @@ def check_plugin_update(plugin_name: str, _=Depends(require_login)):
     source_url = state.get("installed_from")
     if not source_url:
         return {"update_available": False, "reason": "no_source"}
-    source_url_stripped = source_url.strip()
-    # Strip query/fragment for regex matching — defensive in case a stored
-    # installed_from URL was saved with tracking params. Match install path.
-    from urllib.parse import urlparse
-    _src_parsed = urlparse(source_url_stripped)
-    _src_for_match = f"{_src_parsed.scheme}://{_src_parsed.netloc}{_src_parsed.path}"
-
-    m_gh = re.match(r'https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$', _src_for_match)
-    m_gl = re.match(r'https?://gitlab\.com/(.+?)/([^/]+?)(?:\.git)?/?$', _src_for_match)
-
+    from core import repo_url
+    src = repo_url.parse(source_url)
     current_version = info.get("manifest", {}).get("version", "0.0.0")
-
-    # Fetch the remote manifest (root plugin.json, main then master).
-    # 2026-04-26 — GitLab support added alongside GitHub.
-    remote_manifest = None
-    if m_gh:
-        # Contents-API-first — raw.githubusercontent lags pushes by ~5 min,
-        # which read as "no updates available" right after a release.
-        from core.github_files import fetch_github_file
-        owner, repo = m_gh.group(1), m_gh.group(2)
-        for branch in ("main", "master"):
-            text = fetch_github_file(f"{owner}/{repo}", branch, "plugin.json")
-            if text is not None:
-                try:
-                    remote_manifest = json.loads(text)
-                except Exception:
-                    remote_manifest = None
-                break
-    elif m_gl:
-        import requests as req
-        from core import net
-        gl_path, gl_repo = m_gl.group(1), m_gl.group(2)
-        full_path = f"{gl_path}/{gl_repo}"
-        for branch in ("main", "master"):
-            try:
-                r = net.get(f"https://gitlab.com/{full_path}/-/raw/{branch}/plugin.json", timeout=10)
-                if r.status_code == 200:
-                    remote_manifest = r.json()
-                    break
-            except Exception:
-                continue
-    else:
+    if not src:
         return {"update_available": False, "reason": "unsupported_source"}
+
+    # Root plugin.json on the pinned branch, or main then master.
+    remote_manifest = None
+    text = repo_url.fetch_file(src, "plugin.json")
+    if text is not None:
+        try:
+            remote_manifest = json.loads(text)
+        except Exception:
+            remote_manifest = None
 
     if not isinstance(remote_manifest, dict):
         remote_manifest = None
@@ -1560,24 +1616,51 @@ async def check_plugin_deps(plugin_name: str, _=Depends(require_login)):
     }
 
 
+def _plugin_extra(plugin_name):
+    """The plugin's package set for its card (core/extras.py), or None."""
+    try:
+        from core import extras
+        return extras.plugin_extra(plugin_name)
+    except Exception:
+        return None
+
+
+def _refuse_unverified(plugin_name: str, info: dict):
+    """Packages are installed only for a plugin that is allowed to load. Its
+    manifest names what pip fetches and runs (setup scripts included), so a
+    plugin the loader blocks must not get there through this door."""
+    if info.get("verified"):
+        return
+    if info.get("verify_tier") == "unsigned" and getattr(config, "ALLOW_UNSIGNED_PLUGINS", False):
+        return
+    raise HTTPException(status_code=403, detail=(
+        f"{plugin_name} is not verified ({info.get('verify_msg') or 'unsigned'}), so Sapphire won't "
+        f"install packages for it. Settings > Plugins shows how to allow or fix it."))
+
+
 @router.post("/api/plugins/{plugin_name}/install-deps")
 def install_plugin_deps(plugin_name: str, _=Depends(require_login)):
-    """Install missing pip dependencies for a plugin.
+    """Install a plugin's packages - its hard `pip_dependencies` and its
+    optional `extra` alike - through the ONE pip engine (core/extras.py): in
+    the background, logged, hosted installs refused, the plugin reloaded when
+    pip is done. The old body ran pip inline with a 120 s timeout, which a
+    large set (the Claude Agent SDK, 250 MB) could never meet. Returns the
+    job state; the page polls /api/system/extras/plugin:<name>.
 
-    Only runs inside conda or venv — refuses on bare system Python.
-    """
-    import subprocess
+    Only runs inside conda or venv — refuses on bare system Python."""
     import sys
+    from core import extras
     from core.plugin_loader import plugin_loader
 
     info = plugin_loader.get_plugin_info(plugin_name)
     if not info:
         raise HTTPException(status_code=404, detail=f"Unknown plugin: {plugin_name}")
-
-    manifest = info.get("manifest", {})
-    missing = plugin_loader._check_dependencies(manifest)
-    if not missing:
-        return {"status": "ok", "message": "All dependencies already installed", "installed": []}
+    _refuse_unverified(plugin_name, info)
+    name = extras.PLUGIN_PREFIX + plugin_name
+    if not extras.known(name):
+        return {"status": "ok", "message": "This plugin declares no packages", "state": "done"}
+    if extras.installed(name):
+        return {"status": "ok", "message": "All dependencies already installed", "state": "done"}
 
     # Environment safety gate
     conda_env = _conda_env_name()
@@ -1585,47 +1668,14 @@ def install_plugin_deps(plugin_name: str, _=Depends(require_login)):
     if not conda_env and not in_venv:
         raise HTTPException(status_code=400, detail=(
             "Sapphire is running in system Python — auto-install disabled for safety. "
-            f"Run manually: {plugin_loader.pip_hint(missing)}"
+            f"Run manually: {plugin_loader.pip_hint(extras._spec(name)['specs'])}"
         ))
-
-    env_label = f"conda:{conda_env}" if conda_env else f"venv:{os.path.basename(sys.prefix)}"
-    logger.info(f"[PLUGINS] Installing deps for {plugin_name} in {env_label}: {missing}")
-
     try:
-        result = subprocess.run(
-            [sys.executable, "-m", "pip", "install", *missing],
-            capture_output=True, text=True, timeout=120,
-            encoding='utf-8', errors='replace',
-        )
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=504, detail="pip install timed out (120s)")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"pip install failed: {e}")
-
-    if result.returncode != 0:
-        return JSONResponse(status_code=500, content={
-            "status": "error", "message": "pip install failed",
-            "output": result.stderr or result.stdout, "command": plugin_loader.pip_hint(missing),
-        })
-
-    # Verify deps are now importable
-    still_missing = plugin_loader._check_dependencies(manifest)
-
-    # Auto-reload the plugin if all deps are now satisfied
-    if not still_missing:
-        try:
-            plugin_loader.reload_plugin(plugin_name)
-            logger.info(f"[PLUGINS] Auto-reloaded {plugin_name} after dep install")
-        except Exception as e:
-            logger.warning(f"[PLUGINS] Dep install OK but reload failed for {plugin_name}: {e}")
-
-    return {
-        "status": "ok" if not still_missing else "partial",
-        "installed": [d for d in missing if d not in still_missing],
-        "still_missing": still_missing,
-        "output": result.stdout,
-        "env": env_label,
-    }
+        job = extras.start(name)
+    except extras.ExtraError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    logger.info(f"[PLUGINS] installing packages for {plugin_name} (extras job)")
+    return {"status": "started" if job.get("state") == "running" else job.get("state"), **job}
 
 
 # ── Per-plugin conda environments (core/plugin_envs.py) ──
@@ -1639,9 +1689,13 @@ async def build_plugin_env(plugin_name: str, _=Depends(require_login)):
     info = plugin_loader.get_plugin_info(plugin_name)
     if not info:
         raise HTTPException(status_code=404, detail=f"Unknown plugin: {plugin_name}")
+    _refuse_unverified(plugin_name, info)
     env_spec = info.get("manifest", {}).get("environment")
     if not env_spec:
         raise HTTPException(status_code=400, detail=f"{plugin_name} declares no environment")
+    why = plugin_envs.platform_refusal(info.get("manifest", {}))
+    if why:
+        raise HTTPException(status_code=400, detail=why)
     if not plugin_envs.find_conda():
         raise HTTPException(status_code=400, detail=(
             "conda not found — install Miniconda to build plugin environments"))
@@ -1689,10 +1743,7 @@ async def remove_plugin_env(plugin_name: str, _=Depends(require_login)):
 
 
 def _require_known_plugin(plugin_name: str):
-    """404 if plugin doesn't exist in merged config or backend loader."""
-    merged = _get_merged_plugins()
-    if plugin_name in merged.get("plugins", {}):
-        return
+    """404 if the loader doesn't know the plugin."""
     try:
         from core.plugin_loader import plugin_loader
         if plugin_loader.get_plugin_info(plugin_name):
@@ -1842,13 +1893,26 @@ def _propagate_settings_change(plugin_name: str, effective: dict):
     except Exception as e:
         logger.debug(f"settings-saved provider notify skipped: {e}")
 
+    # Client mode (manifest environment.client) is a setting: a save that
+    # flips it stops or starts the plugin's services. Off the request: a
+    # stop can take seconds.
+    try:
+        from core.plugin_loader import plugin_loader as _pl
+        if ((_pl.get_plugin_info(plugin_name) or {}).get("manifest", {})
+                .get("environment", {}) or {}).get("client"):
+            threading.Thread(target=_pl.sync_client_mode, args=(plugin_name,),
+                             daemon=True, name=f"client-mode-{plugin_name}").start()
+    except Exception as e:
+        logger.warning(f"[{plugin_name}] client mode sync failed: {e}")
+
     # Daemon plugins were never told their settings changed — a value read at
     # construct time stayed frozen until restart (Discord hunt 2.13.0, row 80).
     # Opt-in, same shape as the provider hook: daemon.on_settings_saved(settings).
     try:
         from core.plugin_loader import plugin_loader as _pl
-        _info = _pl.get_plugin_info(plugin_name) or {}
-        _daemon = _info.get("daemon_module")
+        # The live entry: get_plugin_info() is a clean copy without the module,
+        # so this hook never fired for anyone until 2026-10-26.
+        _daemon = (_pl._plugins.get(plugin_name) or {}).get("daemon_module")
         if _daemon is not None and hasattr(_daemon, "on_settings_saved"):
             _daemon.on_settings_saved(dict(effective))
     except Exception as e:
@@ -2317,35 +2381,52 @@ async def list_bitcoin_wallets(request: Request, _=Depends(require_login)):
 
 @router.put("/api/bitcoin/wallets/{scope}")
 async def set_bitcoin_wallet(scope: str, request: Request, _=Depends(require_login)):
-    """Create or import a bitcoin wallet for a scope."""
+    """Make a bitcoin wallet for a scope, or rename one. A key already there is
+    never replaced here: a replaced key is money gone for good, and this route
+    cannot ask which key it is replacing. The Bitcoin plugin's own route can
+    (/api/plugin/bitcoin/wallet/{scope}, core/plugins/bitcoin/wallets.py)."""
     from core.credentials_manager import credentials
     data = await request.json() or {}
-    wif = data.get('wif', '').strip()
-    label = data.get('label', '').strip()
+    wif = str(data.get('wif') or '').strip()
+    label = str(data.get('label') or '').strip()
     generate = data.get('generate', False)
 
+    stored = credentials.get_bitcoin_wallet(scope).get('wif', '')
+    # listed with no readable key: the key is in the file, this machine cannot decrypt it
+    exists = bool(stored) or any(w.get('scope') == scope for w in credentials.list_bitcoin_wallets())
+
     if generate:
+        if exists:
+            raise HTTPException(status_code=409, detail=f"A wallet named '{scope}' already exists. "
+                                                        "Generate never replaces a key.")
         try:
             from bit import Key
-            key = Key()
-            wif = key.to_wif()
+            wif = Key().to_wif()
         except ImportError:
             raise HTTPException(status_code=500, detail="bit library not installed")
 
     # If no new WIF provided, keep existing (label-only update)
-    if not wif:
-        existing = credentials.get_bitcoin_wallet(scope)
-        wif = existing.get('wif', '')
+    wif = wif or stored
     if not wif:
         raise HTTPException(status_code=400, detail="WIF key is required (or set generate=true)")
 
-    # Validate the WIF
     try:
         from bit import Key
-        key = Key(wif)
-        address = key.address
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid WIF key: {e}")
+        address = Key(wif).address
+    except ImportError:
+        raise HTTPException(status_code=500, detail="bit library not installed")
+    except Exception:
+        # no detail: bit's error quotes what was typed, and that may be most of a real key
+        raise HTTPException(status_code=400, detail="That is not a valid private key (WIF).")
+
+    if exists and wif != stored:
+        try:
+            same = bool(stored) and Key(stored).address == address
+        except Exception:
+            same = False
+        if not same:
+            raise HTTPException(status_code=409, detail=f"The wallet '{scope}' already has a key, and this route "
+                                                        "never replaces one. Replace it in Settings > Plugins > Bitcoin.")
 
     if credentials.set_bitcoin_wallet(scope, wif, label):
         from core.event_bus import publish, Events
@@ -2685,6 +2766,56 @@ def _check_plugin_bearer(plugin_name: str, request: Request) -> bool:
     return secrets.compare_digest(token, expected)
 
 
+SOCKETS_PER_PLUGIN = 8     # open WebSockets one plugin may hold at once
+
+
+@router.websocket("/ws/plugin/{plugin_name}/{path:path}")
+async def plugin_socket(websocket: WebSocket, plugin_name: str, path: str):
+    """A plugin's own WebSocket (manifest `capabilities.sockets`). Core does the
+    door the way /ws/conversation does - session cookie + Origin == Host, no
+    bearer - then hands the accepted socket to `await handler(websocket,
+    settings)`. The handler runs as its own task so unloading the plugin can
+    cancel it (plugin_loader._unregister_sockets). Close codes: 4401 not
+    logged in, 4404 no such socket, 4429 the plugin's sockets are full,
+    4410 the plugin went away mid-socket."""
+    from core.auth import require_login_ws
+    from core.plugin_loader import plugin_loader
+
+    if not await require_login_ws(websocket):
+        return                                           # closed 4401 inside
+    handler = plugin_loader.get_socket_handler(plugin_name, path)
+    await websocket.accept()
+    if handler is None:
+        await websocket.close(code=4404)
+        return
+    loop = asyncio.get_running_loop()
+    task = loop.create_task(handler(websocket, settings=plugin_loader.get_plugin_settings(plugin_name)))
+    if not plugin_loader.socket_opened(plugin_name, task, loop, SOCKETS_PER_PLUGIN):
+        task.cancel()
+        await websocket.close(code=4429)
+        return
+    code = 1000
+    try:
+        await task
+    except asyncio.CancelledError:
+        if not task.cancelled():
+            raise                                        # the server itself is stopping
+        code = 4410
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.warning(f"[PLUGINS] {plugin_name} socket '{path}' failed: {e!r}")
+        code = 1011
+    finally:
+        plugin_loader.socket_closed(plugin_name, task)
+        if not task.done():
+            task.cancel()
+    try:
+        await websocket.close(code=code)
+    except Exception:
+        pass                                             # already closed by the peer or the handler
+
+
 @router.api_route("/api/plugin/{plugin_name}/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
 async def plugin_route_dispatch(plugin_name: str, path: str, request: Request):
     """Dispatch requests to plugin-registered HTTP routes.
@@ -2716,20 +2847,26 @@ async def plugin_route_dispatch(plugin_name: str, path: str, request: Request):
         token = auth[len('Bearer '):].strip() if auth.startswith('Bearer ') else ''
         if token:
             identity = f"bearer:{hashlib.sha256(token.encode()).hexdigest()[:16]}"
+    result = plugin_loader.get_route_handler(plugin_name, request.method, path)
+    if not result:
+        raise HTTPException(status_code=404, detail="Route not found")
+
+    handler, path_params, opts = result
+
     # Verb-split rate limits — read-only GETs get more headroom for live
     # polling UIs (Trinity pane viewer, Status dashboard, etc.) while
     # state-changing verbs stay tight at 30/min. Originally a single bucket
     # at 30 caught Trinity's pane-poll burst plus session-list polling and
     # showed "rate limited — backing off" mid-watch. 2026-04-30.
-    max_calls = 60 if request.method == 'GET' else 30
-    check_endpoint_rate(request, f"plugin_route:{plugin_name}:{request.method}",
-                        max_calls=max_calls, identity=identity)
-
-    result = plugin_loader.get_route_handler(plugin_name, request.method, path)
-    if not result:
-        raise HTTPException(status_code=404, detail="Route not found")
-
-    handler, path_params = result
+    # A route declared `media: true` is a file door for a <video>, <audio>
+    # or <img>: a seeking player fires Range requests in bursts and a
+    # thumbnail grid is one GET per tile, so its GETs are not metered (core's
+    # own file lanes never were). Its other verbs stay metered. 2026-10-10.
+    # `live`: a viewer's feed or its status poll, unmetered for GET the same way.
+    if not ((opts.get('media') or opts.get('live')) and request.method == 'GET'):
+        max_calls = 60 if request.method == 'GET' else 30
+        check_endpoint_rate(request, f"plugin_route:{plugin_name}:{request.method}",
+                            max_calls=max_calls, identity=identity)
 
     # Parse request body for POST/PUT/DELETE (skip for multipart — handler
     # reads form directly). DELETE included 2026-07-19: confirm tokens ride

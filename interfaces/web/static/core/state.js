@@ -37,6 +37,9 @@ let ttsEnabled = true;
 let sttEnabled = true;
 let sttReady = true;
 let promptPrivacyRequired = false;
+// Vault open + public, non-mode chat: a send opens the private picker
+// (shared/private-picker.js). Painted by scene.js off /api/status.
+let privateGate = false;
 let convMode = { enabled: false, source: null };   // written by features/convo.js only
 
 // State getters/setters
@@ -55,10 +58,13 @@ export const getIsCancelling = () => isCancelling;
 export const setIsCancelling = (val) => { isCancelling = val; };
 // A tab that lost the feed of its own turn stops being its owner: the
 // controller goes, isProc stays — main.js's typing mirror holds the button and
-// Stop routes through /api/cancel by chat (features/viewer.js, 2026-09-15).
+// Stop routes through /api/cancel by chat (regen/continue lanes, 2026-09-15;
+// a typed send follows its own ticket instead - send-handlers.js, 2026-10-08).
 export const releaseOwnership = () => { currentAbortController = null; isCancelling = false; };
 export const getPromptPrivacyRequired = () => promptPrivacyRequired;
 export const setPromptPrivacyRequired = (val) => { promptPrivacyRequired = val; };
+export const getPrivateGate = () => privateGate;
+export const setPrivateGate = (val) => { privateGate = !!val; };
 export const getConvo = () => convMode;
 export const setConvo = (v) => { convMode = { enabled: !!v?.enabled, source: v?.source || null }; };
 

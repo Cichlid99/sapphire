@@ -4,9 +4,9 @@ Sapphire automatically backs up your data so you can recover from mistakes, corr
 
 ## What it is
 
-Backups are plain `.tar.gz` archives of the entire `user/` directory, written to `user_backups/` next to it. A scheduler creates them daily and rotates old ones out by tier; the Update button takes one automatically before pulling new code; and any backup — scheduled, manual, or a file you carried in from another machine — restores through the UI without touching a terminal.
+Backups are plain `.tar.gz` archives of the entire `user/` directory, written to `user_backups/` next to it (or any folder you pick — see [Where backups are stored](#where-backups-are-stored)). A scheduler creates them daily and rotates old ones out by tier; the Update button takes one automatically before pulling new code; and any backup — scheduled, manual, or a file you carried in from another machine — restores through the UI without touching a terminal.
 
-One design line worth knowing: **local backups are deliberately plaintext.** They sit on the same disk as the live data, so encrypting them at rest would protect nothing and would cost you everything if you lost the password. Encryption happens only when a backup *leaves* the machine — see [Offsite backups](#offsite-backups-remembrance-plugin) below.
+One design line worth knowing: **local backups are plaintext by default.** They sit on the same disk as the live data, so encrypting them at rest protects little and costs you everything if you lose the password. Anything that *leaves* the machine — a device's SD card, a folder on another box, the offsite vault — is always encrypted first. You can turn encryption on for local backups too; see [Encryption](#encryption) below.
 
 ## Using it
 
@@ -15,9 +15,10 @@ One design line worth knowing: **local backups are deliberately plaintext.** The
 | Data | Location | In Backup |
 |------|----------|-----------|
 | Chat history | `user/history/` | Yes |
-| Memories | `user/memory.db` | Yes |
-| Knowledge & People | `user/knowledge.db` | Yes |
-| Goals | `user/goals.db` | Yes |
+| Memory: the Mind (memories, self, entities, library, goals) | `user/memory/mind.db` | Yes |
+| Your entity templates | `user/mind_palace/templates/` | Yes |
+| Chat documents' PDF originals | `user/documents/` | Yes |
+| Legacy memory engine, if you ran it | `user/memory.db`, `user/knowledge.db`, `user/goals.db` | Yes |
 | Prompts | `user/prompts/` | Yes |
 | Personas | `user/personas/` | Yes |
 | Toolsets | `user/toolsets/` | Yes |
@@ -37,11 +38,14 @@ Story journals and game saves live *inside* the chat database, so they ride alon
 
 | Data | Location | Why |
 |------|----------|-----|
-| API keys & credentials | `~/.config/sapphire/credentials.json` | Security — credentials are stored outside `user/` deliberately. They're encrypted with a machine-identity key and excluded from backups. |
+| API keys & credentials | `credentials.json` in the config folder (Linux `~/.config/sapphire/`, Windows `%APPDATA%\Sapphire\`, macOS `~/Library/Application Support/Sapphire/`) | Security — credentials are stored outside `user/` deliberately and are never in a backup. The file is readable by your user only (Linux and macOS). Account secrets (email and other account passwords, sign-in tokens, the backup password, a Bitcoin key) are scrambled with a key tied to this machine; LLM and service API keys, the SOCKS login and the Home Assistant token are stored as plain text in that file. |
+| Browser plugin profiles | `user/browser/` | The browser plugin's live cookies, logins and history. Never backed up; after a restore her browser starts logged out. |
 | MCP inbound auth keys | `user/plugin_state/*_mcp_key.json` | Plaintext bearer keys for plugins exposing MCP servers. Re-issued from the plugin UI on restore. |
 | MCP outbound bearer keys | `user/webui/plugins/mcp_client.json` | Plaintext `Authorization` headers for external MCP servers Sapphire connects to. Re-enter from the plugin's settings on restore. |
 | Health-check API token | `user/sapphire-health.token` | Live credential — re-minted by the health script. |
 | Downloaded models | `user/models/` | Rebuildable cache by contract — everything under it is re-downloaded on first use. Keeps backups from carrying hundreds of MB of model blobs. |
+| Game files | `user/game-room/library/` | Files you uploaded for Game Room games from your own copies (a WAD, a ROM). Keep the originals: a restore does not bring these back, you upload them again. Your saves are in the chat database and are backed up. |
+| What ComfyUI made | `user/comfyui/outputs/` | Pictures and videos from the ComfyUI plugin. One video can be larger than the rest of a backup, so they are left out unless you switch on **Include these in backups** in Settings > Plugins > ComfyUI. While they are out, a restore does not bring them back: copy that folder yourself to keep it safe. Your workflows (`user/comfyui/workflows/`) are always backed up. |
 | Backup files themselves | `user_backups/` | Backups don't back up other backups. |
 | In-flight `.tmp` files + `.bad-*` quarantine files | various | Either half-written or corrupted-state forensics, not data. |
 | Symlinks & hardlinks | various | Tar would store the target *path* (a private-location leak once backups go offsite) and they don't restore cleanly cross-platform. |
@@ -54,7 +58,7 @@ Private (🔒) chats ride the archive as ciphertext, but backups taken **before*
 
 ### Automatic backups
 
-A scheduler runs daily at the hour you pick (`BACKUPS_HOUR`, default 3 AM local). Three tiers rotate automatically, plus two more that fill on their own:
+A scheduler runs daily at the hour you pick (`BACKUPS_HOUR`, default 3 AM local). A computer that was off or asleep at that hour is not skipped: when Sapphire starts and the newest backup is more than 26 hours old (or there is none), one runs five minutes later. Three tiers rotate automatically, plus two more that fill on their own:
 
 | Tier | When created | Default retention |
 |------|--------------|-------------------|
@@ -110,7 +114,23 @@ sapphire/
 
 For Docker installs, this maps to your `sapphire-backups/` volume.
 
+**Pick your own folder.** `BACKUPS_DIR` (Settings > Backup) moves the whole folder: an absolute path (a second disk, a NAS mount, a USB stick) or one relative to the Sapphire folder; `~` expands. A folder inside `user/` is refused (backups would back up backups), and one that can't be written falls back to the default — the health strip at the top of the page always names the folder really in use.
+
+**Where devices come from.** A satellite with a card, this computer with a folder (a USB stick, or a mounted NAS share, which is always sealed), or an SSH machine with a backup folder on its Backup tab (a Raspberry Pi, a server: `scp` carries the file, its `sha256sum` is checked). All of them appear in [Settings > Devices](DEVICES.md).
+
+**Send to devices**, beside Backup Now, sends the newest backup to every device that holds backups right now, sealed first, and the line under it says who those devices are and how the last send went. The nightly run does the same on its own for every device that is online at the time. For a different rhythm per device — weekly to the card, nightly to a USB stick — make a **Device** task in Triggers > Scheduled ([Continuity](CONTINUITY.md)): pick the device, `storage`, `backup`, and a cron. No AI is involved.
+
+**Open a backup without Sapphire.** Four small files sit beside the archives: `open-backup.sh` (Linux/macOS), `open-backup.bat` (Windows, double-click), `decrypt_backup.py` and a `README.txt`. Run the script, pick a backup, and it unpacks into a folder next to it — plain `.tar.gz` needs only `tar`; an encrypted `.sapphirebak` asks for your password and needs Python with `pip install cryptography`. Sapphire writes the same files onto every device and folder it backs up to, so a card pulled from a dead box restores on any PC.
+
 You can download any backup from the list in Settings > Backup (or `GET /api/backup/download/{filename}`). Keep a copy off-machine — or let the [Remembrance plugin](#offsite-backups-remembrance-plugin) do it for you.
+
+### Encryption
+
+One **backup password** covers everything Sapphire seals: backups sent to devices and folders ([Device backups](DEVICES.md)), the offsite vault, and — if you turn it on — local backups. Set it in **Settings > Backup > Encryption**. It is stored scrambled in the config folder (machine-bound; `~/.config/sapphire/` on Linux), never inside a backup. **Write it down.** A sealed backup opens with this password and nothing else — not even us. On a new machine, restore-from-file asks for it.
+
+**Encrypt local backups too** (`BACKUPS_ENCRYPT_LOCAL`, off by default) seals every new local backup as a `.sapphirebak` and keeps no plain copy. Turning it on goes through an I-UNDERSTAND confirmation. The one rule it enforces: *if encryption is on and no password is set, no backup is made* — never a plain one in its place. The health strip says so loudly, and the scheduled run publishes a health alert. Backups already in the folder stay as they are.
+
+Everything that leaves the machine is encrypted whatever this switch says. There is no setting that sends plaintext to a device or the vault; only a folder on *this* machine (a USB stick) can opt out.
 
 ### Restoring — the one-click way
 
@@ -197,20 +217,20 @@ The **Remembrance** plugin (disabled by default) ships encrypted backups of `use
 
 1. Get a server URL, tenant ID, and API key from the vault owner.
 2. Enable the plugin, then open **Settings > Plugins > Remembrance**: enter the server details → **Save** → **Test**.
-3. Set your **encryption password** in the same panel. Nothing uploads without it.
+3. Set your **backup password** in **Settings > Backup > Encryption** (one password for the vault, devices and local backups). Nothing uploads without it.
 
 ### Three ways to back up
 
 - **Manual** — the "Back up now (offsite)" button on the plugin panel.
 - **AI tool** — `remembrance_backup`: called with no comment it reports vault status; with a comment it creates and uploads a labeled backup (kept long-term).
-- **Automatic** — with auto-backup on, an hourly check uploads once a day at your configured hour (default: one hour after the local backup run). Cadence mirrors the local rhythm: monthly on the 1st, weekly on Sunday, daily otherwise.
+- **Automatic** — with auto-backup on, it uploads once a day at your configured **Backup hour** (default 4). Cadence mirrors the local rhythm: monthly on the 1st, weekly on Sunday, daily otherwise.
 
 ### How it protects you
 
 - Encryption is password-derived **AES-256-GCM** (scrypt key derivation) in a framed format — a multi-GB backup encrypts in flat memory, and any truncation or tampering fails loudly on decrypt. Encrypted files use the `.sapphirebak` extension.
 - Every upload is preceded by a **ciphertext check** — the file must *not* open as a tar and must carry the encrypted-backup header. A plaintext slip blocks the upload and logs CRITICAL.
 - Downloads are **sha256-verified** before decrypting.
-- The API key and encryption password are stored scrambled in `~/.config/sapphire/` — never inside a backup.
+- The API key and encryption password are stored scrambled in the config folder (`~/.config/sapphire/` on Linux) — never inside a backup.
 - The plugin panel has its own **Offsite excludes** and size cap, layered on top of your local exclude patterns.
 
 ### Restoring from offsite
@@ -232,6 +252,8 @@ The plugin panel lists your vault backups, each with a restore (↻) button — 
 | `BACKUPS_KEEP_UPDATE` | `3` | Pre-update backups to keep | settings.json / API only |
 | `BACKUPS_EXCLUDE_PATTERNS` | (empty) | Glob patterns excluded from backups, one per line | Settings > Backup — "Exclude from backups" box |
 | `BACKUPS_MAX_SIZE_WARN_MB` | `2048` | Size estimate above this shows a warning | Settings > Backup |
+| `BACKUPS_DIR` | (empty) | Folder for local backups; empty = `user_backups/` | Settings > Backup |
+| `BACKUPS_ENCRYPT_LOCAL` | `false` | Seal local backups with the backup password | Settings > Backup — Encryption box (I-UNDERSTAND gate) |
 
 Any `KEEP` value set to `0` pauses that tier: nothing new is created, existing backups are kept.
 
@@ -258,29 +280,21 @@ Any `KEEP` value set to `0` pauses that tier: nothing new is created, existing b
 
 ## Reference for AI
 
-Local plain-tar backups of user/ with tiered rotation + offline-at-boot restore; offsite encryption via remembrance plugin. Settings tab: Backup.
+Local tar backups of user/ (plain by default, optionally sealed) with tiered rotation and a restore applied at the next boot. Settings tab: Backup.
 
-SETTINGS KEYS (defaults): BACKUPS_ENABLED=true, BACKUPS_HOUR=3, BACKUPS_KEEP_DAILY=7, BACKUPS_KEEP_WEEKLY=4, BACKUPS_KEEP_MONTHLY=3, BACKUPS_KEEP_MANUAL=5, BACKUPS_KEEP_UPDATE=3 (no UI field), BACKUPS_EXCLUDE_PATTERNS=[] (UI textarea, auto-saves), BACKUPS_MAX_SIZE_WARN_MB=2048. KEEP<=0 = pause tier (no create, no purge).
+YOU have no backup tool of your own. The user does it in Settings > Backup: **Backup Now** (a manual backup; the newest 5 are kept), ↻ on a row to restore, or **Restore from a file**. `remembrance_backup` is the OFFSITE copy only (Remembrance plugin, off by default): no comment = vault status, a comment = a labeled manual backup.
 
-MECHANISM:
-- Archive = user/ → user_backups/sapphire_{YYYY-MM-DD}_{HHMMSS}_{type}.tar.gz; types daily/weekly/monthly/manual/pre_update (pre_update lists under "update" tier). LOCAL BACKUPS ARE PLAINTEXT BY DESIGN; encryption only on egress (remembrance). Legacy encrypted local .sapphirebak files still list (🔒) and restore.
-- SQLite: live *.db NEVER tar'd — sqlite3 backup API snapshots each to staging, added at live arcnames; live db/-wal/-shm excluded from walk. Snapshot failure → DB OMITTED from that backup (log: "DB snapshot failed for X ... OMITTED"); retried next run. WAL checkpoint beforehand is best-effort trim only, no longer gates inclusion. Pre-update backup passes require_complete=True → refuses instead of shipping without a busy DB.
-- Always-excluded privacy floor (regardless of patterns): *_mcp_key.json, mcp_client.json, sapphire-health.token, *.tmp/.tmp.*, .bad-*, symlinks/hardlinks; user/models/ excluded as rebuildable cache. Credentials live outside user/ (~/.config/sapphire/) — never in archive.
-- Durability: write .partial → chmod 0600 → atomic rename; 0-files-after-exclusions refused; unreadable files skipped w/ warning; create+rotate serialized under one lock.
-- Scheduler: daily at BACKUPS_HOUR (bad value → falls back to 3, loop never dies). Housekeeping first: integrity_check daily, VACUUM Sundays. Integrity failure → sentinel user/health/CORRUPT_{db}_{ts}.flag + sapphire_health_alert event → create+rotate HALT until user deletes flag(s).
-- Estimate: POST /api/backup/estimate {patterns[],extra_patterns[]} → uncompressed total, excluded bytes, per-top-level breakdown, over_warn vs BACKUPS_MAX_SIZE_WARN_MB. UI "Check size" previews unsaved patterns.
+SETTINGS KEYS (defaults): BACKUPS_ENABLED=true, BACKUPS_HOUR=3, BACKUPS_KEEP_DAILY=7, BACKUPS_KEEP_WEEKLY=4, BACKUPS_KEEP_MONTHLY=3, BACKUPS_KEEP_MANUAL=5, BACKUPS_KEEP_UPDATE=3 (no UI field), BACKUPS_EXCLUDE_PATTERNS=[] (UI textarea, auto-saves), BACKUPS_MAX_SIZE_WARN_MB=2048, BACKUPS_DIR="" (empty = user_backups/ beside user/; a folder inside user/ is refused), BACKUPS_ENCRYPT_LOCAL=false. KEEP<=0 pauses that tier.
 
-RESTORE FLOW:
-- UI: Settings > Backup — per-row ↻ (POST /api/backup/restore {filename,password}) or upload (POST /api/backup/restore-upload multipart file+password; accepts .tar.gz/.sapphirebak). Server decrypts if needed, validates (gzip tar rooted at user/, path-traversal + Windows-reserved-name checks), stages user_restore/pending.tar.gz + pending_restore.json, schedules restart.
-- At boot, main.py applies pending restore BEFORE app spawn: extract → user/ becomes user.old (prior user.old → user.old.prev) → swap. Failure = rollback, existing user/ kept, marker cleared (never loop-retries). Own backups extract trusted/faithful; uploads use tarfile 'data' filter; symlinks/hardlinks/devices never extracted.
-- Outcome: user_restore/last_restore_result.json → GET /api/backup/restore-result → UI banner; DELETE same route dismisses. Works in Docker (container CMD is the main.py supervisor).
+WHAT IS IN ONE: user/ → sapphire_{YYYY-MM-DD}_{HHMMSS}_{type}.tar.gz (.sapphirebak when sealed, listed with 🔒); types daily/weekly/monthly/manual/pre_update. Databases are snapshotted, never copied live; one that is busy is OMITTED from that backup (log "DB snapshot failed … OMITTED") and caught next run.
+NEVER IN ONE: credentials (API keys, passwords: they live in the config folder outside user/), user/models/ (re-downloaded), user/browser/ (browser logins: a restore starts her browser logged out), user/game-room/library/ (uploaded game files), user/comfyui/outputs/ unless the ComfyUI plugin's switch is on, MCP keys, the health token, symlinks.
 
-ROUTES: GET /api/backup/list, GET /api/backup/health (enabled, sentinels, halted, scheduler_alive, newest{filename,size,age_hours}, last_scheduled_result, last_backup_error → health strip), POST /api/backup/create {type: daily|weekly|monthly|manual}, POST /api/backup/estimate, DELETE /api/backup/delete/{filename}, GET /api/backup/download/{filename}, POST /api/backup/restore, POST /api/backup/restore-upload, GET/DELETE /api/backup/restore-result. All require auth.
+WHEN: daily at BACKUPS_HOUR; and 5 minutes after start when the newest backup is older than 26 h (a machine that was off at 3 AM). A database check runs first every day (VACUUM on Sundays).
 
-OFFSITE (plugins/remembrance, default_enabled=false):
-- Zero-knowledge: scrypt-derived AES-256-GCM, framed format (magic SAPPHIREBAK, per-frame nonce + frame-index AAD, EOF marker → truncation/reorder/tamper all fail loudly), ext .sapphirebak. Password loss = unrecoverable.
-- Flow: core creates plain tar (plugin extra excludes + size cap offsite_max_mb=2048) → encrypt → verify-ciphertext-or-refuse (CRITICAL log) → upload. Download sha256-verified before decrypt.
-- Cron: hourly check, uploads at offsite_cron_hour (default BACKUPS_HOUR+1) when auto_enabled; cadence monthly (1st) / weekly (Sun) / daily. Failure surfaces to user; success silent.
-- Tool: remembrance_backup — no comment → vault status; comment → labeled manual backup (kept long-term).
-- Creds (server URL/tenant/API key/encryption password) scrambled in ~/.config/sapphire/, never in backups. Restore: panel ↻ → same staged-restart flow.
-- Standalone recovery: tools/decrypt_backup.py (needs only python + cryptography pkg + password) → .tar.gz → tar -xzf.
+ENCRYPTION: one backup password (Settings > Backup > Encryption), stored scrambled on this machine, never inside a backup. A backup sent to another machine (a satellite's card, an SSH host, the offsite vault) is always sealed; a folder on this computer set up as a backup device can opt out. BACKUPS_ENCRYPT_LOCAL on + no password = NO backup is made (never a plain one in its place). A lost password = those backups cannot be opened, by anyone. Standalone recovery: tools/decrypt_backup.py (python + the cryptography package + the password).
+
+RESTORE: ↻ or an uploaded .tar.gz / .sapphirebak → checked, staged, Sapphire restarts → at boot user/ becomes user.old (the one before it: user.old.prev) and the backup takes its place. A failed restore rolls back and keeps the current user/. A banner says how it went.
+
+FIXES: "Backups HALTED" = a database failed its daily check → fix or restore it, then delete the user/health/CORRUPT_*.flag file(s); nothing is backed up until then · "Wrong password or corrupted backup" = no way around it · a backup smaller than expected = your exclude patterns, the never-in-one list, or an omitted busy database · restored on another machine and the API keys are gone = expected, credentials never ride a backup · more: section='Quick Troubleshooting'. Routes: API.md (Backup).
+
+OFFSITE (plugin remembrance): zero-knowledge AES-256-GCM, .sapphirebak. One run a day at offsite_cron_hour (default 4) when auto is on; cadence monthly (1st) / weekly (Sun) / daily; cap offsite_max_mb=2048. Every upload is checked to be ciphertext first; downloads are sha256-verified. A failure is shown to the user, success is silent.

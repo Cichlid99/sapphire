@@ -53,6 +53,8 @@ def _fsync_dir(path):
 
 class SettingsManager:
     """Manages application settings with hot-reload and persistence."""
+    corrupt_error = None     # see __init__ (class default: test doubles skip __init__)
+    forced_defaults = False  # the file was unreadable at BOOT: nothing of theirs is loaded
     
     # Serializes every settings.json tmp-write+rename across ALL instances.
     # CLASS attribute on purpose: (1) all four persist sites share ONE tmp
@@ -69,6 +71,10 @@ class SettingsManager:
         self._user = {}
         self._config = {}
         self._runtime = {}  # Non-persisted runtime overrides (survive file reload)
+        # Why user/settings.json can't be read, or None. While set every save
+        # is refused (Krem, hunt 21): the file is the person's, and the
+        # defaults she runs on meanwhile must not quietly look like theirs.
+        self.corrupt_error = None
         self._reload_callbacks = {}
         self._lock = threading.RLock()
         
@@ -155,17 +161,38 @@ class SettingsManager:
         # Auth is now handled entirely by core/setup.py using ~/.config/sapphire/secret_key or %APPDATA%\Sapphire\
         # Remove legacy env var handling
     
-    def _load_user_settings(self):
-        """Load user/settings.json if exists"""
+    def _load_user_settings(self, keep=False):
+        """Load user/settings.json if exists.
+
+        keep=True is a reload of a running Sapphire: a file that can't be
+        parsed (a typo mid-edit) leaves the settings she already has in place.
+        Falling to defaults there turned her voice and ears off and swapped
+        the embedder under her memory, without the confirmation that swap is
+        guarded by. Only a boot has nothing to keep (forced_defaults)."""
         user_path = self.BASE_DIR / 'user' / 'settings.json'
         if user_path.exists():
             try:
                 with open(user_path, 'r', encoding='utf-8-sig') as f:
                     nested = json.load(f)
                 self._user = self._flatten_dict(nested)
+                self.corrupt_error = None
+                self.forced_defaults = False
                 logger.info(f"Loaded user settings from {user_path}")
             except Exception as e:
+                if keep and not self.forced_defaults:
+                    logger.error(f"Corrupt settings file at {user_path}: {e} — keeping the settings already loaded")
+                    self.corrupt_error = (
+                        f"Your settings file (user/settings.json) can't be read ({e}). Sapphire is keeping the "
+                        f"settings she already had and won't save changes over the file. Fix the file, or reset "
+                        f"settings in Settings › System.")
+                    return
                 logger.error(f"Corrupt settings file at {user_path}: {e} — using defaults until fixed")
+                self.forced_defaults = True
+                self.corrupt_error = (
+                    f"Your settings file (user/settings.json) can't be read ({e}), so Sapphire is running on "
+                    f"default settings and won't save changes over it. Internet requests are held until then "
+                    f"(your proxy setting is in that file); your local network still works. Fix the file "
+                    f"(a copy is beside it as settings.json.corrupt) or reset settings in Settings › System.")
                 try:
                     backup = user_path.with_suffix('.json.corrupt')
                     shutil.copy2(user_path, backup)
@@ -240,10 +267,180 @@ class SettingsManager:
         except Exception as e:
             logger.error(f"[SETTINGS] Failed to persist migration: {e}")
 
+    def _migrate_setup_state(self):
+        """The old setup wizard stored an int step (0-4; 3 = its last required
+        step done, 4 = finished) under SETUP_WIZARD_STEP. The new wizard
+        (2026-10-22, tmp/setup-wizard-plan.md) stores SETUP_COMPLETE /
+        SETUP_STEP / SETUP_CONSENT. An install that reached 3 or 4 is complete;
+        anything else starts the new wizard. The old key leaves the file (and
+        the `_wizard_steps` comment key that was flattened in with it); it is
+        never reused."""
+        if 'SETUP_WIZARD_STEP' not in self._user and '_wizard_steps' not in self._user:
+            return
+        old = self._user.pop('SETUP_WIZARD_STEP', None)
+        self._user.pop('_wizard_steps', None)
+        try:
+            done = int(old) >= 3
+        except (TypeError, ValueError):
+            done = str(old) == 'complete'
+        # A value the new wizard already wrote wins over the old int.
+        set_complete = done and 'SETUP_COMPLETE' not in self._user
+        if set_complete:
+            self._user['SETUP_COMPLETE'] = True
+        logger.info(f"[SETTINGS] Setup wizard state migrated (old step {old!r} -> "
+                    f"{'complete' if done else 'not complete'})")
+        user_path = self.BASE_DIR / 'user' / 'settings.json'
+        try:
+            with open(user_path, 'r', encoding='utf-8-sig') as f:
+                nested = json.load(f)
+            for box in (nested, nested.get('setup') or {}):
+                box.pop('SETUP_WIZARD_STEP', None)
+                box.pop('_wizard_steps', None)
+            if set_complete:
+                nested.setdefault('setup', {})['SETUP_COMPLETE'] = True
+            with self._save_lock:
+                tmp_path = user_path.with_suffix('.json.tmp')
+                with open(tmp_path, 'w', encoding='utf-8') as f:
+                    json.dump(nested, f, indent=2)
+                    _fsync_file(f)
+                replace_with_retry(tmp_path, user_path)
+                _fsync_dir(user_path.parent)
+                self._last_mtime = user_path.stat().st_mtime
+        except Exception as e:
+            logger.error(f"[SETTINGS] Failed to persist the setup state migration: {e}")
+
+    def _migrate_fireworks_affinity(self):
+        """Fireworks session affinity moved from a host-sniff in openai_compat
+        (per-API-key `user` field) to the generic `{session}` placeholder in
+        extra_body (per-chat, 2026-09-25). Existing Fireworks custom providers
+        get the field once; a hand-typed `user` or broken JSON is left alone."""
+        custom = self._user.get('LLM_CUSTOM_PROVIDERS')
+        if not isinstance(custom, dict):
+            return
+        changed = 0
+        for key, cfg in custom.items():
+            if not isinstance(cfg, dict) or 'fireworks.ai' not in str(cfg.get('base_url') or '').lower():
+                continue
+            raw = cfg.get('extra_body')
+            try:
+                body = raw if isinstance(raw, dict) else (json.loads(raw) if raw else {})
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(body, dict) or 'user' in body:
+                continue
+            body['user'] = '{session}'
+            cfg['extra_body'] = body if (isinstance(raw, dict) or not raw) else json.dumps(body)
+            changed += 1
+        if changed:
+            logger.info(f"[SETTINGS] Fireworks affinity -> extra_body {{session}} on {changed} provider(s)")
+            self.save()
+
+    # Models whose stock max_tokens was 4096 until 2026-10-26 (now 8192). A
+    # frozen copy of that stock is not a choice, so the one-time thinning of
+    # an old full-dict save drops it like any other stock value.
+    _OLD_STOCK_4096 = frozenset({
+        '__fallback__', 'gpt-4o', 'gpt-4o-mini', 'accounts/fireworks/models/gpt-oss-120b',
+        'MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.5', 'MiniMax-M2.1', 'zai-org/GLM-4.7',
+        'Qwen/Qwen3-32B', 'openai/gpt-oss-120b', 'meta-llama/Llama-3.3-70B-Instruct'})
+
+    # Temperature / top_p that were stock until 2026-10-27 and are blank now
+    # (blank = the server's default; Gemini 3 wants its own 1.0). A frozen
+    # copy of them is not a choice either (hunt 20).
+    _OLD_STOCK_SAMPLING = {
+        '__fallback__': (0.7, 0.9), 'gemini-3.8-flash': (0.7, 0.9), 'gemini-3.7-flash': (0.7, 0.9),
+        'gemini-3.5-flash': (0.7, 0.9), 'gemini-3.5-flash-lite': (0.7, 0.9),
+        'gemini-3.1-pro-preview': (0.65, 0.85)}
+
+    _PROVIDER_MAPS = ('LLM_PROVIDERS', 'LLM_CUSTOM_PROVIDERS')
+    _PROVIDER_IDENTITY = ('model', 'base_url', 'enabled', 'template')
+
+    def _thin_providers(self, key, value):
+        """A provider map as only what the user changed: per stock provider,
+        the fields that differ from stock; a provider stock doesn't know is
+        the user's own and stays whole. Every writer hands set() the MERGED
+        map (read-modify-write), which used to freeze every stock value
+        (lmstudio's URL, a core card's model) into settings.json, so no
+        shipped change ever reached that install (scout 2026-11-08). Runtime
+        overrides never persist: an lmstudio base_url equal to
+        LMSTUDIO_BASE_URL is the env's, not the user's.
+
+        The brain itself is never taken back (Krem 2026-11-13): a model, URL,
+        on/off or template the user's file already holds stays there even when
+        it equals stock today. Thinned, the next release's stock change moved
+        that person's model under them - someone who went back to the stock
+        model, or an install whose file predates thinning. A field the file
+        never held is still only the merge's echo and stays out."""
+        stock = self._defaults.get(key) or {}
+        held = self._user.get(key) if isinstance(self._user.get(key), dict) else {}
+        env_lms = os.environ.get('LMSTUDIO_BASE_URL') if key == 'LLM_CUSTOM_PROVIDERS' else None
+        out = {}
+        for name, p in (value or {}).items():
+            base = stock.get(name)
+            if not (isinstance(p, dict) and isinstance(base, dict)):
+                out[name] = p
+                continue
+            theirs = held.get(name) if isinstance(held.get(name), dict) else {}
+            mine = {k: v for k, v in p.items()
+                    if (base.get(k, object()) != v or (k in self._PROVIDER_IDENTITY and k in theirs))
+                    and not (name == 'lmstudio' and k == 'base_url' and env_lms and v == env_lms)}
+            out[name] = mine      # kept even when empty: the entry is still there
+        return out
+
+    def _persisted(self, key, value):
+        """What set()/set_many() store in the user layer for a key."""
+        if key == 'MODEL_GENERATION_PROFILES' and isinstance(value, dict):
+            return self._thin_profiles(value)
+        if key in self._PROVIDER_MAPS and isinstance(value, dict):
+            return self._thin_providers(key, value)
+        return value
+
+    def _thin_profiles(self, user, legacy=False):
+        """MODEL_GENERATION_PROFILES as only what the user changed: per model,
+        the knobs that differ from stock. The core card used to PUT the whole
+        merged map, freezing every model's stock into settings.json so no new
+        default ever reached that install (scout 2026-10-26). A model stock
+        doesn't know is the user's own and stays whole. `legacy` also drops
+        the old 4096 stock (see _OLD_STOCK_4096)."""
+        stock = self._defaults.get('MODEL_GENERATION_PROFILES') or {}
+        out = {}
+        for model, p in (user or {}).items():
+            if model == '_comment':
+                continue        # never the user's own: it is the one-time migration's trigger, and a
+                                # differing copy kept it re-running (and saving) every boot (hunt 21)
+            base = stock.get(model)
+            if model not in stock:
+                out[model] = p
+            elif isinstance(p, dict) and isinstance(base, dict):
+                old = self._OLD_STOCK_SAMPLING.get(model) if legacy else None
+                mine = {k: v for k, v in p.items() if base.get(k, object()) != v
+                        and not (legacy and k == 'max_tokens' and v == 4096 and model in self._OLD_STOCK_4096)
+                        and not (old and (k, v) in (('temperature', old[0]), ('top_p', old[1])))}
+                if mine:
+                    out[model] = mine
+            elif p != base:
+                out[model] = p
+        return out
+
+    def _migrate_generation_profiles(self):
+        """One-time thinning of a frozen full-map save. Self-detecting: every
+        old full-map save carried the defaults' `_comment`, which a thinned map
+        (stock values dropped) never has, so this runs once and goes quiet."""
+        user = self._user.get('MODEL_GENERATION_PROFILES')
+        if not isinstance(user, dict) or '_comment' not in user:
+            return
+        thin = self._thin_profiles(user, legacy=True)
+        self._user['MODEL_GENERATION_PROFILES'] = thin
+        logger.info(f"[SETTINGS] Generation profiles thinned to the user's own values: "
+                    f"{len(user)} entries -> {len(thin)} ({', '.join(sorted(thin)) or 'none'})")
+        self.save()
+
     def _merge_settings(self):
         """Merge defaults with user overrides, deep-merging LLM_PROVIDERS"""
         # Run migration before merge
         self._migrate_providers()
+        self._migrate_fireworks_affinity()
+        self._migrate_setup_state()
+        self._migrate_generation_profiles()
 
         self._config = {**self._defaults, **self._user}
 
@@ -275,14 +472,20 @@ class SettingsManager:
                 merged_custom[key] = user_config
         self._config['LLM_CUSTOM_PROVIDERS'] = merged_custom
 
-        # Deep-merge MODEL_GENERATION_PROFILES so new model profiles from defaults aren't lost
-        if 'MODEL_GENERATION_PROFILES' in self._defaults and 'MODEL_GENERATION_PROFILES' in self._user:
-            self._config['MODEL_GENERATION_PROFILES'] = {**self._defaults['MODEL_GENERATION_PROFILES'], **self._user['MODEL_GENERATION_PROFILES']}
+        # Deep-merge MODEL_GENERATION_PROFILES per model, knob by knob: the user
+        # file holds only changed knobs (_thin_profiles), stock fills the rest
+        if 'MODEL_GENERATION_PROFILES' in self._defaults and isinstance(self._user.get('MODEL_GENERATION_PROFILES'), dict):
+            merged = dict(self._defaults['MODEL_GENERATION_PROFILES'])
+            for model, p in self._user['MODEL_GENERATION_PROFILES'].items():
+                base = merged.get(model)
+                merged[model] = {**base, **p} if isinstance(base, dict) and isinstance(p, dict) else p
+            self._config['MODEL_GENERATION_PROFILES'] = merged
 
         # Managed mode: lock down for Docker resale
         if os.environ.get('SAPPHIRE_MANAGED'):
-            providers = self._config.get('LLM_PROVIDERS', {})
-            providers.pop('lmstudio', None)
+            # lmstudio is a CUSTOM provider (it left LLM_PROVIDERS long ago):
+            # popping it from the core map removed nothing
+            self._config.get('LLM_CUSTOM_PROVIDERS', {}).pop('lmstudio', None)
             self._config['WAKE_WORD_ENABLED'] = False
             if not os.environ.get('SAPPHIRE_UNRESTRICTED'):
                 self._config['ALLOW_UNSIGNED_PLUGINS'] = False
@@ -306,13 +509,17 @@ class SettingsManager:
         # LMSTUDIO_BASE_URL: the Docker/compose contract (docs/DOCKER.md
         # documents it as THE way to point a container at a host LM Studio)
         # — it was documented but read nowhere (hunt 2026-09-04 S8-1).
-        # Runtime-only: env is re-applied every boot, never persisted.
+        # Runtime-only: env is re-applied every boot; _thin_providers keeps
+        # it out of settings.json when a route persists the merged map.
         _lms = os.environ.get('LMSTUDIO_BASE_URL')
         if _lms:
             try:
-                _prov = self._config.get('LLM_PROVIDERS') or {}
+                # the CUSTOM map (where lmstudio lives); a copy, because the
+                # merge hands out the stock defaults dict itself when the
+                # user file has no lmstudio entry
+                _prov = self._config.get('LLM_CUSTOM_PROVIDERS') or {}
                 if 'lmstudio' in _prov:
-                    _prov['lmstudio']['base_url'] = _lms
+                    _prov['lmstudio'] = {**_prov['lmstudio'], 'base_url': _lms}
                     logger.info(f"LMSTUDIO_BASE_URL override applied: {_lms}")
             except Exception as e:
                 logger.warning(f"LMSTUDIO_BASE_URL override failed: {e}")
@@ -423,7 +630,8 @@ class SettingsManager:
                 self._config['TTS_ENABLED'] = bool(value and value != 'none')
 
             if persist:
-                self._user[key] = value
+                # profiles persist as the user's own knobs only (stock fills in at merge)
+                self._user[key] = self._persisted(key, value)
                 self._runtime.pop(key, None)  # Now persisted, no need to preserve
                 self.save()
 
@@ -449,7 +657,7 @@ class SettingsManager:
 
         if persist:
             with self._lock:
-                self._user.update(settings_dict)
+                self._user.update({k: self._persisted(k, v) for k, v in settings_dict.items()})
                 for key in settings_dict:
                     self._runtime.pop(key, None)  # Now persisted
                 self.save()
@@ -465,6 +673,9 @@ class SettingsManager:
     def save(self):
         """Persist current user settings to disk in nested format"""
         user_path = self.BASE_DIR / 'user' / 'settings.json'
+        if self.corrupt_error:
+            logger.error("[SETTINGS] save refused: the settings file is unreadable — fix it or reset settings")
+            return False
         try:
             # Load existing nested structure or start fresh
             if user_path.exists():
@@ -569,10 +780,32 @@ class SettingsManager:
     def reload(self):
         """Reload settings from disk"""
         with self._lock:
-            self._load_user_settings()
+            was_error, was_forced = self.corrupt_error, self.forced_defaults
+            self._load_user_settings(keep=True)
             self._merge_settings()
             self._update_mtime()
             logger.info("Settings reloaded from disk")
+        self._after_readability_change(was_error, was_forced)
+
+    def _after_readability_change(self, was_error, was_forced):
+        """The file went unreadable or came back: say so, and re-stamp the
+        proxy env when a boot on forced defaults (internet held) just ended."""
+        try:
+            from core import notify
+            if self.corrupt_error and self.corrupt_error != was_error:
+                notify.notify("Settings file can't be read", 'error', self.corrupt_error, source='settings',
+                              key='settings-corrupt', go={'view': 'settings', 'tab': 'system'})
+            elif was_error and not self.corrupt_error:
+                notify.forget('settings-corrupt')
+                notify.notify("Settings file is readable again", 'info', source='settings')
+        except Exception as e:
+            logger.debug(f"settings readability notice skipped: {e}")
+        if was_forced and not self.forced_defaults:
+            try:
+                from core import socks_proxy
+                socks_proxy.clear_session_cache()
+            except Exception as e:
+                logger.error(f"Could not re-apply the proxy env after the settings file was fixed: {e}")
     
     def reset_to_defaults(self):
         """Reset all settings to defaults (clears user overrides and file)"""
@@ -593,7 +826,11 @@ class SettingsManager:
                     replace_with_retry(tmp_path, user_path)
                     _fsync_dir(user_path.parent)
                     self._last_mtime = user_path.stat().st_mtime
+                was_forced, self.forced_defaults = self.forced_defaults, False
+                self.corrupt_error = None       # reset IS the fix for an unreadable file
                 logger.info("Settings reset to defaults")
+                if was_forced:
+                    self._after_readability_change(None, True)
                 return True
             except Exception as e:
                 logger.error(f"Failed to reset settings file: {e}")
@@ -712,8 +949,8 @@ class SettingsManager:
             'DEFAULT_USERNAME', 'DEFAULT_PERSONA', 'USER_TIMEZONE', 'PERSONA_FAVORITES',
             'AVATARS_IN_CHAT', 'ICON_COLOR', 'DEFAULT_BACKGROUND', 'IMAGE_UPLOAD_MAX_WIDTH',
             'GENERATION_DEFAULTS', 'MODEL_GENERATION_PROFILES',
-            'LLM_MAX_HISTORY', 'CONTEXT_LIMIT',
-            'IMAGE_MEMORY_TURNS', 'WEB_IMAGES_SAFESEARCH',
+            'LLM_MAX_HISTORY', 'CONTEXT_LIMIT', 'TOOL_EXPIRES_AFTER', 'IDLE_NOTICE_MINUTES',
+            'IMAGE_MEMORY_TURNS', 'WEB_IMAGES_SAFESEARCH', 'IMAGE_DESCRIBE_ENGINE',
             'CLAUDE_THINKING_ENABLED', 'SPICE_DELIVERY',
             'PRIVATE_ALLOW_UNFLAGGED_TOOLS',
             'LLM_PROVIDERS', 'LLM_CUSTOM_PROVIDERS', 'LLM_FALLBACK_ORDER', 'LLM_REQUEST_TIMEOUT',
@@ -723,6 +960,10 @@ class SettingsManager:
             'SOCKS_ROUTE_LLM', 'SOCKS_NO_PROXY_EXTRA', 'SOCKS_REMOTE_DNS',
             # Providers hot-swap at runtime via switch_*_provider() methods
             'STT_PROVIDER', 'TTS_PROVIDER', 'EMBEDDING_PROVIDER', 'STT_LANGUAGE',
+            # Play speech here - read at every speak()/render()/pump chunk
+            'TTS_LOCAL_PLAYBACK',
+            # Kokoro primary/fallback - properties read on every sentence (kokoro.py)
+            'TTS_PRIMARY_SERVER', 'TTS_FALLBACK_SERVER', 'TTS_FALLBACK_TIMEOUT',
             # Tool settings - read per-request
             'MAX_TOOL_ITERATIONS', 'MAX_PARALLEL_TOOLS',
             # Continuity caps - the scheduler reads them at task-create time
@@ -732,14 +973,23 @@ class SettingsManager:
             # function_manager settings-gate and the meta tools
             'AI_TOOLSET_SWITCH_ENABLED', 'AI_MODEL_SWITCH_ENABLED',
             'AI_MODEL_SWITCH_ROSTER', 'AI_MODEL_SWITCH_RATCHET',
+            'COMPACT_DAILY_DAYS', 'DAY_START_HOUR',   # read when a /compact-daily job starts
             # Backup settings - read per-request by backup scheduler
             'BACKUPS_ENABLED', 'BACKUPS_KEEP_DAILY', 'BACKUPS_KEEP_WEEKLY',
-            'BACKUPS_KEEP_MONTHLY', 'BACKUPS_KEEP_MANUAL',
-            # Setup wizard progress
-            'SETUP_WIZARD_STEP',
+            'BACKUPS_KEEP_MONTHLY', 'BACKUPS_KEEP_MANUAL', 'BACKUPS_ENCRYPT_LOCAL', 'BACKUPS_DIR',
+            'DEVICE_FIRMWARE_SOURCE', 'DEVICE_FIRMWARE_SOURCES', 'DEVICE_FIRMWARE_SOURCES_OFF',   # read when the Devices page's flasher opens
+            'AVATAR_FACE_SOURCE',     # core/avatar_feed reads it at every avatar's look
+            # Setup wizard state (core/routes/setup.py) - read per request
+            'SETUP_COMPLETE', 'SETUP_STEP', 'SETUP_CONSENT', 'SETUP_MODE',
+            'LAUNCHER_LLM_ADOPTED',   # core/launcher_llm.py's once-only marker
+            'SETUP_PENDING',          # core/provider_switch.py: the wizard's picks a restart may cut short
             # Conversation (true speech) mode tunables — read fresh on each activation
             'CONVERSATION_VAD_THRESHOLD', 'CONVERSATION_BARGE_HOLD_MS',
             'CONVERSATION_MIN_SPEECH_MS', 'CONVERSATION_ENDPOINT_SILENCE_MS',
+            'CONVERSATION_START_WORD', 'CONVERSATION_START_WORD_FUZZY', 'CONVERSATION_DTLN',
+            'CONVERSATION_AEC_DELAY_MS', 'CONVERSATION_BARGE_GUARD_MS', 'CONVERSATION_BARGE_RMS_FLOOR',
+            # the Off/Local/Browser switch's last choice - read once at boot
+            'CONVERSATION_LAST_MODE',
         }
         
         # Everything else requires restart (TTS, STT, modules, etc. are initialized at startup)
@@ -804,8 +1054,10 @@ class SettingsManager:
                     if user_path.stat().st_mtime == self._last_mtime:
                         continue
 
-                    # Reload settings
+                    # Reload settings, remembering what the callback keys held
                     logger.info("Detected settings file change, reloading...")
+                    with self._lock:
+                        before = {key: self._config.get(key) for key in self._reload_callbacks}
                     self.reload()
 
                     # Advance _last_mtime BEFORE callback dispatch — pre-fix
@@ -820,33 +1072,12 @@ class SettingsManager:
                     except Exception:
                         pass
 
-                    # Snapshot callback list under the lock, then dispatch
-                    # OUTSIDE the lock. Pre-fix, the dispatch ran inside
-                    # `with self._lock:` — provider rebuilds (Kokoro server
-                    # restart, STT recorder rebuild, embedder reload) can
-                    # take seconds and stalled every concurrent settings
-                    # read for the entire rebuild duration. Stop-the-world.
-                    # Wildcard scout 2026-05-07 W2.
-                    # WARNING (negspace R1#5, 2026-08-31): set() does NOT use
-                    # this pattern — its callback dispatch still runs under
-                    # self._lock. Currently defused because every live
-                    # provider-switch caller passes _skip_callbacks=True, but
-                    # registering a NEW reload callback reopens an app-wide
-                    # stall (config.X proxies every read through this lock).
-                    # Convert set() to snapshot-then-dispatch before adding
-                    # callbacks. (The old comment here claimed set() was
-                    # already converted — it never was.)
-                    with self._lock:
-                        snapshot = [
-                            (key, cb, self._config.get(key))
-                            for key, cb in self._reload_callbacks.items()
-                            if key in self._config
-                        ]
-                    for key, callback, value in snapshot:
-                        try:
-                            callback(value)
-                        except Exception as e:
-                            logger.error(f"Callback failed for {key}: {e}")
+                    # Only the keys whose value changed get their callback
+                    # (dispatch outside the lock: provider rebuilds take seconds).
+                    # WARNING (negspace R1#5, 2026-08-31): set() does NOT use the
+                    # snapshot-then-dispatch pattern; its dispatch still runs under
+                    # self._lock. Convert set() before adding new reload callbacks.
+                    self._dispatch_reload_callbacks(before)
             
             except Exception as e:
                 logger.error(f"File watcher error: {e}")
@@ -854,6 +1085,23 @@ class SettingsManager:
         
         logger.info("File watcher stopped")
     
+    def _dispatch_reload_callbacks(self, before):
+        """After a reload from disk, call a key's reload callback only when that
+        key's value changed. Every callback used to fire on ANY outside write,
+        so an unrelated edit rebuilt TTS mid-sentence and reloaded Whisper
+        (2026-10-16). Snapshot under the lock, dispatch outside it."""
+        with self._lock:
+            changed = [(key, cb, self._config.get(key))
+                       for key, cb in self._reload_callbacks.items()
+                       if key in self._config and self._config.get(key) != before.get(key)]
+        if changed:
+            logger.info("Settings changed on disk with reload callbacks: " + ", ".join(k for k, _, _ in changed))
+        for key, callback, value in changed:
+            try:
+                callback(value)
+            except Exception as e:
+                logger.error(f"Callback failed for {key}: {e}")
+
     def start_file_watcher(self):
         """Start the background file watcher thread"""
         if self._watcher_thread is not None and self._watcher_thread.is_alive():

@@ -1,0 +1,15 @@
+{
+  "name": "homeassistant",
+  "short_display_name": "Home Assistant",
+  "version": "1.0.0",
+  "description": "Home Assistant — lights, switches, scenes, thermostat, notifications",
+  "author": "sapphire",
+  "icon": "🏠",
+  "url": "https://sapphireblue.dev",
+  "priority": 50,
+  "default_enabled": true,
+  "managed_hide": true,
+  "capabilities": {
+    "tools": ["tools/homeassistant.py"]
+  }
+}

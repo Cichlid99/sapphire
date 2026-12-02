@@ -143,7 +143,7 @@
         <div class="requirements">
             <strong>Password requirements:</strong>
             <ul>
-                <li>Minimum 6 characters</li>
+                <li>Minimum 10 characters</li>
                 <li>Used for web login and API authentication</li>
                 <li>Stored securely as bcrypt hash</li>
             </ul>
@@ -152,12 +152,14 @@
         <form method="POST" action="/setup" id="setup-form">
             <div class="form-group">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <!-- one account, no user name: a hidden one gives a password manager something to file it under -->
+                <input type="text" name="username" value="sapphire" autocomplete="username" hidden>
                 <label for="password">Password</label>
-                <input type="password" id="password" name="password" required autofocus minlength="10">
+                <input type="password" id="password" name="password" required autofocus minlength="10" autocomplete="new-password">
             </div>
             <div class="form-group">
                 <label for="confirm">Confirm Password</label>
-                <input type="password" id="confirm" name="confirm" required minlength="10">
+                <input type="password" id="confirm" name="confirm" required minlength="10" autocomplete="new-password">
             </div>
             <button type="submit">Create Password</button>
         </form>
@@ -173,9 +175,11 @@
                 'empty': 'Please enter a password',
                 'short': 'Password must be at least 10 characters',
                 'mismatch': 'Passwords do not match',
-                'failed': 'Failed to save password. Check server logs.'
+                'failed': "Sapphire couldn't save the password. Check that its folder isn't read-only, then try again.",
+                'rate': 'Too many tries. Wait a minute, then try again.',
+                'csrf': 'This page was open too long. Try again now.'
             };
-            errorDiv.textContent = messages[error] || 'An error occurred';
+            errorDiv.textContent = messages[error] || "Sapphire couldn't set the password. Try again.";
             errorDiv.classList.add('show');
         }
         

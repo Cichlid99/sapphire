@@ -1,19 +1,22 @@
 // main.js - Application orchestrator
 import * as audio from './audio.js';
 import * as ui from './ui.js';
+import * as notify from './shared/notify.js';
+import { initNotifySidebar } from './features/notify-sidebar.js';
 import { initElements, refresh, setHistLen, getElements, getIsProc, setProc, getAbortController, setSendLabel } from './core/state.js';
 import { bindAllEvents, bindCleanupEvents } from './core/events.js';
 import { initVolumeControls } from './features/volume.js';
 import { initConvo } from './features/convo.js';
 import { startMicIconPolling, stopMicIconPolling, updateMicButtonState } from './features/mic.js';
 import { populateChatDropdown } from './features/chat-manager.js';
-import { hasPendingActivate, fetchStatus } from './api.js';
+import { hasPendingActivate, fetchStatus, fetchChatList } from './api.js';
 import { getBoundChat } from './core/bound-chat.js';
-import { updateScene, updateSendButtonLLM } from './features/scene.js';
+import { resumeCompressPollIfRunning } from './shared/compress-modal.js';
+import { updateScene, updateSendButtonLLM, resetProviderMeta } from './features/scene.js';
 import { applyTrimColor, setDefaultBackground } from './features/chat-settings.js';
 import { setInstanceColor } from './features/logo.js';
 import { refreshInitData } from './shared/init-data.js';
-import { initUserProfile } from './features/user-profile.js';
+import { initUserProfile, refreshProfileBadge } from './features/user-profile.js';
 import { handleAutoRefresh } from './handlers/message-handlers.js';
 import { setupImageHandlers } from './handlers/send-handlers.js';
 import { setupImageModal } from './ui-images.js';
@@ -21,10 +24,12 @@ import * as eventBus from './core/event-bus.js';
 import { getInitData } from './shared/init-data.js';
 
 // New architecture
-import { registerView, initRouter, getCurrentView } from './core/router.js';
+import { registerView, initRouter, getCurrentView, switchView } from './core/router.js';
 import { initNavRail, setChatHeaderName } from './core/nav-rail.js';
+import { discoverPluginApps } from './core/plugin-apps.js';
 import { renderSurface } from './surface/surface.js';
 import { chatMode } from './surface/chat-mode.js';
+import { escapeHtml } from './shared/modal.js';
 
 // View modules loaded dynamically — a broken view cannot kill the app
 const _v = window.__v ? `?v=${window.__v}` : '';
@@ -40,6 +45,7 @@ const VIEW_MODULES = {
     daemons:  `./views/daemons.js${_v}`,
     realtime: `./views/realtime.js${_v}`,
     webhooks: `./views/webhooks.js${_v}`,
+    rooms:    `./views/rooms.js${_v}`,
     // Mind views route through a dispatcher: palace views when the mindpalace
     // plugin is active, classic views otherwise (probed live on each show).
     // 'self' is palace-only (L0) — classic falls back to a pointer placeholder.
@@ -52,12 +58,15 @@ const VIEW_MODULES = {
     // users can switch back; v1 retires no earlier than ~2 months out.
     'ai-knowledge': `./views/ai-knowledge.js${_v}`,
     goals:    `./views/mind-dispatch.js?view=goals${_v ? '&v=' + window.__v : ''}`,
+    import:   `./views/mind-dispatch.js?view=import${_v ? '&v=' + window.__v : ''}`,
     admin:    `./views/mind-dispatch.js?view=admin${_v ? '&v=' + window.__v : ''}`,
     settings: `./views/settings.js${_v}`,
     help:     `./views/help.js${_v}`,
     apps:     `./views/apps.js${_v}`,
     store:    `./views/store.js${_v}`,
+    notifications: `./views/notifications.js${_v}`,
     'video-guide': `./views/video-guide.js${_v}`,
+    setup:    `./views/setup.js${_v}`,
 };
 
 async function loadViews() {
@@ -88,21 +97,32 @@ async function loadViews() {
 // (?layer= on the import URL = distinct instance), plus a Mind flyout item
 // after Goals. Registration + injection only happen for layers that exist,
 // so there's nothing to click before this resolves.
-async function loadPluginLayerViews() {
-    let layers = [];
-    try {
-        const r = await fetch('/api/plugin/mindpalace/layers', { credentials: 'same-origin' });
-        if (!r.ok) return;
-        layers = (await r.json()).layers || [];
-    } catch { return; }
+// Runs at boot and again from every Mind visit (refreshPalaceTabs hands it
+// the list it just fetched): a palace switched on after page load had its
+// layer tabs in the strip and no view behind them, so the click did nothing.
+const _layerViews = new Set();
+async function loadPluginLayerViews(known) {
+    let layers = Array.isArray(known) ? known : [];
+    if (!Array.isArray(known)) {
+        try {
+            const r = await fetch('/api/plugin/mindpalace/layers', { credentials: 'same-origin' });
+            if (!r.ok) return;
+            layers = (await r.json()).layers || [];
+        } catch { return; }
+    }
     if (!layers.length) return;
     const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     let anchor = document.querySelector('.nav-flyout-item[data-view="goals"]');
     for (const l of layers) {
         const id = `layer-${l.key}`;
+        if (_layerViews.has(id)) continue;      // registering twice would reset a view that is open
+        // A layer may name its own page in views/palace/ (the palace's Daily
+        // layer shows whole days); every other layer gets the generic one.
+        const page = /^[a-z][a-z-]*$/.test(l.view || '') ? l.view : 'layer';
         try {
-            const mod = await import(`./views/palace/layer.js?layer=${encodeURIComponent(l.key)}${_v ? '&v=' + window.__v : ''}`);
+            const mod = await import(`./views/palace/${page}.js?layer=${encodeURIComponent(l.key)}${_v ? '&v=' + window.__v : ''}`);
             registerView(id, mod.default, { group: 'mind' });
+            _layerViews.add(id);
             if (anchor && !document.querySelector(`.nav-flyout-item[data-view="${id}"]`)) {
                 const item = document.createElement('div');
                 item.className = 'nav-flyout-item';
@@ -119,21 +139,16 @@ async function loadPluginLayerViews() {
     }
 }
 
+window.__ensureLayerViews = loadPluginLayerViews;
+
 // DOM-dependent appearance bits only — density/font restore moved into the
 // index.html inline guard (pre-CSS, no reflow), theme re-assert lives in
 // core/theme.js initTheme() (the one apply path, themes-v2 B1).
 function initAppearance() {
-    // Clean up stale trim localStorage (now per-persona)
+    // Clean up stale trim localStorage (now per-persona; the send button is
+    // the privacy tint only, its trim option retired 2026-11-06)
     localStorage.removeItem('sapphire-trim');
-
-    // Send button trim preference
-    const sendBtnTrim = localStorage.getItem('sapphire-send-btn-trim');
-    if (sendBtnTrim === 'true') {
-        requestAnimationFrame(() => {
-            const sendBtn = document.getElementById('send-btn');
-            if (sendBtn) sendBtn.classList.add('use-trim');
-        });
-    }
+    localStorage.removeItem('sapphire-send-btn-trim');
 }
 
 // Boot awaits are BOUNDED: a wedged backend endpoint must degrade the page
@@ -205,6 +220,7 @@ async function init() {
         try {
             initData = await bootBounded(getInitData(), 20000, '/api/init');
             ui.initFromInitData(initData);
+            notify.init(initData);
             setInstanceColor(initData?.settings?.ICON_COLOR || '');
             setDefaultBackground(initData?.settings?.DEFAULT_BACKGROUND || '');
             // One-time notice: global privacy mode was removed in v2.8.4 —
@@ -215,24 +231,8 @@ async function init() {
                 ui.showToast('Heads up: global privacy mode was removed and your old setting no longer applies. '
                     + 'Mark individual chats private with the eye icon in the sidebar.', 'warning', 0);
             }
-            // Show any plugin load errors from startup (before SSE was connected)
-            if (initData?.load_errors?.length) {
-                // load_errors is non-destructive now — a background tab's
-                // /api/init used to DRAIN it, swallowing the only report of a
-                // failed plugin (negspace N7, 2026-08-31). Dedupe per browser
-                // session so reloads don't re-toast the same boot errors.
-                let seen = [];
-                try { seen = JSON.parse(sessionStorage.getItem('loadErrorsToasted') || '[]'); } catch {}
-                for (const err of initData.load_errors) {
-                    const key = `${err.plugin}:${err.error}`;
-                    if (seen.includes(key)) continue;
-                    seen.push(key);
-                    const hint = err.hint ? ` — ${err.hint}` : '';
-                    const isDeps = err.missing_deps?.length > 0;
-                    ui.showToast(`Plugin '${err.plugin}': ${err.error}${hint}`, isDeps ? 'warning' : 'error', isDeps ? 0 : 10000);
-                }
-                try { sessionStorage.setItem('loadErrorsToasted', JSON.stringify(seen.slice(-100))); } catch {}
-            }
+            // Plugin load errors are rows in the notification center: core/notify.py
+            // hooks the bus before the plugin scan, so boot errors land there too.
             // Core integrity: yell once per browser session if the install doesn't
             // match its manifest. Check-and-toast ONLY — repair is a human-only
             // button on Settings > System, never automatic.
@@ -242,170 +242,18 @@ async function init() {
                     .then(rep => {
                         if (rep?.available && rep.ok === false) {
                             sessionStorage.setItem('integrity-warned', '1');
-                            ui.showToast(
-                                `Core files don't match v${rep.version}: ${rep.mismatched.length} modified, ${rep.missing.length} missing. See Settings → System.`,
-                                'warning', 12000);
+                            notify.notify({
+                                title: `Core files don't match v${rep.version}`,
+                                body: `${rep.mismatched.length} modified, ${rep.missing.length} missing. Repair is a button on Settings > System.`,
+                                level: 'warning', key: 'integrity', go: { view: 'settings', tab: 'system' }, seconds: 12,
+                            });
                         }
                     })
                     .catch(() => {});
             }
-            // Discover plugin apps — promote nav apps, show Apps grid if others exist
-            try {
-                const appsRes = await fetch('/api/apps', { signal: AbortSignal.timeout(15000) });
-                if (appsRes.ok) {
-                    const appsData = await appsRes.json();
-                    const allApps = appsData.apps || [];
-                    const navApps = allApps.filter(a => a.nav);
-                    const gridApps = allApps.filter(a => !a.nav);
-
-                    // nav: true → own rail slot (capped). nav: "<group>" → item
-                    // in that group's flyout (no rail cost, uncapped) — same
-                    // mechanism the Mind flyout uses for plugin memory layers.
-                    // Unknown/malformed group falls back to a rail slot.
-                    const flyoutFor = a => (typeof a.nav === 'string' && /^[a-z][a-z0-9-]*$/.test(a.nav))
-                        ? document.querySelector(`.nav-item.nav-group-parent[data-view="${a.nav}"] .nav-flyout`)
-                        : null;
-                    const flyoutApps = navApps.filter(a => flyoutFor(a));
-                    const railApps = navApps.filter(a => !flyoutFor(a));
-
-                    // View container + router registration — shared by both paths.
-                    // Returns the view module so nav items can "reset to app
-                    // home": clicking the app's nav entry while already inside
-                    // one of its sub-routes (#app-x/...) re-renders at the base.
-                    const promoteAppView = (app, group) => {
-                        const appContent = document.getElementById('app-content');
-                        if (appContent) {
-                            const viewDiv = document.createElement('div');
-                            viewDiv.id = `view-app-${app.name}`;
-                            viewDiv.className = 'view';
-                            viewDiv.style.display = 'none';
-                            appContent.appendChild(viewDiv);
-                        }
-                        const appName = app.name;
-                        // Visibility epoch: an app's render is async, so a
-                        // click-away can land between show() starting and the
-                        // module resolving. Without this, hide() found no
-                        // _appCleanup yet and no-oped, then render finished
-                        // into a display:none view — and apps that claim
-                        // shared DOM (the Game Room's rail + composer) left
-                        // Chat with no rail, no composer, and no error.
-                        // Every app inherits this contract.
-                        let epoch = 0;
-                        const mod = {
-                            init(el) {},
-                            async show() {
-                                const el = document.getElementById(`view-app-${appName}`);
-                                if (!el) return;
-                                if (el.dataset.loaded) return;
-                                const mine = ++epoch;
-                                const v = document.querySelector('meta[name="boot-version"]')?.content || '';
-                                let imported = null;
-                                try {
-                                    imported = await import(`/plugin-web/${appName}/app/index.js?v=${v}`);
-                                    if (mine !== epoch) return;         // hidden while importing
-                                    // Per-RENDER cleanup: render() may return its own
-                                    // teardown closure. The module-level cleanup export
-                                    // is only a fallback — the module is memoized, so on
-                                    // a superseded render that export acts on state the
-                                    // NEWER render now owns (post-fix review 2026-08-05:
-                                    // the loser's teardown killed the winner).
-                                    let ret = null;
-                                    if (imported.render) ret = await imported.render(el);
-                                    const fin = (typeof ret === 'function') ? ret : (imported.cleanup || null);
-                                    if (mine !== epoch) {
-                                        // Hidden mid-render: the app may have
-                                        // claimed shared DOM by now. Tear THIS
-                                        // render down instead of stranding it.
-                                        try { fin?.(); } catch {}
-                                        el.dataset.loaded = '';
-                                        return;
-                                    }
-                                    if (fin) el._appCleanup = fin;
-                                    el.dataset.loaded = 'true';
-                                } catch (e) {
-                                    if (mine !== epoch) return;
-                                    // Render threw after possibly claiming shared DOM
-                                    // (rail/composer/#chatbg) — release it before
-                                    // painting the error, or Chat is left with no rail.
-                                    try { imported?.cleanup?.(); } catch {}
-                                    el.innerHTML = `<div class="view-placeholder"><h2>Failed to load ${appName}</h2><p style="color:var(--text-muted)">${e.message}</p></div>`;
-                                }
-                            },
-                            hide() {
-                                epoch++;                                 // cancels any in-flight show()
-                                const el = document.getElementById(`view-app-${appName}`);
-                                if (el?._appCleanup) {
-                                    try { el._appCleanup(); } catch {}
-                                    el._appCleanup = null;
-                                    el.dataset.loaded = '';
-                                }
-                            }
-                        };
-                        registerView(`app-${appName}`, mod, group ? { group } : {});
-                        return mod;
-                    };
-
-                    // Clicking an app's nav entry while already deep inside it
-                    // (#app-x/<sub>) returns to the app's home. switchView
-                    // no-ops on same-view clicks, so this is the only way back
-                    // to an app's landing page from the rail.
-                    const resetToAppHome = (appName, mod) => {
-                        if (getCurrentView() !== `app-${appName}`) return;
-                        if (!location.hash.startsWith(`#app-${appName}/`)) return;
-                        mod.hide();
-                        history.replaceState(null, '', `#app-${appName}`);
-                        mod.show();
-                    };
-
-                    // Inject nav-promoted plugin apps into the navrail
-                    const MAX_NAV_APPS = 3;
-                    const rail = document.getElementById('nav-rail');
-                    const navAppsBtn = document.getElementById('nav-apps');
-                    for (const app of railApps.slice(0, MAX_NAV_APPS)) {
-                        // Create nav item — use DOM API for icon/label since
-                        // they originate from plugin manifest data which is
-                        // user-supplied and shouldn't reach innerHTML.
-                        // Day-ruiner scout 2026-05-07 #A.
-                        const btn = document.createElement('button');
-                        btn.className = 'nav-item';
-                        btn.dataset.view = `app-${app.name}`;
-                        const iconSpan = document.createElement('span');
-                        iconSpan.className = 'nav-icon';
-                        iconSpan.textContent = app.icon || '📦';
-                        const labelSpan = document.createElement('span');
-                        labelSpan.className = 'nav-label';
-                        labelSpan.textContent = app.label || '';
-                        btn.appendChild(iconSpan);
-                        btn.appendChild(labelSpan);
-                        if (navAppsBtn) rail.insertBefore(btn, navAppsBtn);
-                        else {
-                            const spacer = rail.querySelector('.nav-spacer');
-                            if (spacer) rail.insertBefore(btn, spacer);
-                            else rail.appendChild(btn);
-                        }
-                        const mod = promoteAppView(app);
-                        btn.addEventListener('click', () => resetToAppHome(app.name, mod));
-                    }
-
-                    // Flyout-promoted apps: item inside the group's flyout
-                    for (const app of flyoutApps) {
-                        const item = document.createElement('div');
-                        item.className = 'nav-flyout-item';
-                        item.dataset.view = `app-${app.name}`;
-                        item.setAttribute('role', 'button');
-                        item.setAttribute('tabindex', '0');
-                        item.textContent = `${app.icon || '📦'} ${app.label || app.name}`;
-                        flyoutFor(app).appendChild(item);
-                        const mod = promoteAppView(app, app.nav);
-                        item.addEventListener('click', () => resetToAppHome(app.name, mod));
-                    }
-
-                    // Show Apps grid nav if there are non-nav apps (or overflow nav apps)
-                    const appsNavBtn = document.getElementById('nav-apps');
-                    const hasGridApps = gridApps.length > 0 || railApps.length > MAX_NAV_APPS;
-                    if (appsNavBtn && hasGridApps) appsNavBtn.style.display = '';
-                }
-            } catch {}
+            // Plugin apps: rail slots, group flyouts and the Apps menu —
+            // core/plugin-apps.js (moved out of here 2026-11-02 so the Apps page can redraw the menu).
+            await discoverPluginApps().catch(() => {});
         } catch (e) {
             console.warn('[Init] Could not fetch init data:', e);
             bootDegraded(e?.message || 'init data unavailable');
@@ -437,7 +285,13 @@ async function init() {
 
         // Init nav rail + router (after data so chat sidebar loads with correct chat)
         initNavRail();
-        initRouter('chat');
+        resumeCompressPollIfRunning();     // a reload mustn't lose /compact's finish toast
+        // The setup wizard's boot gate (tmp/setup-wizard-plan.md): an unfinished
+        // setup opens the #setup view, and wins over a stale #chat hash. No init
+        // data (the fetch failed) = no gate.
+        const needSetup = initData?.setup?.complete === false;
+        initRouter(needSetup ? 'setup' : 'chat');
+        if (needSetup) switchView('setup');
         initVersionBadge();
 
         // Hide nav items for disabled plugins (non-blocking)
@@ -451,6 +305,7 @@ async function init() {
         setupImageHandlers();
         setupImageModal();
         initUserProfile();
+        initNotifySidebar();
 
         initEventBus();
 
@@ -461,7 +316,7 @@ async function init() {
             micBtn.disabled = false;
             micBtn.style.opacity = '1';
         }
-        input.placeholder = 'Type message... (paste or drop images)';
+        input.placeholder = 'Type message... (paste or drop files)';
         input.classList.remove('loading');
         ui.hideStatus();
 
@@ -474,17 +329,6 @@ async function init() {
 
         // Auto-refresh interval (fallback - events handle most updates)
         setInterval(handleAutoRefresh, 30000);
-
-        // Setup wizard auto-show on first launch
-        const wizardStep = initData?.wizard_step;
-        if (typeof wizardStep === 'number' && wizardStep < 3) {
-            setTimeout(async () => {
-                try {
-                    const mod = await import(`./core-ui/setup-wizard/index.js${_v}`);
-                    if (mod.default?.init) await mod.default.init();
-                } catch (e) { console.warn('[Init] Setup wizard failed:', e); }
-            }, 500);
-        }
 
         console.log(`[Init] Complete in ${(performance.now() - t0).toFixed(0)}ms`);
 
@@ -500,7 +344,7 @@ async function init() {
             micBtn.style.opacity = '1';
         }
         if (input) {
-            input.placeholder = 'Type message... (paste or drop images)';
+            input.placeholder = 'Type message... (paste or drop files)';
             input.classList.remove('loading');
         }
         ui.hideStatus();
@@ -514,6 +358,7 @@ async function init() {
             setupImageHandlers();
             setupImageModal();
             initUserProfile();
+            initNotifySidebar();
             initEventBus();
         } catch (e2) {
             console.error('UI wiring failed:', e2);
@@ -529,10 +374,8 @@ function syncNavWithPlugins() {
         if (!d?.plugins) return;
         for (const [plugin, view] of Object.entries(PLUGIN_NAV_MAP)) {
             const p = d.plugins.find(x => x.name === plugin);
-            if (p && !p.enabled) {
-                const btn = document.querySelector(`.nav-item[data-view="${view}"]`);
-                if (btn) btn.style.display = 'none';
-            }
+            const btn = document.querySelector(`.nav-item[data-view="${view}"]`);
+            if (p && btn) btn.style.display = p.enabled ? '' : 'none';
         }
         // Auto-load plugin scripts (web/main.js) for enabled plugins
         loadPluginScripts(d.plugins);
@@ -554,6 +397,7 @@ let _pluginLoadCounter = 0;
 
 function loadPluginScripts(plugins) {
     const currentNames = new Set();
+    const loads = [];
     for (const p of plugins) {
         if (!p.enabled || !p.has_script) continue;
         currentNames.add(p.name);
@@ -562,11 +406,15 @@ function loadPluginScripts(plugins) {
         _loadedPluginScripts.set(p.name, loadId);
         const cacheBust = _v ? `${_v}&t=${loadId}` : `?t=${loadId}`;
         const url = `/plugin-web/${p.name}/main.js${cacheBust}`;
-        import(url).then(mod => {
+        loads.push(import(url).then(mod => {
             if (mod.default?.init) mod.default.init();
             console.log(`[Plugins] Loaded script: ${p.name}`);
-        }).catch(() => {}); // Plugin has no main.js or it failed — that's fine
+        }).catch(() => {})); // Plugin has no main.js or it failed — that's fine
     }
+    // Theme self-heal waits on this before calling a saved id dead (legacy
+    // theme plugins paint from their main.js). Re-resolving is a no-op.
+    Promise.allSettled(loads).then(() => import('./core/theme.js'))
+        .then(m => m.pluginScriptsSettled()).catch(() => {});
     // Forget any plugins that are no longer enabled+has_script (uninstall /
     // toggle off). Lets a later re-enable / reinstall reload cleanly.
     for (const tracked of [..._loadedPluginScripts.keys()]) {
@@ -575,20 +423,45 @@ function loadPluginScripts(plugins) {
 }
 
 // Re-check for new plugin scripts (called after plugin toggle/reload)
-function reloadPluginScripts() {
-    fetch('/api/webui/plugins').then(r => r.ok ? r.json() : null).then(d => {
-        if (d?.plugins) loadPluginScripts(d.plugins);
-    }).catch(() => {});
+async function resyncTrueSpeech() {
+    try {
+        const r = await fetch('/api/runtime/true-speech');
+        if (r.ok) {
+            const d = await r.json();
+            eventBus.dispatch('conversation_mode_changed',
+                { enabled: d.enabled === true, source: d.source || null });
+        }
+    } catch { /* offline — next resync covers it */ }
+}
+
+// Everything a server restart, an SSE gap or the setup wizard finishing can have
+// changed, painted again from the server: init data, the chat list, history,
+// the scene, conversation mode; then the two things boot paints once (the nav
+// profile badge, the send button's provider roster) and the rail items plugins
+// own. The wizard calls this instead of reloading the page (2026-10-22).
+export async function fullResync() {
+    await refreshInitData();
+    await populateChatDropdown();
+    await refresh(false);
+    await updateScene();
+    await resyncTrueSpeech();
+    refreshProfileBadge();
+    resetProviderMeta();
+    syncNavWithPlugins();
 }
 
 function initEventBus() {
     // Debounced refresh - prevents multiple /api/history calls from racing
     let refreshTimer = null;
+    // Busy = owed, not dropped: a refresh skipped mid-turn (merged sends, a
+    // remote delete or trim) left bubbles and rows out of step, so the
+    // buttons acted on the wrong message (hunt 21). It runs once the turn ends.
     const debouncedRefresh = () => {
         if (refreshTimer) clearTimeout(refreshTimer);
-        refreshTimer = setTimeout(() => {
+        refreshTimer = setTimeout(function tryRefresh() {
+            if (getIsProc()) { refreshTimer = setTimeout(tryRefresh, 500); return; }
             refreshTimer = null;
-            if (!getIsProc()) refresh(false);
+            refresh(false);
         }, 100);
     };
 
@@ -616,23 +489,40 @@ function initEventBus() {
         if (bound) return !!(data?.chat && data.chat !== bound);
         return !!data?.foreign;
     };
+    // A chat room's turn (core/rooms.py, source 'room') paints only into a
+    // rail BOUND to that room. Unbound, it is never ours: `foreign` was
+    // frozen at the turn's start, so a turn in flight when the room view
+    // closed kept streaming into the Chat view (scout, 2026-10-11).
+    const _roomsNotMine = (data) => data?.source === 'room' && getBoundChat() !== data?.chat;
+    let _voiceTurnId = null;      // the live turn's message id: its END settles the rail even after the view moved on
+    // Turns that started while another was live here: never painted (see voice_turn_start).
+    const _voiceOverlap = new Set();
+
+    // The chat the mirror was armed for. Its END releases the mirror whatever
+    // `foreign` says by then: a pointer that moved mid-turn turned the END
+    // foreign and the tab sat on Stop / Generating forever (hunt 21).
+    let _mirrorChat = null;
 
     eventBus.on(eventBus.Events.AI_TYPING_START, (data) => {
         if (_notMine(data)) return;
         console.log('[EventBus] AI typing started');
         if (getAbortController() || _voiceTurnActive) return;
+        _mirrorChat = data?.chat || null;
         setProc(true);
         ui.showStatus();
         ui.updateStatus('Generating...');
     });
 
     eventBus.on(eventBus.Events.AI_TYPING_END, (data) => {
-        if (_notMine(data)) return;
+        const armedHere = _mirrored() && _mirrorChat && data?.chat === _mirrorChat;
+        if (_notMine(data) && !armedHere) return;
         console.log('[EventBus] AI typing ended');
         if (_mirrored()) {
+            _mirrorChat = null;
             ui.hideStatus(); setProc(false);
-            // A bubble left live by a tab that lost its feed (features/
-            // viewer.js) finalizes here so the refresh below can paint the row.
+            // A bubble left live by a regen/continue lane that lost its feed
+            // finalizes here so the refresh below can paint the row (a typed
+            // send follows its own ticket instead - send-handlers.js).
             if (document.getElementById('streaming-message')) ui.detachStreaming();
         }
         debouncedRefresh();
@@ -648,6 +538,7 @@ function initEventBus() {
             const st = await fetchStatus();
             if (st && !st.is_streaming && (_mirrored() || _voiceTurnActive)) {
                 _voiceTurnActive = false;   // a voice turn whose end we missed (SSE was down)
+                _voiceOverlap.clear();
                 if (document.getElementById('streaming-message')) ui.detachStreaming();
                 ui.hideStatus();
                 setProc(false);
@@ -664,9 +555,12 @@ function initEventBus() {
         updateMicButtonState();
     });
 
+    // The SPEAKERS stopped (their reply ended, or a task's speech did): the
+    // indicator follows. Never this tab's own playback - every tab killed its
+    // reply mid-sentence and muted its pump whenever a heartbeat finished
+    // talking on the speakers (hunt 21).
     eventBus.on(eventBus.Events.TTS_STOPPED, (data) => {
         if (data?.surface === 'phone') return;
-        audio.stop(true);
         audio.setLocalTtsPlaying(false);
         updateMicButtonState();
     });
@@ -695,12 +589,7 @@ function initEventBus() {
         }, 50);
     });
 
-    // Generic plugin toasts — any plugin can publish PLUGIN_NOTICE to surface one
-    eventBus.on(eventBus.Events.PLUGIN_NOTICE, (data) => {
-        if (!data?.message) return;
-        const sev = ['info', 'success', 'warning', 'error'].includes(data.severity) ? data.severity : 'info';
-        ui.showToast(data.message, sev);
-    });
+    // plugin_notice is routed server-side into the notification center (core/notify.py).
 
     // Voice-turn live streaming: render the local-mic reply into the chat AS it streams,
     // instead of letting the saved message blob in at the end. While a voice turn is live we
@@ -712,11 +601,36 @@ function initEventBus() {
         // render into the chat being viewed — it used to stream in, then vanish on
         // the end-of-turn reconcile (2026-07-04 outbound-call bug). Chunks/end are
         // gated on _voiceTurnActive, so skipping start skips the whole turn.
-        if (_notMine(data)) return;
+        if (_notMine(data) || _roomsNotMine(data)) return;
+        // A second turn starting while one is live here: a door's line out of
+        // turn (core/rooms._door_line) while a seat is still writing. The
+        // streamer draws ONE bubble at a time: painted, the second took the
+        // first's stream over, its end finished the wrong bubble, and its own
+        // kept the live id that holds every refresh - the transcript froze
+        // until reload (scout hunt 2026-11-13). Its row is saved already, so
+        // it is left to the redraw at the end of the turn that is live.
+        // Door lines only: any other start while one is "live" is the next
+        // turn after an END this tab missed, and painting it is the recovery.
+        const turnId = data?.message_id ?? null;
+        if (_voiceTurnActive && data?.kind === 'door' && turnId !== null && turnId !== _voiceTurnId) {
+            _voiceOverlap.add(turnId);
+            return;
+        }
         try {
             if (data?.user_text) ui.addUserMessage(data.user_text);
-            ui.startStreaming();
+            // a chat room's seat turn names its speaker: that face, that name - and says who is
+            // working until her words arrive (a slow provider or a guest's door looked like
+            // nothing happening; the typing events that paint "Generating..." for a typed turn
+            // name HER chat, never the room's, so the rail never sees them; Krem 2026-10-12)
+            // the bubble first, then the status under it: above an empty bubble it read as
+            // floating over the last reply, for minutes on a door or a guest (2026-11-04)
+            ui.startStreaming(data?.speaker ? { speaker: data.speaker, name: data.name, persona: data.persona, kind: data.kind } : null);
+            if (data?.speaker) {
+                ui.showStatus(data.persona || null);
+                ui.updateStatus(`${data.name || 'a bot'} is generating...${data.kind === 'sapphire' ? ' (on her machine)' : ''}`);
+            }
             _voiceTurnActive = true;
+            _voiceTurnId = data?.message_id ?? null;
             // Send→Stop for the live voice turn (wake/local conversation) —
             // /api/cancel reaches it since the dual-path merge registered
             // these turns as real streams. Skip if a typed turn owns the
@@ -729,15 +643,50 @@ function initEventBus() {
     // paint the start bubble, then get no chunks and no end — Stop lit and
     // every refresh suppressed until reload (scout 3, 2026-09-10).
     eventBus.on('voice_turn_chunk', (data) => {
-        if (_notMine(data) || !_voiceTurnActive) return;
-        try { ui.appendStream(data?.text || ''); } catch (e) { /* ignore */ }
+        if (_voiceOverlap.has(data?.message_id)) return;
+        if (_notMine(data) || _roomsNotMine(data) || !_voiceTurnActive) return;
+        try {
+            if (data?.source === 'room' && data?.text) ui.hideStatus();   // her words are here: the status line goes
+            ui.appendStream(data?.text || '');
+        } catch (e) { /* ignore */ }
+    });
+    // A tool call inside the turn: the same accordion the typed path paints
+    // (an agent's report turn used to show think › think › prose live, the
+    // tools between them only after a refresh; 2026-10-08).
+    eventBus.on('voice_turn_tool', (data) => {
+        if (_voiceOverlap.has(data?.message_id)) return;
+        if (_notMine(data) || _roomsNotMine(data) || !_voiceTurnActive) return;
+        try {
+            if (data?.phase === 'start') ui.startTool(data.id, data.name, data.args || {});
+            else if (data?.phase === 'end') ui.endTool(data.id, data.name, data.result ?? '', !!data.error);
+        } catch (e) { /* ignore */ }
     });
     eventBus.on('voice_turn_end', async (data) => {
-        if (_notMine(data) || !_voiceTurnActive) return;
+        if (_voiceOverlap.delete(data?.message_id)) return;     // a turn that was never painted
+        if (!_voiceTurnActive) {
+            // a room turn's end we were not tracking must never leave Stop lit or a
+            // status line standing (Krem saw Stop after generation, 2026-10-12)
+            if (data?.source === 'room' && getIsProc() && !getAbortController()) {
+                console.warn('[VOICE_TURN] end of an untracked room turn with Stop lit - releasing');
+                setProc(false);
+                ui.hideStatus();
+            }
+            return;
+        }
+        const mine = !_notMine(data) && !_roomsNotMine(data);
+        // not ours and not the turn we are showing: another chat's end
+        if (!mine && (data?.message_id ?? null) !== _voiceTurnId) return;
         _voiceTurnActive = false;
+        _voiceTurnId = null;
+        _voiceOverlap.clear();      // an overlap whose own end was lost must not outlive this turn
         try {
+            if (data?.source === 'room') ui.hideStatus();
             if (!getAbortController()) setProc(false);
-            await ui.finishStreaming();
+            // dropped (a seat passed, was cut, or Stop): there is no row to swap
+            // in, and the swap used to paint a copy of the PREVIOUS bot's line.
+            // Not ours any more (the room view closed mid-turn): the bubble goes.
+            await ui.finishStreaming(!mine || !!data?.dropped);
+            if (!mine && data?.source === 'room') eventBus.dispatch('room_turn_settled', { chat: data.chat });
         } catch (e) { console.warn('[VOICE_TURN] end failed', e); }
     });
 
@@ -810,10 +759,12 @@ function initEventBus() {
         if (data?.key === 'AVATARS_IN_CHAT') {
             ui.setAvatarsInChat(data.value !== false && data.value !== 'false');
         }
+        // the send button's provider badge reads a once-loaded roster (found in passing)
+        if (data?.key === 'LLM_PROVIDERS' || data?.key === 'LLM_CUSTOM_PROVIDERS') resetProviderMeta();
         refreshAndUpdateScene();
     });
     // Settings changes can move a chat between dropdown sections (the
-    // talk-stamp flips private_chat server-side mid-turn) — repaint the
+    // private picker or another tab flips private_chat) — repaint the
     // list too, not just the scene. Paint-seq guard dedups.
     eventBus.on(eventBus.Events.CHAT_SETTINGS_CHANGED, () => {
         populateChatDropdown();
@@ -839,6 +790,15 @@ function initEventBus() {
         // the direct chat-activated sidebar paint and wipe a Custom Context
         // box mid-typing — the 8th door around softSidebar (D2#3, 2026-09-08).
         if (name && sel && !hasPendingActivate() && sel.value !== name) {
+            // a chat room or a game session belongs to its own view: another
+            // tab opening one must not drag this tab's Chat view onto it
+            if (![...sel.options].some(o => o.value === name)) {
+                try {
+                    const list = await fetchChatList(undefined, { slim: true });
+                    const mode = (list?.chats || []).find(c => c.name === name)?.mode;
+                    if (mode && mode !== 'chat') { populateChatDropdown(); return; }
+                } catch (e) { /* no list: adopt as before */ }
+            }
             if (![...sel.options].some(o => o.value === name)) {
                 const opt = document.createElement('option');
                 opt.value = name;
@@ -878,10 +838,11 @@ function initEventBus() {
 
     // Plugin reload/toggle — load new scripts
     eventBus.on(eventBus.Events.PLUGIN_RELOADED, (data) => {
-        ui.showToast(`Plugin '${data?.plugin || 'unknown'}' reloaded`, 'success');
-        reloadPluginScripts();
+        syncNavWithPlugins();
     });
-    document.addEventListener('sapphire:plugin_toggled', () => { refreshInitData(); reloadPluginScripts(); });
+    // the rail item a plugin owns (Continuity -> Triggers) follows the toggle here,
+    // whichever page toggled it (Settings > Plugins, the setup wizard's featured step)
+    document.addEventListener('sapphire:plugin_toggled', () => { refreshInitData(); syncNavWithPlugins(); });
 
     // In-place plugin update/revert — the plugin stays enabled throughout, so
     // the Map entry never drops and the OLD ES module survives until a hard
@@ -891,52 +852,17 @@ function initEventBus() {
         const name = e.detail?.plugin;
         if (name) _loadedPluginScripts.delete(name);
         refreshInitData();
-        reloadPluginScripts();
+        syncNavWithPlugins();
     });
 
-    // Plugin load errors — sticky toast for missing deps, timed for other errors
-    eventBus.on(eventBus.Events.PLUGIN_LOAD_ERROR, (data) => {
-        const hint = data?.hint ? ` — ${data.hint}` : '';
-        const isDeps = data?.missing_deps?.length > 0;
-        ui.showToast(
-            `Plugin '${data?.plugin}': ${data?.error}${hint}`,
-            isDeps ? 'warning' : 'error',
-            isDeps ? 0 : 10000
-        );
-    });
-
-    // Continuity task errors — toast so user knows a scheduled task failed
-    eventBus.on(eventBus.Events.CONTINUITY_TASK_ERROR, (data) => {
-        ui.showToast(`Task "${data?.task || 'Unknown'}": ${data?.error || 'failed'}`, 'error', 10000);
-    });
-
-    // DB corruption sentinel (backup housekeeping) — halts ALL backups until
-    // cleared. Was journalctl-only; this event had zero subscribers before the
-    // 2026-07-06 herring hunt (#14).
-    eventBus.on('sapphire_health_alert', (data) => {
-        const dbs = (data?.dbs || []).join(', ');
-        ui.showToast(
-            `Database integrity check FAILED${dbs ? ` (${dbs})` : ''} — ` +
-            `backups are halted until the sentinel is cleared in Settings > Backup`,
-            'error', 15000);
-    });
+    // Plugin load errors, task errors and backup alerts (sapphire_health_alert) are
+    // rows in the notification center now, routed server-side in core/notify.py.
 
     // Re-fetch conversation-mode state and route it through the same event the
     // toggle buttons already listen on (chat.js). SSE reconnects use replay=false,
     // so a conversation_mode_changed fired during a gap is otherwise lost forever —
     // the toggle wedges dark while the mode is ON, and a dark button can never
     // send stop (2026-07-06 herring hunt: the phone one-way-trap reproducer).
-    const resyncTrueSpeech = async () => {
-        try {
-            const r = await fetch('/api/runtime/true-speech');
-            if (r.ok) {
-                const d = await r.json();
-                eventBus.dispatch('conversation_mode_changed',
-                    { enabled: d.enabled === true, source: d.source || null });
-            }
-        } catch { /* offline — next resync covers it */ }
-    };
-
     // Server restart detection — full state resync
     eventBus.on(eventBus.Events.SERVER_RESTARTED, async () => {
         console.log('[Main] Server restarted — full resync');
@@ -944,11 +870,7 @@ function initEventBus() {
         // (nothing to reattach to) and release a mirrored button.
         if (document.getElementById('streaming-message')) ui.detachStreaming();
         if (_mirrored()) { ui.hideStatus(); setProc(false); }
-        await refreshInitData();
-        await populateChatDropdown();
-        await refresh(false);
-        await updateScene();
-        await resyncTrueSpeech();
+        await fullResync();
     });
 
     // SSE reconnect — resync state in case events were missed during disconnect
@@ -959,11 +881,7 @@ function initEventBus() {
             return; // Skip initial connect — state is fresh from page load
         }
         console.log('[Main] SSE reconnected — resyncing state');
-        await refreshInitData();
-        await populateChatDropdown();
-        await refresh(false);
-        await updateScene();
-        await resyncTrueSpeech();
+        await fullResync();
     });
 
     // STT events
@@ -983,7 +901,6 @@ function initEventBus() {
 
     eventBus.on(eventBus.Events.STT_ERROR, (data) => {
         console.warn('[EventBus] STT error:', data);
-        if (data?.message) ui.showToast(data.message, 'error');
     });
 
     // Connect to server

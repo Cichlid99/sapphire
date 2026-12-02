@@ -8,7 +8,7 @@ import { listScopes } from '../../shared/scope-api.js';
 import { escHtml, escAttr, scopeForChatTab, subscribeMindDomain } from '../../shared/mind-common.js';
 import { setupModalClose } from '../../shared/modal.js';
 import * as ui from '../../ui.js';
-import { PALACE_TABS, refreshPalaceTabs, SCOPE_ENDPOINT, palaceGet, palaceSend, chunkCard, bindChunkCards, describeScopeForDelete, transferButtons, bindTransfer, rememberMindScope, recallMindScope } from './common.js';
+import { PALACE_TABS, refreshPalaceTabs, importFinished, SCOPE_ENDPOINT, palaceGet, palaceSend, chunkCard, bindChunkCards, describeScopeForDelete, transferButtons, bindTransfer, rememberMindScope, recallMindScope } from './common.js';
 import { snapFocus, snapScroll } from '../../shared/dom-guard.js';
 
 const SCOPE_KEY = 'memory_scope';
@@ -24,8 +24,10 @@ let _search = '';
 let _offset = 0;
 let _searchTimer = null;
 let _keyed = false;        // 🔒 only memories carrying a private key
+let _retired = false;      // 🗑 the librarian's archive — restorable, not hers to read
+let _privOnly = false;     // only memories kept for private models
 
-function resetFilters() { _search = ''; _offset = 0; _keyed = false; }
+function resetFilters() { _search = ''; _offset = 0; _keyed = false; _retired = false; _privOnly = false; }
 
 export default {
     init(el) { container = el; },
@@ -64,6 +66,36 @@ function render() {
     renderList();
 }
 
+// An empty palace right after the switch used to say "No memories yet" and
+// nothing else; the classic rows were a tab away (migration hunt B7). One
+// preview per minute, only while the list is empty. A card, not a footnote:
+// this is the one moment a migrating user must not miss (walk 2026-11-02).
+let _waiting = null;
+async function _paintWaiting(el) {
+    if (importFinished()) return;              // the human said done: no card, no preview
+    if (!_waiting || Date.now() - _waiting.ts > 60000) {
+        try { _waiting = { ts: Date.now(), p: await palaceGet('import/preview') }; }
+        catch { _waiting = { ts: Date.now(), p: null }; }
+    }
+    const slot = el.querySelector('#pal-mem-waiting');
+    const p = _waiting.p;
+    if (!slot || !p?.pending) return;
+    const stores = Object.entries(p.stores || {}).filter(([, s]) => s && !s.absent);
+    // This scope's own rows when the old system had this scope; else the whole set.
+    const mine = stores.filter(([, s]) => s.scopes?.[scope]?.pending).map(([k, s]) => `${s.scopes[scope].pending} ${k}`);
+    const all = stores.filter(([, s]) => s.pending).map(([k, s]) => `${s.pending} ${k}`);
+    const bits = mine.length ? mine : all;
+    const where = mine.length ? `in scope "${scope}"` : 'across every scope';
+    slot.innerHTML = `<div class="pal-waiting">
+        <div class="pal-waiting-title">${escHtml(bits.join(', '))} ${escHtml(where)} are waiting in Memory (legacy)</div>
+        <div class="ui-meta-text">One click brings everything across. The old databases are never changed.</div>
+        <button class="mind-btn pal-waiting-btn" id="pal-mem-import">Open Import</button></div>`;
+    slot.querySelector('#pal-mem-import')?.addEventListener('click', async () => {
+        const router = await import('../../core/router.js');
+        router.switchView('import');
+    });
+}
+
 async function renderList() {
     const el = content();
     if (!el) return;
@@ -74,6 +106,8 @@ async function renderList() {
                                          exclude_sheet: 1 });
     if (_search) params.set('q', _search);
     if (_keyed) params.set('keyed', 1);
+    if (_retired) params.set('retired', 1);
+    if (_privOnly) params.set('private_model', 1);
     let data;
     try {
         data = await palaceGet(`chunks?${params}`);
@@ -82,6 +116,7 @@ async function renderList() {
         return;
     }
     const chunks = data.chunks || [];
+    const counts = data.counts || { memories: data.total, keyed: 0, retired: 0 };
 
     // Carry focus + caret + scroll across the rebuild (DOM-refresh hunt
     // 2026-09-08): this paints on her background saves too.
@@ -90,10 +125,12 @@ async function renderList() {
         <div class="ui-rows">
             <div class="ui-row">
                 <input type="search" id="pal-mem-search" class="palace-search" placeholder="Search memories…" value="${escAttr(_search)}">
-                <span class="palace-count">${data.total} in scope</span>
+                <span class="palace-count" title="memories = rows she can read or unlock (keyed included) · retired = the librarian's archive, here and restorable, not hers to read">${counts.memories} memories · ${counts.keyed} keyed · ${counts.private_model ?? 0} private-model · ${counts.retired} retired</span>
             </div>
             <div class="ui-row">
                 <button class="ui-pill ${_keyed ? 'ui-pill-on' : ''}" id="pal-mem-keyed" title="Only memories saved with a private key">🔒 Keyed</button>
+                <button class="ui-pill ${_privOnly ? 'ui-pill-on' : ''}" id="pal-mem-priv" title="Only memories kept for private models: written by a model marked private, or marked by you. A cloud model is not shown these.">\u{1F3E0} Private-model</button>
+                <button class="ui-pill ${_retired ? 'ui-pill-on' : ''}" id="pal-mem-retired" title="The librarian's archive: retired memories, hidden from her recall, restorable here">🗑 Retired</button>
             </div>
             <div class="ui-row">
                 <button class="mind-btn" id="pal-mem-add">+ Add Memory</button>
@@ -102,7 +139,7 @@ async function renderList() {
         </div>
         ${chunks.length
             ? `<div class="palace-chunk-list">${chunks.map(c => chunkCard(c)).join('')}</div>`
-            : `<div class="ui-empty">${_search ? 'No matches' : 'No memories yet'}</div>`}
+            : `<div class="ui-empty">${_search ? 'No matches' : (_retired ? 'Nothing retired' : (_privOnly ? 'No private-model memories' : 'No memories yet<div id="pal-mem-waiting"></div>'))}</div>`}
         ${(!_search && _offset + PAGE < data.total)
             ? `<div class="palace-more-wrap"><button class="mind-btn" id="pal-mem-more">Load more (${data.total - _offset - PAGE} older)</button></div>`
             : ''}
@@ -110,6 +147,16 @@ async function renderList() {
 
     el.querySelector('#pal-mem-keyed')?.addEventListener('click', () => {
         _keyed = !_keyed;
+        _offset = 0;
+        renderList();
+    });
+    el.querySelector('#pal-mem-priv')?.addEventListener('click', () => {
+        _privOnly = !_privOnly;
+        _offset = 0;
+        renderList();
+    });
+    el.querySelector('#pal-mem-retired')?.addEventListener('click', () => {
+        _retired = !_retired;
         _offset = 0;
         renderList();
     });
@@ -130,6 +177,7 @@ async function renderList() {
         _offset += PAGE; renderList();
     });
     bindChunkCards(el, renderList, ui);
+    if (!chunks.length && !_search && !_retired) _paintWaiting(el);
 }
 
 function showAddModal() {

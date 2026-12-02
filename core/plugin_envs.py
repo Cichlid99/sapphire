@@ -127,10 +127,41 @@ def env_python(plugin_name: str):
     return python if python.exists() else None
 
 
-def spec_hash(env_spec: dict) -> str:
+_BUILD_KEYS = ("python", "pip", "conda", "channels")      # what the env is made of; `client` is not
+
+
+def _applies(line) -> bool:
+    """A pip line counts here unless its marker says another platform
+    (`triton-windows; sys_platform == "win32"` on Linux). Unsure = it counts."""
+    if not isinstance(line, str) or ";" not in line or line.lstrip().startswith("-"):
+        return True
+    try:
+        from packaging.markers import Marker
+        return Marker(line.split(";", 1)[1].strip()).evaluate()
+    except Exception:
+        return True
+
+
+def _hash(spec: dict) -> str:
     return hashlib.sha256(
-        json.dumps(env_spec or {}, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        json.dumps(spec, sort_keys=True, separators=(',', ':')).encode('utf-8')
     ).hexdigest()
+
+
+def spec_hash(env_spec: dict) -> str:
+    """What this computer's env is made of: a pip line for another platform
+    is not part of it, so adding one (2026-11-11: Audio8's triton-windows)
+    never sends every Linux env through a 4 GB rebuild for nothing."""
+    spec = {k: v for k, v in (env_spec or {}).items() if k in _BUILD_KEYS}
+    if isinstance(spec.get("pip"), list):
+        spec["pip"] = [line for line in spec["pip"] if _applies(line)]
+    return _hash(spec)
+
+
+def _legacy_hash(env_spec: dict) -> str:
+    """The hash receipts were written with before other platforms' lines were
+    left out: an env built then is still the env its spec asks for."""
+    return _hash({k: v for k, v in (env_spec or {}).items() if k in _BUILD_KEYS})
 
 
 def _read_receipt(plugin_name: str) -> dict:
@@ -154,6 +185,33 @@ def _write_receipt(plugin_name: str, env_spec: dict):
     (prefix / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2), encoding='utf-8')
 
 
+_PLATFORMS = {"linux": "Linux", "win32": "Windows", "darwin": "macOS"}
+
+
+def platform_refusal(manifest: dict) -> str:
+    """'' when the plugin runs on this system, else why not, in words. A
+    manifest's top-level `platforms` lists the sys.platform names it runs on
+    (["linux", "win32"]); none listed = everywhere. Asked before any env build
+    or service start, so nothing is downloaded where it cannot run."""
+    allowed = manifest.get("platforms") if isinstance(manifest, dict) else None
+    if not isinstance(allowed, list) or not allowed or sys.platform in allowed:
+        return ""
+    names = ", ".join(_PLATFORMS.get(str(a), str(a)) for a in allowed)
+    return f"Not available on {_PLATFORMS.get(sys.platform, sys.platform)}: runs on {names}"
+
+
+def client_mode(manifest: dict, settings: dict) -> bool:
+    """True when the plugin is set to use its server on another computer. A
+    manifest's `environment.client.setting` names a boolean plugin setting;
+    while it is on, the env is never needed and the services never start here.
+    The setting is the one source of truth: the enable prompt and the plugin's
+    own settings page both flip it."""
+    env = manifest.get("environment") if isinstance(manifest, dict) else None
+    client = env.get("client") if isinstance(env, dict) else None
+    key = client.get("setting") if isinstance(client, dict) else None
+    return bool(key and (settings or {}).get(key) is True)
+
+
 def build_state(plugin_name: str) -> dict:
     """Current build registry entry for a plugin (empty dict if never built this boot)."""
     with _builds_lock:
@@ -169,7 +227,7 @@ def env_status(plugin_name: str, env_spec: dict) -> str:
         return "no-conda"
     if not env_python(plugin_name):
         return "error" if b.get("state") == "error" else "missing"
-    if _read_receipt(plugin_name).get("spec_hash") != spec_hash(env_spec):
+    if _read_receipt(plugin_name).get("spec_hash") not in (spec_hash(env_spec), _legacy_hash(env_spec)):
         # A failed pip step leaves python present but no receipt — that's a
         # failed BUILD, not an outdated env. Reporting "stale" here hid the
         # error behind an "Environment outdated / Rebuild" strip forever.
@@ -195,6 +253,21 @@ def _set_build(plugin_name: str, **fields):
         entry.update(fields)
 
 
+def _tell(plugin_name, text=None, done=False, failed=False, error=''):
+    """The build's row in the notification center (core/notify.py)."""
+    with _builds_lock:
+        nid = (_builds.get(plugin_name) or {}).get('nid')
+    if not nid:
+        return
+    from core import notify
+    if done:
+        notify.finish(nid, title=f"Environment ready for {plugin_name}")
+    elif failed:
+        notify.finish(nid, failed=True, body=error or 'build failed')
+    else:
+        notify.tick(nid, text=text)
+
+
 def start_build(plugin_name: str, env_spec: dict, on_done=None) -> bool:
     """Kick off a background env build. Returns False if one is already running.
 
@@ -210,6 +283,9 @@ def start_build(plugin_name: str, env_spec: dict, on_done=None) -> bool:
             return False
         _builds[plugin_name] = {"state": "building", "step": "starting",
                                 "error": None, "started": time.time()}
+    from core.notify import begin
+    _set_build(plugin_name, nid=begin(f"Building the environment for {plugin_name}", source=plugin_name,
+                                      go={'view': 'settings', 'tab': 'plugins'}, key=f"env-build:{plugin_name}"))
 
     thread = threading.Thread(
         target=_build_worker, args=(plugin_name, env_spec, conda, on_done),
@@ -227,9 +303,12 @@ def _build_worker(plugin_name: str, env_spec: dict, conda: str, on_done):
 
     def _run_step(step_label, cmd, timeout, log_fh):
         _set_build(plugin_name, step=step_label)
+        _tell(plugin_name, text=step_label)
         log_fh.write(f"\n=== {step_label}: {' '.join(cmd)} ===\n")
         log_fh.flush()
         run_kwargs = {}
+        if os.name == "nt":
+            run_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW   # no console flash under pythonw
         if os.name == "posix":
             # Die with Sapphire: a restart mid-build otherwise orphans the
             # conda/pip child for up to CONDA_TIMEOUT of CPU and disk churn.
@@ -274,10 +353,12 @@ def _build_worker(plugin_name: str, env_spec: dict, conda: str, on_done):
             log_fh.write("\n=== build complete ===\n")
 
         _set_build(plugin_name, state="done", step="complete")
+        _tell(plugin_name, done=True)
         logger.info(f"[PLUGIN-ENVS] Built env {name} for {plugin_name}")
         ok = True
     except Exception as e:
         _set_build(plugin_name, state="error", step="failed", error=str(e))
+        _tell(plugin_name, failed=True, error=str(e))
         logger.error(f"[PLUGIN-ENVS] Build failed for {plugin_name}: {e}")
         try:
             with open(log_path, "a", encoding='utf-8', errors='replace') as log_fh:

@@ -30,6 +30,15 @@ def get_persona_settings_keys() -> list:
     return _STATIC_PERSONA_SETTINGS_KEYS + scope_setting_keys()
 
 
+def _scopes_off() -> dict:
+    """Every scope a persona can carry, set to 'none'. A NEW persona starts
+    with nothing bound: it used to copy the active chat's scopes (Sapphire's
+    memory, her email and bot) or read as 'default' — an account most
+    installs never made (Krem, 2026-11-08). The user picks what it gets."""
+    from core.chat.function_manager import scope_setting_keys
+    return {k: 'none' for k in scope_setting_keys()}
+
+
 def __getattr__(name):
     """Module-level backcompat shim for `from ... import PERSONA_SETTINGS_KEYS`.
 
@@ -58,6 +67,7 @@ class PersonaManager:
         self.BUILTIN_AVATARS = project_root / "interfaces" / "web" / "static" / "personas" / "avatars"
 
         self._personas = {}
+        self._scopes_stated = False     # see pin_absent_scopes
         self._lock = threading.Lock()
 
         try:
@@ -83,6 +93,7 @@ class PersonaManager:
                 with open(user_path, 'r', encoding='utf-8-sig') as f:
                     data = json.load(f)
                 self._personas = {k: v for k, v in data.items() if not k.startswith('_')}
+                self._scopes_stated = bool(data.get(self._STATED))
                 logger.info(f"Loaded {len(self._personas)} personas")
                 return
             except Exception as e:
@@ -131,6 +142,7 @@ class PersonaManager:
             self._seed_avatar(persona.get('avatar'))
 
         if self._personas:
+            self._scopes_stated = True      # a fresh seed has nothing older to keep
             self._save_to_user()
             logger.info(f"First run — seeded {len(self._personas)} personas from defaults")
         else:
@@ -155,6 +167,8 @@ class PersonaManager:
         try:
             self.USER_DIR.mkdir(parents=True, exist_ok=True)
             data = {"_comment": "Your personas"}
+            if self._scopes_stated:
+                data[self._STATED] = True
             data.update(self._personas)
             tmp_path = user_path.with_suffix('.tmp')
             with open(tmp_path, 'w', encoding='utf-8') as f:
@@ -172,7 +186,16 @@ class PersonaManager:
         return self._personas.copy()
 
     def get(self, name: str) -> dict | None:
-        return self._personas.get(name)
+        """One persona with every scope stated: a scope its record doesn't name
+        is off ('none'), for every reader alike - activation, new-chat defaults,
+        tasks, room seats, agents, the editor. They used to disagree: activation
+        filled a missing key with 'default' while the editor showed None and
+        saved it, so an untouched Sapphire lost her email at the first edit
+        (scout hunt 2026-11-13). A copy: the record changes through update()."""
+        p = self._personas.get(name)
+        if not isinstance(p, dict):
+            return p
+        return {**p, "settings": {**_scopes_off(), **(p.get("settings") or {})}}
 
     def exists(self, name: str) -> bool:
         return name in self._personas
@@ -194,44 +217,23 @@ class PersonaManager:
 
     # === CRUD ===
 
-    @staticmethod
-    def _favorites_sync(old_name, new_name):
-        """Keep the PERSONA_FAVORITES settings list honest across rename
-        (new_name set) and delete (new_name None). Same referrer-upkeep
-        pattern as _vault_ref_sync — the list is the chat sidebar strip's
-        curation and must never dangle silently. 2026-08-29."""
-        try:
-            from core.settings_manager import settings as app_settings
-            favs = list(app_settings.get('PERSONA_FAVORITES') or [])
-            if old_name not in favs:
-                return
-            if new_name:
-                out = [new_name if n == old_name else n for n in favs]
-            else:
-                out = [n for n in favs if n != old_name]
-            app_settings.set('PERSONA_FAVORITES', out, persist=True)
-        except Exception as e:
-            logger.warning(f"[PERSONAS] favorites sync failed for '{old_name}': {e}")
+    def repoint_setting(self, key: str, old: str, new: str) -> list:
+        """Rename/delete upkeep: personas whose settings[`key`] was `old` now
+        hold `new` (a prompt renamed; a scope deleted, which goes to 'none').
+        Only that one key of the personas that held it. Returns their names."""
+        with self._lock:
+            hit = [n for n, p in self._personas.items()
+                   if (p.get('settings') or {}).get(key) == old]
+            for n in hit:
+                self._personas[n]['settings'][key] = new
+            if hit:
+                self._save_to_user()
+        return hit
 
-    @staticmethod
-    def _chat_ref_sync(old_name, new_name):
-        """Rename: re-point every chat whose persona setting references the
-        old name. delete() has its own inline handoff (reset to 'default');
-        without this, a rename left chats holding a dead persona ref -- the
-        strip lost its active face and the hot-reload reapply silently
-        no-op'd (S3 #1, hunt 2026-08-30). Called OUTSIDE self._lock."""
-        try:
-            from core.api_fastapi import get_system
-            sm = getattr(getattr(get_system(), 'llm_chat', None), 'session_manager', None)
-            if sm is None or not hasattr(sm, 'reset_chat_scope_ref'):
-                return
-            affected = sm.reset_chat_scope_ref('persona', old_name, reset_to=new_name) or []
-            if affected:
-                logger.info(f"[PERSONA] Rename '{old_name}' -> '{new_name}' re-pointed "
-                            f"{len(affected)} chat(s): {affected}")
-        except Exception as e:
-            logger.warning(f"[PERSONA] chat ref sync failed for rename "
-                           f"'{old_name}' -> '{new_name}': {e}")
+    def repoint_prompt(self, old_prompt: str, new_prompt: str) -> list:
+        """Prompt-rename upkeep: personas whose prompt was `old_prompt`
+        now use `new_prompt`. Returns the touched persona names."""
+        return self.repoint_setting('prompt', old_prompt, new_prompt)
 
     @staticmethod
     def _vault_ref_sync(new_prompt, old_prompt):
@@ -252,12 +254,16 @@ class PersonaManager:
             return False
 
         with self._lock:
+            # avatar is server-owned (set_avatar) — a client-supplied
+            # filename was later joined onto the avatars dir and unlinked.
             persona = {
                 "name": safe_name,
                 "tagline": data.get("tagline", ""),
-                "avatar": data.get("avatar"),
-                "avatar_full": data.get("avatar_full"),
-                "settings": self._clean_settings(data.get("settings", {}))
+                "avatar": None,
+                "avatar_full": None,
+                # Scopes the caller names win; the rest start off.
+                "settings": self._clean_settings(
+                    {**_scopes_off(), **(data.get("settings") or {})})
             }
             self._personas[safe_name] = persona
             ok = self._save_to_user()
@@ -265,9 +271,25 @@ class PersonaManager:
             self._vault_ref_sync(persona["settings"].get("prompt"), None)
         return ok
 
+    def rename_problem(self, name: str, new_name):
+        """Why renaming `name` to `new_name` can't happen (a Problem), or None
+        when it can (a same-name no-op is fine). The route answers .status."""
+        from core.name_problem import Problem, TAKEN
+        safe = self._sanitize_name(new_name or '')
+        if not safe:
+            return Problem("That name has no usable characters (letters, digits, space, - or _)")
+        if safe != name and safe in self._personas:
+            return Problem(f"A persona named '{safe}' already exists", TAKEN)
+        return None
+
     def update(self, name: str, data: dict) -> bool:
-        """Update an existing persona."""
+        """Update an existing persona. A rename that can't land refuses the
+        WHOLE update — it used to save the settings, skip the rename, and
+        report success, so the editor chased the other persona's name and
+        the next edit overwrote it (playwright hunt 2026-11-08)."""
         if name not in self._personas:
+            return False
+        if "name" in data and self.rename_problem(name, data["name"]):
             return False
 
         with self._lock:
@@ -276,16 +298,17 @@ class PersonaManager:
                 if "settings" in data else None
             if "tagline" in data:
                 persona["tagline"] = data["tagline"]
-            if "avatar" in data:
-                persona["avatar"] = data["avatar"]
-            if "avatar_full" in data:
-                persona["avatar_full"] = data["avatar_full"]
             if "settings" in data:
-                persona["settings"] = self._clean_settings(data["settings"])
-            if "name" in data and data["name"] != name:
-                # Rename
+                # MERGE, never replace: the editor only sends what it renders
+                # and imports only what a card carries — a replace wiped motion,
+                # disabled plugins' scopes, and on card overwrite every scope
+                # (memory then landed in 'default'). Hunt 2026-11-08.
+                persona["settings"] = self._clean_settings(
+                    {**(persona.get("settings") or {}), **(data["settings"] or {})})
+            if "name" in data:
+                # Rename (validated above; same-name is a no-op)
                 new_name = self._sanitize_name(data["name"])
-                if new_name and new_name not in self._personas:
+                if new_name != name:
                     persona["name"] = new_name
                     self._personas[new_name] = persona
                     del self._personas[name]
@@ -293,77 +316,33 @@ class PersonaManager:
         if ok and "settings" in data:
             self._vault_ref_sync(persona["settings"].get("prompt"), old_prompt)
         if ok and persona.get("name") != name:
-            self._favorites_sync(name, persona.get("name"))
-            self._chat_ref_sync(name, persona.get("name"))
+            from core import referrers
+            referrers.persona_renamed(name, persona.get("name"))
         return ok
 
     def delete(self, name: str) -> bool:
-        """Delete a persona.
-
-        2026-04-22 fix D3 — detect chats that have this persona set as their
-        active persona, rewrite them to 'default' BEFORE we delete, and log
-        a WARN + publish SETTINGS_CHANGED event. Pre-fix: chats silently
-        pointed at a now-missing persona; next load fell through to whatever
-        default behavior the resolver chose — the silent-default class we've
-        been closing all week.
-        """
+        """Delete a persona. Every holder of the name is released through
+        core/referrers.persona_deleted (fix D3, 2026-04-22, moved there and
+        corrected 2026-11-08: chats reset to '' — 'default' was a dangling
+        name the next persona called "default" would have adopted)."""
         if name not in self._personas:
             return False
 
         with self._lock:
-            # Remove avatar file if it's user-uploaded
             persona = self._personas[name]
-            avatar = persona.get("avatar")
-            if avatar:
-                avatar_path = self.USER_AVATARS / avatar
-                if avatar_path.exists():
-                    try:
-                        avatar_path.unlink()
-                    except Exception as e:
-                        logger.warning(f"Failed to delete avatar {avatar}: {e}")
-
-            # Active-persona handoff. Rewrite every chat whose persona setting
-            # points at this persona to 'default' so activation doesn't
-            # silently no-op. Uses the existing `reset_chat_scope_ref` helper
-            # which does a SQL-level UPDATE by chat name — not the active-chat-
-            # only `update_chat_settings`. Original implementation of this
-            # fix called update_chat_settings(chat_name, {...}) which raised
-            # TypeError (signature is `(settings)` only) — regression scout
-            # 2026-04-22 caught this; fix D3 was silently inert until now.
-            try:
-                from core.api_fastapi import get_system
-                system = get_system()
-                sm = getattr(getattr(system, 'llm_chat', None), 'session_manager', None)
-                affected_chats = []
-                if sm is not None and hasattr(sm, 'reset_chat_scope_ref'):
-                    affected_chats = sm.reset_chat_scope_ref(
-                        'persona', name, reset_to='default'
-                    ) or []
-                if affected_chats:
-                    logger.warning(
-                        f"[PERSONA] Deleted persona '{name}' was active in "
-                        f"{len(affected_chats)} chat(s): {affected_chats}. "
-                        f"Each was reset to 'default'."
-                    )
-                    try:
-                        from core.event_bus import publish, Events
-                        publish(Events.SETTINGS_CHANGED, {
-                            "key": "chat_persona_fallback",
-                            "value": "default",
-                            "reason": f"deleted_persona:{name}",
-                            "affected_chats": affected_chats,
-                        })
-                    except Exception:
-                        pass
-            except Exception as e:
-                logger.debug(f"[PERSONA] Active-persona handoff check skipped: {e}")
 
             old_prompt = (persona.get("settings") or {}).get("prompt")
             del self._personas[name]
             ok = self._save_to_user()
+            if ok:
+                self._unlink_avatar_if_orphan(persona.get("avatar"))
         self._vault_ref_sync(None, old_prompt)
         if ok:
-            self._favorites_sync(name, None)
+            # Chats, defaults, favorites, API keys — core/referrers.py. Runs
+            # AFTER the save: the old inline handoff reset chats first, so a
+            # failed save left chats pointing nowhere.
+            from core import referrers
+            referrers.persona_deleted(name)
         return ok
 
     def duplicate(self, name: str, new_name: str) -> bool:
@@ -374,15 +353,94 @@ class PersonaManager:
         if not safe_new or safe_new in self._personas:
             return False
 
+        import copy
+        persona = copy.deepcopy(self._personas[name])
+        # A copy starts with every mind scope off, like a new persona: a
+        # shared memory scope had her reading the original's memories.
+        kept = {k: v for k, v in (persona.get("settings") or {}).items()
+                if not k.endswith("_scope")}
+        persona["settings"] = self._clean_settings({**kept, **_scopes_off()})
+        src_prompt = persona["settings"].get("prompt")
+        fork = self._fork_prompt(src_prompt, safe_new)
+        if fork:
+            persona["settings"]["prompt"] = fork
         with self._lock:
-            import copy
-            persona = copy.deepcopy(self._personas[name])
             persona["name"] = safe_new
             # Don't copy avatar — let user upload their own
             persona["avatar"] = None
             persona["avatar_full"] = None
             self._personas[safe_new] = persona
-            return self._save_to_user()
+            ok = self._save_to_user()
+            if not ok:
+                del self._personas[safe_new]
+        if not ok and fork:
+            from core import prompt_crud
+            prompt_crud.delete_prompt(fork, reason="persona duplicate failed")
+        if ok:
+            self._vault_ref_sync(persona["settings"].get("prompt"), None)
+        return ok
+
+    @staticmethod
+    def _fork_prompt(src, base):
+        """A duplicate gets its OWN prompt and character piece. Sharing the
+        source's made the copy introduce itself as the original, an edit to
+        'her' character rewrote the original, and her card shipped under the
+        original's prompt name (Teri's Seraphina, 2026-11-08). Other pieces
+        stay shared. Returns the fork's name, or None to keep the pointer
+        (no prompt, a sentinel, or one the locked vault hides)."""
+        if not src or src in ("default", "__story__"):
+            return None
+        from core import prompt_crud as pc, prompt_vault
+        from core.prompt_manager import prompt_manager
+        # The fork lives where its source lives, decided BEFORE the text is
+        # read. With no origin a new name follows the vault's lock state: a
+        # plain persona duplicated while the vault was open got a private,
+        # vault-only prompt (local models only, no card export, asleep at the
+        # next lock), and a vault prompt whose vault idle-locked mid-fork
+        # would have been written out in plaintext (scout hunt 2026-11-13).
+        # 'vault' is refused once the vault is locked: the pointer is kept.
+        origin = 'vault' if pc.is_vault_prompt(src) else 'regular'
+        data = pc.get_prompt(src)
+        if not data:
+            return None
+
+        def free(problem):
+            return next((n for n in [base] + [f"{base}-{i}" for i in range(2, 100)]
+                         if not problem(n)), None)
+
+        name = free(pc.prompt_name_problem)
+        if not name:
+            return None
+        new = {"type": data["type"], "privacy_required": data.get("privacy_required", False)}
+        piece = None
+        if data["type"] == "monolith":
+            new["content"] = data["content"]
+        else:
+            comps = dict(data["components"])
+            char = comps.get("character")
+            piece_origin = 'vault' if (isinstance(char, str)
+                                       and prompt_vault.vault_has_piece("character", char)
+                                       and char not in prompt_manager._components.get("character", {})) \
+                else 'regular'
+            text = prompt_manager.components.get("character", {}).get(char) \
+                if isinstance(char, str) else None
+            if isinstance(text, str):
+                piece = free(lambda k: pc.piece_key_problem("character", k))
+                if piece and pc.save_component("character", piece, text,
+                                               reason=f"copied from '{char}' for '{base}'",
+                                               origin=piece_origin)[0]:
+                    comps["character"] = piece
+                else:
+                    piece = None
+            new["components"] = comps
+        ok, msg = pc.save_prompt(name, new, allow_overwrite=False,
+                                 reason=f"forked from '{src}' for persona '{base}'", origin=origin)
+        if not ok:
+            logger.warning(f"Duplicate kept the shared prompt '{src}': {msg}")
+            if piece:
+                pc.delete_component("character", piece, reason="prompt fork failed")
+            return None
+        return name
 
     def create_from_settings(self, name: str, chat_settings: dict) -> bool:
         """Create a persona from current chat settings."""
@@ -391,7 +449,10 @@ class PersonaManager:
             return False
 
         with self._lock:
-            settings = self._clean_settings(chat_settings)
+            # The chat's prompt/voice/model come along; its scopes don't —
+            # including keys of a plugin that's off right now (goal/knowledge).
+            kept = {k: v for k, v in chat_settings.items() if not k.endswith('_scope')}
+            settings = self._clean_settings({**kept, **_scopes_off()})
             persona = {
                 "name": safe_name,
                 "tagline": "",
@@ -405,6 +466,165 @@ class PersonaManager:
             self._vault_ref_sync(settings.get("prompt"), None)
         return ok
 
+    # === One-time: scopes a persona never named ===
+
+    _STATED = "_scopes_stated"      # top-level flag in personas.json
+    _scopes_stated = False          # class default: test doubles skip __init__
+
+    def pin_absent_scopes(self) -> dict | None:
+        """Once per personas file: write down, as 'default', every scope a
+        persona doesn't name. Until 2026-11-13 a missing key MEANT 'default'
+        (activation filled it in); from here it means off (get()). This keeps
+        what each existing persona had before the meaning changed - nobody's
+        memory or accounts go quiet on update.
+
+        The four store scopes are pinned whether or not their plugin loaded
+        this boot: her memory must not ride on one bad boot. Account scopes
+        are pinned for the plugins that are on, loaded this boot or not, and
+        for one that replaces a plugin that was on (_on_plugin_scope_keys);
+        one enabled later starts off.
+        The file itself carries the flag, so an old backup restored later is
+        pinned again. Call after plugins registered their scopes. Backs up
+        personas.json first. Returns {persona: [keys]} written, or None when
+        the file was already stated."""
+        if self._scopes_stated or not self._personas:
+            return None     # nothing loaded: writing an empty file would stop the next boot's seed
+        from core.chat.function_manager import scope_setting_keys
+        try:
+            on_keys = self._on_plugin_scope_keys()
+        except Exception as e:      # her memory scopes must not wait on a plugin's odd manifest
+            logger.warning(f"[PERSONAS] plugin manifests not read for the scope pin ({e!r}): loaded plugins only")
+            on_keys = set()
+        keys = sorted(set(scope_setting_keys()) | {f"{k}_scope" for k in self._STORE_SCOPES} | on_keys)
+        changed = {}
+        with self._lock:
+            for name, p in self._personas.items():
+                if not isinstance(p, dict):
+                    continue
+                st = p.get("settings") if isinstance(p.get("settings"), dict) else {}
+                missing = [k for k in keys if k not in st]
+                if missing:
+                    changed[name] = missing
+            if changed:
+                src = self.USER_DIR / "personas.json"
+                bak = src.with_name("personas.json.pre-scope-pin.bak")
+                if src.exists() and not bak.exists():       # the oldest copy is the one to keep
+                    shutil.copy2(src, bak)
+                for name, missing in changed.items():
+                    p = self._personas[name]
+                    if not isinstance(p.get("settings"), dict):
+                        p["settings"] = {}
+                    for k in missing:
+                        p["settings"][k] = 'default'
+            self._scopes_stated = True
+            if not self._save_to_user():
+                # Memory keeps the pins (this session behaves as before); the
+                # file has no flag, so the next boot tries again.
+                self._scopes_stated = False
+                raise RuntimeError("personas.json save failed")
+            if changed:
+                # The pins are 'default' by name; where no such account exists
+                # the one-time release below turns them off, so it runs again.
+                try:
+                    (self.USER_DIR / self.PHANTOM_MARKER).unlink(missing_ok=True)
+                except OSError as e:
+                    logger.warning(f"[PERSONAS] could not clear the phantom-release marker: {e}")
+        if changed:
+            logger.warning(f"[PERSONAS] wrote down scopes that were implied 'default': {changed}")
+        return changed
+
+    # === One-time: phantom 'default' scopes ===
+
+    # Scopes where 'default' is a real bucket memories land in (created on
+    # first write) — never released here.
+    _STORE_SCOPES = ('memory', 'people', 'goal', 'knowledge')
+    PHANTOM_MARKER = ".scope_phantoms_released"
+
+    def release_phantom_scopes(self, lists: dict) -> dict | None:
+        """Set account scopes stuck on 'default' to 'none' where that account
+        doesn't exist. The old dropdown offered a 'default' option for every
+        scope and saved it, so personas pointed email/bitcoin/github at an
+        account nobody made (Krem, 2026-11-08). `lists` = {scope_key: [real
+        values]} as the scope endpoints return them. An empty or missing list
+        is skipped (a failed fetch must not look like "no accounts"). Runs once
+        per install (marker file); backs up personas.json first. Returns
+        {persona: [setting keys]} changed, or None when already done."""
+        marker = self.USER_DIR / self.PHANTOM_MARKER
+        if marker.exists():
+            return None
+        implicit = self._implicit_default_scopes()      # raises: nothing is released on a guess
+        changed, judged = {}, False
+        with self._lock:
+            for key, values in (lists or {}).items():
+                if key in self._STORE_SCOPES or key in implicit or not values:
+                    continue
+                judged = True                # a real list came back for this scope
+                if 'default' in values:
+                    continue
+                setting = f"{key}_scope"
+                for name, p in self._personas.items():
+                    st = p.get("settings") or {}
+                    if st.get(setting) == 'default':
+                        changed.setdefault(name, []).append(setting)
+            if changed:
+                src = self.USER_DIR / "personas.json"
+                bak = src.with_name("personas.json.pre-scope-release.bak")
+                if src.exists() and not bak.exists():       # a second run keeps the first copy
+                    shutil.copy2(src, bak)
+                for name, keys in changed.items():
+                    for k in keys:
+                        self._personas[name]["settings"][k] = 'none'
+                if not self._save_to_user():
+                    raise RuntimeError("personas.json save failed")
+            # Only a run that judged something is final: a failed fetch or
+            # no accounts yet sends nothing, and marking that done made the
+            # release a permanent no-op (ultrareview 2026-11-08).
+            if judged:
+                self.USER_DIR.mkdir(parents=True, exist_ok=True)
+                marker.write_text("phantom 'default' scopes released\n", encoding='utf-8')
+        if changed:
+            logger.warning(f"[PERSONAS] released phantom 'default' scopes: {changed}")
+        return changed
+
+    @staticmethod
+    def _implicit_default_scopes() -> set:
+        """Scope keys where 'default' works with no account of that name -
+        the plugin says so with "implicit_default": true on its scope. Social
+        reads it as "the only profile", so releasing it switched off a
+        working binding (scout hunt 2026-11-13). Not caught on purpose: if
+        the manifests can't be read, the release must not run."""
+        from core.plugin_loader import plugin_loader
+        out = set()
+        for info in list(plugin_loader._plugins.values()):
+            caps = ((info or {}).get("manifest") or {}).get("capabilities") or {}
+            for d in caps.get("scopes") or []:
+                if isinstance(d, dict) and d.get("implicit_default") and d.get("key"):
+                    out.add(d["key"])
+        return out
+
+    @staticmethod
+    def _on_plugin_scope_keys() -> set:
+        """Setting keys of the account scopes of every plugin the user has on,
+        read from the manifests: the live registry only knows what loaded this
+        boot. A plugin that is on but did not load (a missing package, a
+        failed load) keeps its scope, and so does one that replaces a plugin
+        that was on: Calendar is off on the first boot after it took
+        google-calendar's place, and her personas lost it for good (scout
+        2026-11-24)."""
+        from core.plugin_loader import plugin_loader
+        on, off = set(plugin_loader._get_enabled_list()), set(plugin_loader._get_disabled_list())
+        out = set()
+        for name, info in list(plugin_loader._plugins.items()):
+            m = (info or {}).get("manifest") or {}
+            if not ((info or {}).get("enabled") or name in on
+                    or (m.get("default_enabled") and name not in off)
+                    or on & set(m.get("replaces") or [])):
+                continue
+            for d in (m.get("capabilities") or {}).get("scopes") or []:
+                if isinstance(d, dict) and str(d.get("key") or "").isidentifier():
+                    out.add(f"{d['key']}_scope")
+        return out
+
     # === Avatar ===
 
     def delete_avatar(self, name: str) -> bool:
@@ -414,33 +634,54 @@ class PersonaManager:
 
         with self._lock:
             avatar = self._personas[name].get("avatar")
-            if avatar:
-                avatar_path = self.USER_AVATARS / avatar
-                if avatar_path.exists():
-                    try:
-                        avatar_path.unlink()
-                    except Exception as e:
-                        logger.warning(f"Failed to delete avatar file {avatar}: {e}")
             self._personas[name]["avatar"] = None
             self._personas[name]["avatar_full"] = None
-            return self._save_to_user()
+            ok = self._save_to_user()
+            if ok:
+                self._unlink_avatar_if_orphan(avatar)
+            return ok
 
-    def set_avatar(self, name: str, filename: str, data: bytes) -> bool:
-        """Save avatar file for a persona."""
+    def set_avatar(self, name: str, data: bytes) -> str | None:
+        """Save a new avatar for a persona; returns its filename (None on
+        failure). One fresh filename per upload: keyed by the persona name,
+        a rename left the file behind and the next persona to take that
+        name overwrote — then on delete removed — the renamed persona's
+        picture (playwright hunt 2026-11-08). The replaced file goes only
+        when no other persona still holds it."""
         if name not in self._personas:
-            return False
-
+            return None
+        import secrets
+        filename = f"{name}-{secrets.token_hex(4)}.webp"
+        path = self.USER_AVATARS / filename
         try:
-            filepath = self.USER_AVATARS / filename
-            with open(filepath, 'wb') as f:
-                f.write(data)
-
+            path.write_bytes(data)
             with self._lock:
+                if name not in self._personas:      # deleted meanwhile
+                    path.unlink(missing_ok=True)
+                    return None
+                old = self._personas[name].get("avatar")
                 self._personas[name]["avatar"] = filename
-                return self._save_to_user()
+                if not self._save_to_user():
+                    self._personas[name]["avatar"] = old
+                    path.unlink(missing_ok=True)
+                    return None
+                self._unlink_avatar_if_orphan(old)
+            return filename
         except Exception as e:
             logger.error(f"Failed to save avatar for {name}: {e}")
-            return False
+            return None
+
+    def _unlink_avatar_if_orphan(self, filename):
+        """Remove a user avatar file no persona references anymore. Caller
+        holds self._lock. Built-in avatars (static dir) are never touched."""
+        if not self._is_bare_filename(filename) \
+                or any(p.get("avatar") == filename for p in self._personas.values()):
+            return
+        path = self.USER_AVATARS / filename
+        try:
+            path.unlink(missing_ok=True)
+        except Exception as e:
+            logger.warning(f"Failed to delete avatar {filename}: {e}")
 
     def get_avatar_path(self, name: str) -> Path | None:
         """Get filesystem path to persona's avatar."""
@@ -449,6 +690,8 @@ class PersonaManager:
             return None
 
         avatar_file = persona["avatar"]
+        if not self._is_bare_filename(avatar_file):
+            return None
 
         # Check user avatars first
         user_path = self.USER_AVATARS / avatar_file
@@ -507,6 +750,13 @@ class PersonaManager:
 
     # === Helpers ===
 
+    @staticmethod
+    def _is_bare_filename(f) -> bool:
+        """A plain file name — no separators, no '..'. Legacy records may
+        hold anything; never join one onto a directory unchecked."""
+        return isinstance(f, str) and bool(f) and f not in ('.', '..') \
+            and Path(f).name == f and '\\' not in f
+
     def _sanitize_name(self, name: str) -> str:
         """Sanitize persona name."""
         if not name or not name.strip():
@@ -544,6 +794,11 @@ class PersonaManager:
                 f"[PERSONA] Preserved unknown scope keys not in current "
                 f"SCOPE_REGISTRY: {preserved_scope_keys}"
             )
+        if 'llm_model' in result:
+            # The pair rule (2026-10-07): a model beside an auto/none provider
+            # is dead at resolve time and lies to every picker — store ''.
+            from core.chat.llm_providers.resolve import normalize_pair
+            result['llm_model'] = normalize_pair(result.get('llm_primary'), result['llm_model'])[1]
         return result
 
 

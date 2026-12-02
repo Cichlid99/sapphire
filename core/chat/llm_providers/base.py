@@ -6,11 +6,14 @@ All providers must implement these methods to ensure consistent behavior
 across OpenAI-compatible APIs, Claude, and others.
 """
 
+import hashlib
+import json
 import logging
 import time
 import random
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, Any, List, Optional, Generator, Callable, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -50,6 +53,23 @@ def http_status(exc: Exception):
     """The HTTP status an API-client exception carries, or None."""
     code = getattr(exc, 'status_code', None)
     return code if isinstance(code, int) else None
+
+
+# Busy or briefly down, not dead: a real turn's own retries usually get
+# through. A completion-style probe (Claude, Anthropic-compat) seeing one of
+# these used to refuse a pinned chat outright (hunt 20).
+TRANSIENT_STATUSES = {408, 409, 425, 429, 500, 502, 503, 504, 529}
+
+
+def probe_failed(provider, exc: Exception) -> bool:
+    """A completion probe's verdict on its exception: True = still usable
+    (a transient status), False = dead. Records why on the provider either
+    way, so the words name a refused key or an empty account (health_words)
+    instead of 'didn't answer'."""
+    status = http_status(exc)
+    provider.last_health_error = (type(exc).__name__ + (f" HTTP {status}" if status else "")
+                                  + (" credit" if 'credit' in str(exc).lower() else ""))   # Anthropic: a 400
+    return status in TRANSIENT_STATUSES
 
 
 def retry_on_rate_limit(func: Callable[..., T], *args, **kwargs) -> T:
@@ -125,16 +145,55 @@ def _extract_status_code(exception: Exception) -> Optional[int]:
     return None
 
 
+# ── Request identity: placeholders + session affinity (2026-09-25) ───────────
+# A provider's `extra_headers` (and `extra_body`) config may carry two
+# placeholders, filled per request:
+#   {session}  a stable id for THIS conversation — gateways key replica routing
+#              and prompt-cache affinity on it (OpenCode Go rejects a request
+#              without one; Fireworks reads it from the `user` body field).
+#   {version}  Sapphire's version, for a self-identifying User-Agent.
+# The conversation name is stamped on the provider by the ONE resolver
+# (resolve.py) and hashed with the API key as salt: the wire never sees a
+# chat name, and two installs never collide on 'default'. No name stamped
+# (Test button, one-shot lanes) → a stable per-install id, so a gateway that
+# REQUIRES the header still gets one.
+
+def _read_version() -> str:
+    try:
+        return (Path(__file__).parent.parent.parent.parent / 'VERSION').read_text(encoding='utf-8').strip() or '?'
+    except Exception:
+        return '?'
+
+
+SAPPHIRE_VERSION = _read_version()
+
+
+def fill_placeholders(obj, session: str, version: str = SAPPHIRE_VERSION):
+    """Substitute {session} / {version} inside string values, recursively.
+    Non-strings and unknown {tokens} pass through untouched."""
+    if isinstance(obj, str):
+        return obj.replace('{session}', session).replace('{version}', version)
+    if isinstance(obj, dict):
+        return {k: fill_placeholders(v, session, version) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [fill_placeholders(v, session, version) for v in obj]
+    return obj
+
+
 @dataclass
 class ToolCall:
     """Normalized tool call representation."""
     id: str
     name: str
     arguments: str  # JSON string
-    
+    # Provider-opaque data that must ride back with this call (Gemini's
+    # thought_signature). Stored as-is in history; only a provider that opts
+    # in (OpenAICompatProvider.REPLAYS_TOOL_EXTRA) ever sends it back.
+    extra_content: Optional[Dict[str, Any]] = None
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to OpenAI-style dict format (used internally)."""
-        return {
+        d = {
             "id": self.id,
             "type": "function",
             "function": {
@@ -142,6 +201,15 @@ class ToolCall:
                 "arguments": self.arguments
             }
         }
+        if self.extra_content:
+            d["extra_content"] = self.extra_content
+        return d
+
+
+# finish reasons that mean the reply hit the token ceiling: openai-compat says
+# 'length', Claude/anthropic-compat pass 'max_tokens'. openai_responses maps its
+# 'incomplete' to 'length' itself (incomplete also means content filter).
+LENGTH_FINISH = ('length', 'max_tokens')
 
 
 @dataclass
@@ -163,6 +231,10 @@ class LLMResponse:
     # emits `reasoning_content`, and the next API call after tool execution
     # fails with 400 "Missing reasoning_content field". 2026-05-14.
     thinking: Optional[str] = None
+    # True when `content` is the reasoning stream substituted for an empty
+    # visible answer (openai_compat's DashScope-style fallback). The web chat
+    # renders it; outbound lanes (ExecutionContext) treat it as no answer.
+    content_is_reasoning: bool = False
     
     @property
     def has_tool_calls(self) -> bool:
@@ -194,14 +266,25 @@ class BaseProvider(ABC):
         self.api_key = llm_config.get('api_key', '')
         self.model = llm_config.get('model', '')
         self.health_check_timeout = llm_config.get('timeout', 3.0)
+        self.last_health_error = ''      # why the last health_check said no, for Auto's trail
+        self.no_model = ''              # ensure_model's words when the server has none to offer
         self.request_timeout = request_timeout
         self._client = None
+        # Which conversation this (per-turn) instance serves — stamped by the
+        # resolver; feeds {session}. None = no conversation (fallback id).
+        self.conversation = None
     
     @property
     def provider_name(self) -> str:
         """Return provider identifier string."""
         return self.config.get('provider', 'unknown')
     
+    def context_window(self) -> Optional[int]:
+        """Tokens the server holds for one request, as it reports it; None =
+        unknown (the app's Context Limit stands alone). Local servers answer
+        (openai_compat); a cloud API's window is wider than anything we send."""
+        return None
+
     @property
     def supports_images(self) -> bool:
         """Whether this provider supports image inputs.
@@ -216,6 +299,41 @@ class BaseProvider(ABC):
         if override is not None:
             return bool(override)
         return False
+
+    # ── Request identity (see fill_placeholders) ─────────────────────────────
+
+    def session_id(self) -> str:
+        """Stable per-conversation id for session-affinity headers/fields:
+        sha256(api_key | conversation) — never the raw chat name."""
+        raw = f"{self.api_key or ''}|{self.conversation or ''}"
+        return 'sapphire-' + hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]
+
+    def fill(self, obj):
+        """Resolve {session} / {version} in a config value (dict/list/str)."""
+        return fill_placeholders(obj, self.session_id(), SAPPHIRE_VERSION)
+
+    def request_headers(self) -> Dict[str, str]:
+        """Per-request headers from the provider's `extra_headers` config
+        (JSON string from the UI or a dict from a preset), placeholders
+        filled. {} when unset or unparseable (logged)."""
+        raw = self.config.get('extra_headers')
+        if not raw:
+            return {}
+        try:
+            hdrs = raw if isinstance(raw, dict) else json.loads(raw)
+        except (ValueError, TypeError) as e:
+            logger.warning(f"[{self.provider_name}] extra_headers config not valid JSON, ignoring: {e}")
+            return {}
+        if not isinstance(hdrs, dict):
+            logger.warning(f"[{self.provider_name}] extra_headers config is not a JSON object; ignoring")
+            return {}
+        return {str(k): str(v) for k, v in self.fill(hdrs).items()}
+
+    def _hdr_kwargs(self) -> Dict[str, Any]:
+        """`{'extra_headers': ...}` to splat into an SDK call, or {} so a
+        provider with no headers configured sends byte-identical requests."""
+        hdrs = self.request_headers()
+        return {'extra_headers': hdrs} if hdrs else {}
     
     @abstractmethod
     def health_check(self) -> bool:
@@ -226,6 +344,11 @@ class BaseProvider(ABC):
             True if healthy, False otherwise
         """
         pass
+
+    def ensure_model(self, fetch: bool = True) -> bool:
+        """True when a model will go out on the wire. Providers that can ask
+        their server (openai_compat) fill a blank one; others send their own."""
+        return True
 
     def test_connection(self) -> dict:
         """
@@ -346,10 +469,10 @@ class BaseProvider(ABC):
         Returns:
             Tools in provider-specific format
         """
-        # Strip internal fields that APIs don't accept
-        internal_fields = {'network', 'is_local', 'loop_warn_after', 'loop_warn_message', 'hidden'}
-        cleaned = []
-        for tool in tools:
-            clean_tool = {k: v for k, v in tool.items() if k not in internal_fields}
-            cleaned.append(clean_tool)
-        return cleaned
+        # Only the OpenAI tool spec goes over the wire: `type` and `function`.
+        # Everything else on a tool dict is Sapphire's own metadata beside the
+        # schema (is_local, network, hidden, loop_warn_*, category, writes, and
+        # whatever comes next). A deny-list missed the two newest and a strict
+        # local server (vLLM-style "Extra inputs are not permitted") refused
+        # the whole request - every agent turn, 2026-10-08. Allow-list now.
+        return [{k: v for k, v in tool.items() if k in ('type', 'function')} for tool in tools]

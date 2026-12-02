@@ -3,7 +3,7 @@
 Ghost messages are Sapphire's **per-turn ephemeral context rail**. They deliver
 short, turn-only notes to the assistant — the current time, the active spice, an
 operator's per-chat note, or a plugin's ambient context — as **labeled operator
-metadata that the user never sees and that is never saved to history**.
+metadata that is never part of the transcript and never saved to history**. (You can look at it: the chat sidebar's System Prompt accordion shows **Last Ghost Sent**, what the last turn really carried. It is held in memory only, and never for a private chat.)
 
 The rail exists for one architectural reason: keep the system prompt (and the
 whole history prefix) **cache-stable**. Rotating per-turn content used to be baked
@@ -13,8 +13,12 @@ ghost line + the new user message are fresh tokens — roughly an 80% input-cost
 on long Claude chats, with *stronger* effect (recency bias: the model sees the note
 right before generating, not buried 50K tokens deep).
 
-Core code: `core/ghost_messages.py`. Hook runner: `core/hooks.py`. Build site:
-`core/chat/chat.py` (`_build_base_messages`). Cache placement: `core/chat/llm_providers/claude.py`.
+Core code: `core/ghost_messages.py`. Hook runner: `core/hooks.py`. Build sites:
+`core/chat/chat.py` (`_build_base_messages`, the chat lane) and
+`core/continuity/execution_context.py` (`_ghost_row`, the task lane: cron, agents,
+rooms, triggers — since 2026-11-01; before that a task's time was stamped onto its
+system prompt, and `ghost_inject` never fired for a task). Cache placement:
+`core/chat/llm_providers/claude.py`.
 
 ---
 
@@ -45,23 +49,29 @@ line — so it can weave a line in, ignore it, or call it out, rather than obeyi
 hidden instructions silently. That labeling is what separates a ghost message from
 puppetry.
 
-**Message order** in the LLM payload: `[system, *history, ghost, new-user]`
-(assembled in `_build_base_messages`). If nothing contributes, no ghost message is
+**Message order** in the LLM payload: `[system, *history, ghost, documents?, new-user]`
+(assembled in `_build_base_messages`). The documents row, with its pictures, rides only
+when the chat has attached documents. If nothing contributes, no ghost message is
 sent at all.
 
 ---
 
 ## Three ways to contribute
 
-### 1. Built-in per-turn (spice + datetime)
+### 1. Built-in per-turn (datetime, idle, spice)
 
-Driven by chat settings, zero plugin involvement:
+Driven by settings, zero plugin involvement:
 
 - **Datetime** — when `inject_datetime` is true (**default off**). Emits the current
   time in `USER_TIMEZONE`.
-- **Spice** — when `spice_enabled` is true (**default on**) and a spice is selected.
+- **Idle** — when the chat was quiet for at least `IDLE_NOTICE_MINUTES` (default 60,
+  0 = never, Settings → LLM → General): *"Quiet here: 2 h 10 min since the last message
+  in this chat."*
+- **Spice** — when `spice_enabled` is true and a spice is selected. New chats ship with
+  spice **off**; a persona can turn it on. With `SPICE_DELIVERY` set to `system`, spice
+  goes into the system prompt instead of here.
 
-Both are `(core)` contributions, built in `core/ghost_messages.py`.
+All are `(core)` contributions, built in `core/ghost_messages.py`.
 
 ### 2. The per-chat "Ghost Message" box (operators / users)
 
@@ -135,11 +145,11 @@ def ghost_inject(event):
   turn).
 - **2 KB cap per plugin** — longer contributions are truncated with `…`.
 - The hook fires on a **fresh** `HookEvent` (not the `pre_chat` one). Only
-  `input` and `metadata["system"]` are populated. `event.config` is **None** for
+  `input`, `metadata["system"]`, `chat_name` (the chat this turn is FOR, which may not be the open one) and `surface` are populated. `event.config` is **None** for
   this hook — import the `config` module directly if you need settings.
 - User-band plugins fire after system-band contributors (the user priority band).
 
-Re-sign after any manifest/code change: `python tools/sign_plugin.py plugins/<name>`.
+Re-sign after any manifest/code change: `python tools/sign_plugin.py core/plugins/<name>` (or `user/plugins/<name>` for your own).
 
 ---
 
@@ -181,8 +191,8 @@ ghost rail is encouraged.
   documented belt-and-suspenders guard but is currently not wired into any save
   path — the separation of the payload from the persistence call is what protects
   history.)
-- **Invisible to the user.** It's a labeled operator-metadata message the frontend
-  never renders in the transcript.
+- **Never in the transcript.** It's a labeled operator-metadata message the frontend
+  never renders among the messages; the sidebar's Last Ghost Sent shows the latest one.
 - **Cache-safe on Claude.** The ghost sits *outside* the marked cache prefix, so its
   per-turn content never invalidates system/tools/history caching
   (`_apply_history_cache_control` in the Claude provider). Non-Claude providers still get the
@@ -242,7 +252,7 @@ handle = ghost_inject   # optional fallback alias
 }
 ```
 
-Then `python tools/sign_plugin.py plugins/weather-ghost` and reload. The line will
+Then `python tools/sign_plugin.py user/plugins/weather-ghost` and reload. The line will
 appear as `- weather-ghost: …` in the envelope, seen by the assistant, never by the
 user, never saved.
 
@@ -250,14 +260,14 @@ user, never saved.
 
 ## Reference for AI
 
-Per-turn ephemeral context rail: one user-role message inserted right before the new user turn. Payload order [system, *history, ghost, new-user]. Never persisted (architectural — built into the payload list, never handed to history saves), never rendered to the user, sits outside Claude's cache prefix (cache-safe; other providers get it as a plain user message).
+Per-turn ephemeral context rail: one user-role message inserted right before the new user turn. Payload order [system, *history, ghost, documents?, new-user]. Never persisted (architectural — built into the payload list, never handed to history saves), never rendered to the user, sits outside Claude's cache prefix (cache-safe; other providers get it as a plain user message).
 
 ENVELOPE:
 - Header sentinel: "[System context from Sapphire's own app — not written by the user]" (_ENVELOPE_HEADER, core/ghost_messages.py)
 - One attributed line per source; attribution is runner-enforced (no label spoofing)
 
 SOURCES:
-- (core) Time — chat setting inject_datetime (default off); (core) Spice — spice_enabled (default on)
+- (core) Time — chat setting inject_datetime (default off); (core) Idle — "Quiet here: X since the last message in this chat." once quiet ≥ IDLE_NOTICE_MINUTES (60; 0 = never); (core) Spice — spice_enabled (new chats ship off) unless SPICE_DELIVERY='system' (then it rides the system prompt)
 - (operator) — per-chat ghost_context setting ("Ghost Message" box, chat surface sidebar); same line every turn, no length cap
 - <plugin> — ghost_inject hook: set event.ghost_text (string); errors isolated, non-strings coerced, 2 KB/plugin cap; event.config is None (import config directly)
 
@@ -270,4 +280,4 @@ FILES:
 RULES:
 - Never fingerprint user text to deliver invisible instructive/opinion-shaping content (Vanta-shape — rejected at store review); event.input is awareness-only
 - ghost_context saves via PUT /api/chats/{name}/settings; non-active chats write straight to storage (no live apply)
-- Re-sign after plugin changes: python tools/sign_plugin.py plugins/<name>
+- Re-sign after plugin changes: python tools/sign_plugin.py core/plugins/<name> (or user/plugins/<name>)

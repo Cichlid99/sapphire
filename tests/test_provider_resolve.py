@@ -54,7 +54,7 @@ def test_none_is_loud_everywhere(monkeypatch):
     by_key = MagicMock(); first = MagicMock()
     monkeypatch.setattr(lp, 'get_provider_by_key', by_key)
     monkeypatch.setattr(lp, 'get_first_available_provider', first)
-    with pytest.raises(LLMDisabled, match='llm_primary=none'):
+    with pytest.raises(LLMDisabled, match='set to None'):
         resolve('none')
     assert not by_key.called and not first.called
 
@@ -104,7 +104,7 @@ def test_prompt_gate_unresolvable_name_is_not_private(monkeypatch):
 
 def test_prompt_gate_internal_error_blocks():
     with patch('core.prompts.get_prompt', side_effect=RuntimeError('boom')):
-        with pytest.raises(PrivacyRefused, match='blocking for safety'):
+        with pytest.raises(PrivacyRefused, match='blocked to be safe'):
             resolve('lanbox', prompt_name='secret')
 
 
@@ -133,16 +133,18 @@ def test_is_local_metadata_explosion_fails_closed(monkeypatch):
         def get(self, *a, **k):
             raise RuntimeError('metadata exploded')
     monkeypatch.setattr(lp, 'PROVIDER_METADATA', Boom())
-    with pytest.raises(PrivacyRefused, match='blocking provider for safety'):
+    with pytest.raises(PrivacyRefused, match='to be safe'):
         resolve('claude', private=True)
 
 
 def test_unavailable_pin_raises_and_never_falls_back_to_auto(monkeypatch):
     monkeypatch.setattr(lp, 'get_provider_by_key', MagicMock(return_value=None))
     first = MagicMock(); monkeypatch.setattr(lp, 'get_first_available_provider', first)
-    with pytest.raises(ProviderUnavailable, match='not configured or disabled'):
+    import config
+    monkeypatch.setattr(config, 'LLM_PROVIDERS', {'claude': {'enabled': False}}, raising=False)
+    with pytest.raises(ProviderUnavailable, match='turned off. Turn it on in Settings'):
         resolve('claude')
-    with pytest.raises(ProviderUnavailable):
+    with pytest.raises(ProviderUnavailable, match="isn't set up anymore"):
         resolve('nosuch')
     assert not first.called
 
@@ -169,7 +171,7 @@ def test_pinned_health_verdict_is_cached_and_shared(monkeypatch):
 
 def test_pinned_failed_probe_raises_and_is_never_cached(monkeypatch):
     p = _prov(healthy=False); monkeypatch.setattr(lp, 'get_provider_by_key', MagicMock(return_value=p))
-    with pytest.raises(ProviderUnavailable, match='failed health check'):
+    with pytest.raises(ProviderUnavailable, match='set to Claude only'):
         resolve('claude')
     assert 'claude' not in rz._HEALTH_CACHE
 
@@ -184,7 +186,7 @@ def test_health_modes(monkeypatch):
 
 def test_pinned_blind_provider_refused_when_images_required(monkeypatch):
     monkeypatch.setattr(lp, 'get_provider_by_key', MagicMock(return_value=_prov(sees=False)))
-    with pytest.raises(ProviderUnavailable, match='does not support images'):
+    with pytest.raises(ProviderUnavailable, match="can't see images"):
         resolve('claude', require_images=True, health='skip')
     monkeypatch.setattr(lp, 'get_provider_by_key', MagicMock(return_value=_prov(sees=True)))
     assert resolve('claude', require_images=True, health='skip').key == 'claude'
@@ -214,10 +216,8 @@ def test_auto_skip_health_passes_probe_false(monkeypatch):
 
 def test_auto_nothing_available_raises(monkeypatch):
     monkeypatch.setattr(lp, 'get_first_available_provider', MagicMock(return_value=None))
-    with pytest.raises(NoProvidersAvailable, match='No LLM providers available'):
+    with pytest.raises(NoProvidersAvailable, match='No LLM is turned on'):
         resolve('auto')
-    with pytest.raises(NoProvidersAvailable, match='marked local'):
-        resolve('auto', private=True)
 
 
 def test_auto_uses_fallback_order_or_the_map(monkeypatch):
@@ -346,7 +346,7 @@ def test_continuity_event_payload_override_is_retired(monkeypatch):
 
 def test_game_seat_never_reads_the_operators_web_chat(monkeypatch):
     import sys
-    plugin_dir = str(ROOT / 'plugins' / 'game-room')
+    plugin_dir = str(ROOT / 'core' / 'plugins' / 'game-room')
     if plugin_dir not in sys.path:
         sys.path.insert(0, plugin_dir)
     import gameroom_core
@@ -365,3 +365,119 @@ def test_game_seat_never_reads_the_operators_web_chat(monkeypatch):
     first.reset_mock()
     assert gameroom_core._get_provider('claude') is None
     assert not first.called and not system.llm_chat._select_provider.called
+
+
+# ── Auto works hardest (Teri's report, 2026-10-23) ──────────────────────────
+
+def test_auto_tries_a_provider_missing_from_the_saved_order(monkeypatch):
+    import config
+    monkeypatch.setattr(config, 'LLM_FALLBACK_ORDER', ['claude'], raising=False)
+    first = MagicMock(return_value=('lanbox', _prov()))
+    monkeypatch.setattr(lp, 'get_first_available_provider', first)
+    resolve('auto')
+    assert first.call_args.args[1] == ['claude', 'lanbox']
+
+
+def test_auto_finding_nothing_says_why_per_provider(monkeypatch):
+    sick = _prov(healthy=False)
+    sick.last_health_error = 'APITimeoutError'
+    sick.health_check_timeout = 0.3
+    monkeypatch.setattr(lp.provider_registry, 'get_provider_by_key', lambda k, *a, **kw: sick)
+    import config
+    monkeypatch.setattr(config, 'LLM_PROVIDERS', {'claude': {'enabled': False}}, raising=False)
+    with pytest.raises(NoProvidersAvailable) as e:
+        resolve('auto')
+    msg = str(e.value)
+    assert 'APITimeoutError' not in msg                    # class names stay in the log
+    assert "LAN Box didn't answer in 0.3 s" in msg and 'Health timeout' in msg
+
+
+# ── User words: the fix first, in the UI's own labels ───────────────────────
+def test_auto_words_leads_with_the_one_fix():
+    from core.chat.llm_providers.resolve import auto_words
+    off = [('claude', 'off'), ('lmstudio', 'off')]
+    assert auto_words(off).startswith('No LLM is turned on') and 'switch on the right' in auto_words(off)
+    left = off + [('fw', 'left out of Auto')]
+    assert 'Include in Auto fallback' in auto_words(left) and 'Settings › LLM › fw' in auto_words(left)
+    priv = [('claude', 'not local (private chat)')]
+    assert 'Local / private server' in auto_words(priv, private=True)
+    sick = [('lmstudio', 'not answering (APIConnectionError, 0.3s)')]
+    assert auto_words(sick) == "No LLM that's turned on answered: LM Studio couldn't be reached (is it running?)."
+
+
+def test_health_words_never_shows_a_class_name():
+    from core.chat.llm_providers.resolve import health_words
+    assert 'API key' in health_words('AuthenticationError HTTP 401')
+    assert 'out of credits' in health_words('APIStatusError HTTP 402')
+    assert 'running' in health_words('APIConnectionError')
+    assert health_words('') == "didn't answer"
+
+
+def test_auto_skips_a_provider_that_cannot_name_a_model(monkeypatch):
+    blank = _prov(model='')
+    blank.ensure_model.return_value = False
+    monkeypatch.setattr(lp.provider_registry, 'get_provider_by_key', lambda k, *a, **kw: blank)
+    # 2026-11-08: a server that answered with no model is named first, as waiting
+    with pytest.raises(NoProvidersAvailable, match='no model ready yet'):
+        resolve('auto')
+
+
+def _blank_compat(base='http://127.0.0.1:1235/v1'):
+    from core.chat.llm_providers import openai_compat as oc
+    with patch.object(oc.OpenAICompatProvider, '__init__', lambda self, *a, **kw: None):
+        p = oc.OpenAICompatProvider()
+    p.base_url, p.model, p.config, p.api_key = base, '', {}, ''
+    p.health_check_timeout = 0.3
+    p._client = MagicMock()
+    oc._FOUND_MODEL.clear()
+    return oc, p
+
+
+def test_blank_model_takes_the_one_lm_studio_has_loaded():
+    oc, p = _blank_compat()
+    resp = MagicMock(status_code=200)
+    resp.json.return_value = {'data': [
+        {'id': 'big-70b', 'type': 'llm', 'state': 'not-loaded'},
+        {'id': 'nomic-embed', 'type': 'embeddings', 'state': 'loaded'},
+        {'id': 'qwen-8b', 'type': 'llm', 'state': 'loaded'}]}
+    with patch.object(oc, '_shared_http_client', return_value=MagicMock(get=MagicMock(return_value=resp))):
+        assert p.ensure_model() is True
+    assert p.model == 'qwen-8b'
+
+
+def test_blank_model_falls_back_to_the_first_chat_model_listed():
+    oc, p = _blank_compat('http://box:11434/v1')
+    with patch.object(oc, '_shared_http_client', side_effect=RuntimeError('no native list')), \
+         patch.object(oc.OpenAICompatProvider, 'list_models',
+                      return_value=[{'id': 'all-minilm-embed', 'name': 'a'}, {'id': 'llama3', 'name': 'l'}]):
+        assert p.ensure_model() is True
+    assert p.model == 'llama3'
+    p.model = ''
+    assert p.ensure_model(fetch=False) is True and p.model == 'llama3'     # remembered: no second ask
+
+
+def test_blank_model_with_nothing_served_is_refused_and_not_remembered():
+    oc, p = _blank_compat()
+    with patch.object(oc, '_shared_http_client', side_effect=RuntimeError('down')), \
+         patch.object(oc.OpenAICompatProvider, 'list_models', return_value=None):
+        assert p.ensure_model() is False
+    assert not oc._FOUND_MODEL
+
+
+def test_a_busy_anthropic_probe_is_not_dead_and_a_refused_key_says_so():
+    """Hunt 20: the pinned Claude probe took a 429/529 as dead (a real turn's
+    retries would have worked) and named every failure 'didn't answer'."""
+    from types import SimpleNamespace as NS
+    from core.chat.llm_providers.base import probe_failed
+    from core.chat.llm_providers.resolve import health_words
+
+    class Err(Exception):
+        def __init__(self, msg, code):
+            super().__init__(msg)
+            self.status_code = code
+    p = NS(last_health_error='')
+    assert probe_failed(p, Err('overloaded', 529)) and probe_failed(p, Err('rate', 429))
+    assert not probe_failed(p, Err('invalid x-api-key', 401))
+    assert 'API key' in health_words(p.last_health_error)
+    assert not probe_failed(p, Err('Your credit balance is too low', 400))
+    assert 'credits' in health_words(p.last_health_error)

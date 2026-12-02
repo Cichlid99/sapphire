@@ -1,3 +1,128 @@
+# 2.16.7 - Forever Memory
+- using /compact-daily adds yesterday's compact to forever memory
+- forever memory can be spidered via entities and dates
+- uses RAG to search directly in chunks
+- Make a chat you never reset, schedule a task in there, tell your AI to run /compact-daily
+- ComfyUI plugin now supports video, has Apps page, can import workflow from generated PNG
+- Full docs rework for this version
+- HF unified downloader with better noti center status
+- Sapphire Store cache set to 24 hours
+# 2.16.6 - Per Sapphire ID
+- Each sapphire has its own unique id for later memory sync
+- Mind palace records sapphire ID and model used at write
+- Fixed minor avatar hub sync issues
+- Total overhaul of email and calendar, has full UI for humans
+- Calendar has multiple providers
+- Email and calendar have almost all controls a human has
+- Bitcoin tool name changes, bitcoin_request and QR code added
+# 2.16.5 - Easy mode setup wizard and LLM
+- Setup wizard has easy mode, 5 clicks in the setup wizard to talk
+- Takes user from full install to chat in 12 mouse clicks
+- Easy mode auto detects best setup, minimizing user input
+- Sapphire launcher's LLM pairs with app, auto detects on wizard
+- Avatar hub (soon to be stream hub) ADPCM support, send changed pixels only support
+# 2.16.4 - Million Dollar Bug Hunt
+- Widespread bug hunt across whole system
+- Unified chat stream rendering so it doesnt shift at the end, no re-render
+- Many small UI fixes: red tool border on fail, pictures render during stream
+# 2.16.3 - Personas and Prompts upgrades
+- Ghost messages show in Chat > Sidebar > System prompt
+- Full actual speech is in the STT hook
+# 2.16.2 - QoL for release
+- Improved UX when a chat is about to be put in private mode
+- Removed X-API-KEY from the app, use Settings > System > API key now
+# 2.16.1 - Social Media
+- Added a core social media plugin
+- Make profiles like "sapphire" with associated accounts
+- Add your own social media plugin that works with Social 
+- One toolset for all social media accounts
+- Social media outbox for approval, or automatic
+- Mind palace import simplified and tested 
+- Mind palace settings page created
+- Apps can be pinned to flyout
+- Raven AI added to Videos
+- Chat Room TTS cadence and UI fixes
+- Added /compact-daily slash command to chunk by days
+# 2.16.0 - Documents
+- Document uploads show in docs bar now, no sidebar
+- Choose RAG injection strength
+- Images show how many turns until decay
+- PDF support without vectorized graphics
+- /remove N - slash command removes last N message pairs
+# 2.15.9 - Slash commands
+- /compact is the first slash command
+- self_command() tool lets the AI run them
+# 2.15.8 - Idle manager
+- Tells the AI when it's been idle more than 60 min in ghost message
+- Settable in settings
+- Idle Heartbeat - new heartbeat that fires only when idle
+- Rebuild Gemini provider
+- Fixed Windows backup issue Errno 13
+# 2.15.7 - Token Improvements
+- Tools can decay and drop out of chat after X turns
+- Token calculation is better, reads tools and images
+- Plugins can use token decay
+# 2.15.6 - Error Handlers
+- Wrote most errors to human-readable how-to-fix
+- 'Fix it' button to some errors that support it
+# 2.15.5 - Setup Wizard
+- Complete rebuild of intro wizard on first boot
+- Added Infrared library for device manager
+# 2.15.4 - Notification Center
+- New System > Notification center
+- Routed all toasts through this
+- Notifications show under the chat dropdown in sidebar
+- Allows progress bars for downloads
+# 2.15.3 - Kokoro and TLS
+- Added TLS support to kokoro endpoints
+- Plugins enabled have an optional modal popup
+- Plugins can handle skipping environment builds
+# 2.15.2 - Avatar
+- Core reworks for flashhead on devices
+# 2.15.1 - Wakeword Expansions
+- Settings > Wakeword - new library
+- Device Manager can read wakeword library
+- Plugins accept github branches and trees
+# 2.15.0 - Moved Plugins
+- moved plugins/ to core/plugins
+- user/plugins is where you should make your own plugins
+# 2.14.3 - Rebuilt startup
+- Better GPU detection and error logs
+- Removed second half-rebooted version of the app on edge case failures
+- Child lifecycle relies on parent, so exits can be correct codes for watchdog
+# 2.14.2 - Group chat room
+- Multiple personas can chat in app
+- Can invite other sapphires in device manager
+- Added firmware repo and internal flasher for ESP32 smart speaker
+# 2.14.1 - Toolset metadata and cleanup
+- Every tool in core is categorized (web, memory etc)
+- Toolsets are grouped by this new category
+- 40% reduction to tool description tokens across the board
+- Sapphire chooses agent tool categories
+- Added RTSP ONVIF camera support
+# 2.14.0 - Queue + Agents
+- Send multiple messages as LLM types and they queue
+- Multiple user messages coalesce to 1
+- Agents can all return at same time and each gets a message
+- Complete refactor of agents registry and toolset
+# 2.13.6 - MCP Personality
+- Other AIs can use Sapphire's tools, memory, capabilities
+- Claude code etc can ding the user, TTS speak, STT listen
+# 2.13.5 - Backup Encryption and devices
+- Backup encryption in core
+- Backup location can be set
+- Can send encrypted backup to devices (esp32, pi, SSH)
+# 2.13.4 - Wakeword Builder
+- make microwakeword or openwakeword
+- Full process in app: synthetic voices, your voice, checks, train, install
+# 2.13.3 - MCP Server
+- MCP server allows other apps to use Sapphire with key
+- Added "Other Sapphire" to list of devices we can add
+- MCP feature: talk
+# 2.13.2 - Device Manager
+- Settings > Device Manager can add devices
+- Devices register capabilities
+- Added computer, MIDI, satellite voice, ESP32 gadget and FM-1 synth options
 # 2.13.1 - Discord Simplify
 - Removed Discord memory
 - Routed Discord through Daemons and Realtime

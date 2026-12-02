@@ -1,4 +1,5 @@
 // shared/plugins-api.js - API calls for plugin management
+import { wordsOf } from './fetch.js';
 
 function csrfHeaders(extra = {}) {
   const token = document.querySelector('meta[name="csrf-token"]')?.content || '';
@@ -63,7 +64,7 @@ const pluginsAPI = {
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || `Failed to save: ${res.status}`);
+      throw new Error(wordsOf(err, res.status));
     }
     return res.json();
   },
@@ -117,6 +118,21 @@ const pluginsAPI = {
     if (!res.ok) {
       const e = await res.json().catch(() => ({}));
       throw new Error(e.detail || `Uninstall failed: ${res.status}`);
+    }
+    return res.json();
+  },
+
+  /**
+   * Purge a plugin's user data (state file + chat rows); plugin stays installed.
+   */
+  async purgePluginData(name) {
+    const res = await fetch(`/api/plugins/${name}/purge`, {
+      method: 'POST',
+      headers: csrfHeaders(),
+    });
+    if (!res.ok) {
+      const e = await res.json().catch(() => ({}));
+      throw new Error(e.detail || `Purge failed: ${res.status}`);
     }
     return res.json();
   },

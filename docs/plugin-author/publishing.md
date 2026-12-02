@@ -131,11 +131,11 @@ See the full [Manifest Reference](manifest.md) for all fields and capabilities.
 Before submitting, test your plugin the way users will experience it:
 
 1. Copy your plugin folder to `user/plugins/your-plugin-name/`
-2. Open Settings > Plugins and enable it
+2. Open Settings > Plugins, click **Rescan** (or restart), and enable it
 3. Verify tools appear, hooks fire, settings render, etc.
 4. Check the Sapphire logs for any load errors
 
-Unless you're an authorized author signing with a key on the central key list (see [Signing](signing.md)), your plugin is unsigned — make sure `ALLOW_UNSIGNED_PLUGINS` is enabled in Settings > Plugins so it loads, the same way most of your users will run it.
+Unless you're an authorized author signing with a key on the central key list (see [Signing](signing.md)), your plugin is unsigned — turn on unsigned plugins with the switch on the Settings > Plugins banner (`ALLOW_UNSIGNED_PLUGINS`) so it loads, the same way most of your users will run it.
 
 ---
 
@@ -155,13 +155,19 @@ A store admin reviews submissions before they go live.
 
 ### Updating Your Plugin
 
+**Bump `version` in your `plugin.json` on every release.** Sapphire's own update check reads that file from your repository's branch and compares versions; a release where only the store listing changed is never offered to anyone who has the plugin. An update keeps one copy of the previous version, so the user can **Revert**.
+
+**Size limits at install:** no single file over 10 MB, a zip of at most 50 MB, and at most 100 MB unpacked. Anything larger (a model, a video) has to be downloaded by the plugin after install.
+
 Push your changes to GitHub, then visit the same [Submit Your Plugin](https://sapphireblue.dev/plugins/submit-your-plugin/) page — your previous submissions are listed there. Edit the listing to update the version number and any changed details. Users who already installed it can reinstall to get the update.
 
 ---
 
 ## Step 5: Branch Naming
 
-The installer tries to download from the `main` branch first, then falls back to `master`. If you use a different default branch name, it won't work. Stick with `main`.
+A bare repo URL installs the `main` branch, falling back to `master`. Stick with `main` as your default.
+
+To share another branch, give people the branch URL: `https://github.com/you/my-plugin/tree/my-branch` (GitLab: `.../-/tree/my-branch`, or GitHub's `.../archive/refs/heads/my-branch.zip`). That branch is installed, and update checks follow it.
 
 ---
 
@@ -171,9 +177,9 @@ The installer tries to download from the `main` branch first, then falls back to
 |-------|--------------------|---------------|
 | **Official** | `official` | Built by the Sapphire team, signed with the baked-in official key |
 | **Verified Author** | `verified_author` | Signed by an author whose public key is on the central authorized key list |
-| **Community** | `unsigned` | No signature — loads only if sideloading is enabled |
+| **Community** | `unsigned` | No signature — loads only if sideloading is enabled; with it off, even installing one is refused |
 
-Community plugins are unsigned. Users need `ALLOW_UNSIGNED_PLUGINS` enabled to load them (Settings > Plugins toggle). Verification states and the authorized-author path are covered in [Signing](signing.md).
+Community plugins are unsigned. Users turn on unsigned plugins with the switch on the Settings > Plugins banner (`ALLOW_UNSIGNED_PLUGINS`) to load them. Verification states and the authorized-author path are covered in [Signing](signing.md).
 
 ### About Signing and plugin.sig
 
@@ -320,11 +326,11 @@ Ask Sapphire: "What's the weather in Tokyo?"
 
 ## Reference for AI
 
-- Store is a directory, not a host: listings link to public GitHub repos; install downloads the repo zip (`main` branch, `master` fallback — no other default branch works) and extracts to `user/plugins/{name}/`.
+- Store is a directory, not a host: listings link to public GitHub repos; install downloads the repo zip (`main` branch, `master` fallback; a `/tree/<branch>` URL pins that branch, and updates follow it) and extracts to `user/plugins/{name}/`. Install-from-URL also takes GitLab (`gitlab.com/<path>/<repo>`, `/-/tree/<branch>`) and a direct `https://` `.zip` URL.
 - `plugin.json` must be at the repo ROOT (no `src/` or `plugin/` nesting). Everything tracked in the repo gets installed.
 - `name`: lowercase, hyphen-separated, unique (becomes the folder name; can't collide with system plugins). `version` semver. `README.md` at repo root is required for store approval (what it does, setup, usage, requirements).
 - Trust levels = verification states: Official (`official`, baked-in key) / Verified Author (`verified_author`, central key list) / Community (`unsigned`, needs `ALLOW_UNSIGNED_PLUGINS`).
 - `plugin.sig` rule: ship one only if it verifies — signed by you with a key on the central authorized list. A sig matching no trusted key, or any file edited after signing, shows as TAMPERED and always blocks (worse than unsigned). Forked a signed plugin: delete its `plugin.sig`.
-- Test path: copy to `user/plugins/{name}/`, enable in Settings > Plugins, sideloading on unless verified-author signed.
+- Test path: copy to `user/plugins/{name}/`, Rescan + enable in Settings > Plugins, unsigned plugins allowed (banner switch) unless verified-author signed.
 - Updates: push to GitHub, then edit your existing store listing's version; users reinstall to update.
 - Repos must be public; no secrets committed; third-party code needs license compliance (GPL is copyleft — the whole plugin becomes GPL).

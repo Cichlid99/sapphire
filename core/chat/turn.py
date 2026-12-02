@@ -34,7 +34,8 @@ RING_CHARS = 256_000      # text held for reattach; past it the head drops → r
 RUN_CHARS = 4096          # a content run closes past this so eviction has granularity
 VIEWER_QUEUE = 4000       # a viewer this far behind is dropped; the turn never waits
 _RING_TYPES = {'stream_started', 'iteration_start', 'content', 'tool_pending',
-               'tool_start', 'tool_end', 'notice', 'reload', 'llm_done', 'turn_end'}
+               'tool_start', 'tool_end', 'notice', 'reload', 'llm_done', 'turn_end',
+               'private_gate'}   # a reattached tab still restores the draft + picker
 _AUDIO_TYPES = {'tts_stream_start', 'tts_chunk', 'tts_stream_end'}
 _END = object()
 
@@ -82,6 +83,27 @@ class Viewer:
                 return
             yield ev
 
+    def events(self, keepalive_s=15.0):
+        """Iterate with a heartbeat: None after `keepalive_s` of silence, so a
+        wire can prove it is alive through a long tool call (a phone whose
+        socket died quietly never errors - the tab's stall watchdog needs
+        something to miss; 2026-10-08)."""
+        last = time.monotonic()
+        while True:
+            try:
+                ev = self._q.get(timeout=0.5)
+            except queue.Empty:
+                if self._closed:
+                    return
+                if time.monotonic() - last >= keepalive_s:
+                    last = time.monotonic()
+                    yield None
+                continue
+            if ev is _END:
+                return
+            last = time.monotonic()
+            yield ev
+
 
 class Turn:
     def __init__(self, stream, gen, on_end=None, label='turn'):
@@ -96,6 +118,13 @@ class Turn:
         self._viewers = []
         self._lock = threading.RLock()
         self.done = threading.Event()
+        # The LLM half is over - her row is written; only the audio tail may
+        # still run. The lane a door holds for the inbox ends HERE, not at
+        # `done`: begin_stream(exclusive) already counts a tail as free and
+        # preempts it, so the next thing in line pops the moment she has
+        # finished writing, her voice cut over as it starts (Krem, 2026-10-08:
+        # "pop pop pop right when LLM is done"). Nothing waiting: the tail plays out.
+        self.llm_done = threading.Event()
         self.terminal = None
         self.started_at = time.time()
         self.thread = None
@@ -134,6 +163,8 @@ class Turn:
                     break
                 n += 1
                 self._fanout(ev)
+                if ev.get('type') == 'llm_done':
+                    self.llm_done.set()
         except ConnectionError as e:
             logger.warning(f"[TURN] {self.label}: {e}")
             terminal = {'type': 'turn_end', 'error': self._friendly(e)}
@@ -165,6 +196,7 @@ class Turn:
             self._fanout(terminal)
             with self._lock:
                 self.done.set()
+                self.llm_done.set()       # a cancel or error before llm_done frees the lane too
                 for v in self._viewers:
                     v._end()
                 self._viewers = []
@@ -181,8 +213,10 @@ class Turn:
     @staticmethod
     def _friendly(e):
         try:
-            from core.chat.chat import friendly_llm_error
-            return friendly_llm_error(e) or str(e)
+            from core.chat.llm_errors import explain
+            w = explain(e)
+            # a toast has no Details fold: an unknown shape keeps its raw tail, last
+            return w['text'] if w['known'] else f"{w['text']} ({str(e)[:150]})"
         except Exception:
             return str(e)
 
@@ -291,3 +325,28 @@ class Turn:
     def viewers(self):
         with self._lock:
             return len(self._viewers)
+
+    @property
+    def audio_started(self):
+        """Has her voice already gone out on this turn? A late listener then
+        speaks the finished reply once instead of hearing a tail with no head."""
+        return bool(getattr(getattr(self.stream, 'tts_pump', None), '_stream_started', False))
+
+    def mute_unless_heard(self, grace_s):
+        """A turn started with no listener (its send said `queued` and closed;
+        the owner follows by ticket): give the tab `grace_s` to attach an audio
+        viewer, then mute her voice - she keeps writing, nothing is synthesized
+        for a locked phone. A tab that attaches later speaks the reply once."""
+        def check():
+            with self._lock:
+                deaf = (not self.done.is_set() and not getattr(self.stream, 'llm_done', False)
+                        and not any(v.audio for v in self._viewers))
+            if deaf:
+                try:
+                    self.stream.stop_tts()
+                    logger.info(f"[TURN] {self.label}: no listener after {grace_s:g}s — voice muted, she keeps writing")
+                except Exception:
+                    pass
+        t = threading.Timer(grace_s, check)
+        t.daemon = True
+        t.start()

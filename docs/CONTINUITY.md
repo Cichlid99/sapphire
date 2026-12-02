@@ -14,6 +14,7 @@ Your AI doesn't have to wait for you to talk first. Continuity lets Sapphire wak
 - **Random hellos** — 20% chance every hour to say something unexpected
 - **Scheduled research** — Check news on a topic every morning
 - **Journaling prompts** — Daily nudge to write
+- **Nightly compact** — She runs `/compact-daily` on her own chat so each finished day becomes one summary ([recipe](SLASH-COMMANDS.md#every-night))
 
 ## How It Works
 
@@ -23,6 +24,8 @@ Your AI doesn't have to wait for you to talk first. Continuity lets Sapphire wak
 4. Optionally speaks the response out loud via TTS
 
 The **Chat Name** field decides where that happens. Name a chat and the task runs inside it with saved history—she remembers previous runs, and you can read the conversation later. The UI never switches chats on its own. Leave it blank and the task runs in an invisible, ephemeral background context that leaves no chat behind.
+
+**A task can skip the AI entirely.** The editor's **Runs** radio has two settings: **Chat** (the default, everything above) and **Device**. A Device task runs one device action from [Settings > Devices](DEVICES.md) on its schedule with no model in the loop — back up to a satellite's SD card every Sunday at 4 AM, or a folder on a USB stick nightly. Pick the device, the capability and the action from what the device offers; the message and AI sections hide because nobody reads them. Actions that ask for an "I UNDERSTAND" on the Devices page (formatting a card) are never offered on a schedule. The device's answer becomes the task's last response; a failed run shows the same error toast as any other task.
 
 Time-based tasks are half the picture: Sapphire can also react to outside events—Discord messages, email, live phone calls, HTTP requests. Those lanes (daemons, realtime rules, webhooks) share the same task machinery and are covered in [Daemons & Webhooks](DAEMONS-WEBHOOKS.md).
 
@@ -51,7 +54,7 @@ Time-based tasks are half the picture: Sapphire can also react to outside events
 | **Private** | Force this task onto local providers only. Auto-checked when the pinned prompt requires privacy. |
 | **Chat Name** | Blank = invisible background run, no chat saved. Filled = run in that chat and keep history. |
 | **Initial Message** | What gets sent to the AI when the task triggers. "Good morning!" or "Continue the story." |
-| **Inject datetime** | Add current date/time to the system prompt so the AI knows when it is. |
+| **Inject datetime** | Tell the AI the current date and time on each run, so it knows when it is. |
 
 **Voice**
 
@@ -65,8 +68,8 @@ Time-based tasks are half the picture: Sapphire can also react to outside events
 
 | Field | What it does |
 |-------|--------------|
-| **Mind scopes** | Per-task memory, knowledge, people, and goals scopes (plus any plugin scopes). Default "none"—isolated unless you say otherwise. |
-| **Context window** | Token limit for conversation history. 0 = app default. |
+| **Mind scopes** | Per-task memory and contacts scopes (plus any plugin scopes). Default "none"—isolated unless you say otherwise. |
+| **Context window** | Token budget for the whole request — system prompt, tool schemas, history and the reply. 0 = the app's `CONTEXT_LIMIT`. See [CONTEXT.md](CONTEXT.md). |
 | **Max parallel tools / Max tool rounds** | Per-task tool execution limits. 0 = app default. |
 
 If a task targets a private chat and the vault is locked, the Chat Name shows **🔒 locked vault** instead of the name — saving the task keeps the real target, or type a name to retarget. A task that fires at a sealed chat fails loudly rather than creating a plaintext chat with the same name. See [PRIVACY.md](PRIVACY.md).
@@ -88,17 +91,31 @@ Use `*` for "any value". Use `*/N` for "every N". Use `1-5` for ranges (1=Monday
 
 ## The UI
 
-**Triggers** in the sidebar is a group of five views:
+**Triggers** on the nav rail is a group of five views:
 
 | View | What lives there |
 |------|------------------|
-| 💓 **Heartbeat** | Recurring self-pulses on a simple interval ("beats every 30 minutes"). Vitals cards plus a heartbeat timeline. |
+| 💓 **Heartbeat** | Recurring self-pulses on a simple interval ("beats every 30 minutes"), and beside them **Idle Heartbeats** that wake her once you have been quiet a while (below). Vitals cards plus a heartbeat timeline. |
 | 📅 **Scheduled** | Tasks at set times—one-off or recurring. Two columns: what **you** scheduled, and what **Sapphire** scheduled herself (via her `schedule_task` tool) or her plugins declared. |
 | 📡 **Daemons** | Event listeners (Discord, email, Telegram) that wake her when something happens. |
 | ⚡ **Realtime** | Live inbound session rules—phone lines she answers and holds open. |
 | 🔗 **Webhooks** | HTTP triggers so outside services can poke her. |
 
 Heartbeat and Scheduled are the time-driven views this doc covers. Each item can be toggled, edited, exported, run manually (▶), stopped mid-run (⏹ appears on a running card; toggling off stops it too), or deleted, and a timeline strip shows what ran and what's coming up, with chance percentages. Daemons, Realtime, and Webhooks fire on incoming events rather than the clock—see [Daemons & Webhooks](DAEMONS-WEBHOOKS.md).
+
+### Idle Heartbeats
+
+An Idle Heartbeat (Triggers › Heartbeat › **+ Idle**) is a heartbeat that waits for your quiet: once you have said nothing to her, anywhere, for its **Time To Activate** (default 60 min), she gets its message. Her own replies and her scheduled tasks never count as you, so she can't keep herself awake.
+
+- **Looks every** N minutes is how often it checks the quiet (5 is plenty).
+- **Back off** (on by default): she beats at 1x, 2x and 4x the quiet (60, 120, 240 min), then rests until you speak. A quiet already past a rung when she first looks (overnight, outside active hours) counts as that rung: one beat, not three in a row. Off: she beats on every look while you stay quiet.
+- **Chance** is rolled on each look, so a miss is just a later beat.
+- **Active hours** still apply: an idle beat at 3 AM waits for the window.
+- Put `{quiet}` in the message and it becomes how long it's been ("It's been quiet for {quiet}." becomes "It's been quiet for 2 h 10 min.").
+- A laptop asleep counts as quiet: open it after a night away and she may greet you.
+- They have their own column and their own 4 slots.
+
+Separate from idle heartbeats: when you write after a chat has been quiet at least **`IDLE_NOTICE_MINUTES`** (Settings › LLM › General, default 60; 0 = never), she's told how long it was ("Quiet here: 2 h 10 min since the last message in this chat.") in the per-turn note beside the time — see [GHOST_MESSAGES.md](GHOST_MESSAGES.md).
 
 ## Tips
 
@@ -115,12 +132,15 @@ Heartbeat and Scheduled are the time-driven views this doc covers. Each item can
 Continuity runs scheduled autonomous tasks. UI: **Triggers** nav group with five views — Heartbeat, Scheduled, Daemons, Realtime, Webhooks.
 
 TASK CREATION (UI):
-- Triggers > Scheduled > "+ Task" (heartbeats: Triggers > Heartbeat > "+ Heartbeat")
+- Triggers > Scheduled > "+ Task" (heartbeats: Triggers > Heartbeat > "+ Heartbeat"; idle heartbeats: "+ Idle")
+- Idle Heartbeat = a heartbeat with `idle_minutes` > 0: fires once the person has been quiet that long app-wide (core/idle.py, person=True); `idle_backoff` (default on) = 1x/2x/4x then rest until they speak (a long quiet at the first look jumps to its rung: one beat); `{quiet}` in the message = the quiet in words
+- IDLE_NOTICE_MINUTES (Settings > LLM > General, default 60, 0 = never): a message after that much quiet in a chat tells her "Quiet here: X since the last message in this chat." in the ghost message — not a heartbeat, no turn of her own
 - Set schedule (cron or simple time picker), initial message, prompt, toolset; picking a Persona auto-fills prompt/voice/toolset/model/scopes
-- Accordions: AI, Chat, Voice, Mind (scopes), Execution Limits
 
 SELF-SCHEDULING (tool):
-- schedule_task(description, time) — time like '5pm'/'17:00' = one-shot that auto-deletes after firing; a 5-field cron string = recurring. AI-scheduled tasks are capped and appear in the Scheduled view's "Sapphire scheduled" column.
+- schedule_task(description, time): '5pm'/'17:00'/'1700' = ONCE, at the next such time (today, else tomorrow), then the task deletes itself. No dates: "next Tuesday at 5" cannot be a one-shot (a weekday needs cron, and cron repeats). A 5-field cron = recurring, at least 5 minutes apart. Errors: "Could not parse time…", "…too frequent for a recurring task", "Invalid cron expression".
+- It fires in a blank background chat, NOT this one (no memory of this conversation: put everything needed in description), spoken on the server's speakers, with the date and time given. Made in a private chat = a private task (local models only).
+- Max 10 of yours ("Maximum AI-scheduled tasks reached (10)"). You have no tool to list, edit or delete them: the user does that in Triggers > Scheduled, "Sapphire scheduled" column.
 
 KEY FIELDS:
 - type: task | heartbeat | daemon | webhook. Realtime rules are daemon tasks whose event source is realtime — they gate live sessions instead of firing; see DAEMONS-WEBHOOKS.md
@@ -130,13 +150,12 @@ KEY FIELDS:
 - chat_target: blank = ephemeral background, named = persistent chat history (never switches the UI); '__locked__' = display mask for a private chat sealed in the locked vault (saving keeps the real target)
 - persona: persona name; resolved at run time to fill prompt/voice/toolset/model/scopes
 - initial_message: what the AI receives when the task fires
-- inject_datetime: true = date+time stamp in the system prompt; the string 'date' = day-only stamp (prompt-cache-friendly for multi-run sessions)
-- tts_enabled: server speakers; browser_tts: route audio to an open browser tab instead
-- voice / pitch / speed: TTS overrides; pitch/speed 0.5-2.0, null = current default
+- inject_datetime: true = the date and time ride the per-turn ghost note in front of the task's message (never the system prompt, so a cached prompt stays cached); the old value 'date' means the same as true
+- tts_enabled: server speakers; browser_tts: an open browser tab instead; voice / pitch / speed: overrides (0.5-2.0, null = current default)
 - privacy_required: local providers only; auto-set when the pinned prompt requires privacy
-- context_limit / max_parallel_tools / max_tool_rounds: per-task execution limits, 0 = app default
+- context_limit: whole-request token budget (system + tools + history + reply), 0 = CONTEXT_LIMIT; max_parallel_tools / max_tool_rounds: per-task execution limits, 0 = app default
 - max_runs: auto-disable after N runs (0 = unlimited); delete_after_run: delete the task once its runs finish
-- *_scope keys (memory_scope, knowledge_scope, ...): per-task mind scopes, default 'none'
+- *_scope keys (memory_scope, people_scope, plugin scopes): per-task mind scopes, default 'none'
 
 MANUAL TRIGGER:
 - ▶ Run now on any task in the Heartbeat/Scheduled views
@@ -144,7 +163,6 @@ MANUAL TRIGGER:
 CANCEL A RUN:
 - ⏹ on a running card → POST /api/continuity/tasks/{id}/cancel; toggling the task off cancels implicitly, as does deleting it
 - Lands at the next cancel point (each round, and between an LLM reply and its tool batch) — a blocking LLM call in flight completes its round first; queued fires behind the run are dropped; the task stays enabled
-- Activity log: `cancel_requested` → `cancelled`
 
 TROUBLESHOOTING:
 - Task not running: check enabled toggle, cron syntax, active-hours window

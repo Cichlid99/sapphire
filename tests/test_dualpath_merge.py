@@ -55,7 +55,8 @@ def _consumer(stream):
     obj.pending_notices = []
     obj.session_manager = MagicMock()
     end_calls = []
-    obj.begin_stream = lambda chat_name: (stream, "sid1", "chat1")
+    obj.begin_stream = lambda chat_name, exclusive=False, operator=False: (stream, "sid1", "chat1")
+    obj.session_manager.get_active_chat_name.return_value = "chat1"
     obj.end_stream = lambda sid, chat: end_calls.append((sid, chat))
     return obj, end_calls
 
@@ -133,11 +134,12 @@ class TestBlockingConsumer:
         assert getattr(s, "suppress_tts", False) is True
 
     def test_raise_returns_friendly_string_never_raises(self):
+        from core.chat.llm_providers.resolve import NoProvidersAvailable
         s = FakeStream([{"type": "content", "text": "st"}],
-                       exc=ConnectionError("no llm providers available"), raise_after=1)
+                       exc=NoProvidersAvailable("No LLM is turned on, so Auto has nothing to use."), raise_after=1)
         obj, end_calls = _consumer(s)
         out = obj.chat("hi")
-        assert "No LLM providers" in out
+        assert out == "No LLM is turned on, so Auto has nothing to use."
         assert end_calls, "end_stream must run even on raise"
 
     def test_privacy_block_message_passes_through_verbatim(self):
@@ -152,7 +154,7 @@ class TestBlockingConsumer:
         s = FakeStream(exc=RuntimeError("boom"))
         obj, _ = _consumer(s)
         out = obj.chat("hi")
-        assert "unexpected technical issue" in out
+        assert "Something went wrong talking to" in out
         obj.session_manager.add_assistant_final.assert_not_called()
 
     def test_legacy_string_events_collected_in_fallback(self):
@@ -369,7 +371,7 @@ class TestEngineFinalEvent:
         finals = _finals(out)
         assert len(finals) == 1
         assert finals[0] == {"type": "final", "text": "Hello world",
-                             "cancelled": False, "error": False}
+                             "cancelled": False, "error": False, "finish": None}   # finish: how the last call ended (2026-10-12)
         content = "".join(e.get("text", "") for e in out
                           if isinstance(e, dict) and e.get("type") == "content")
         assert content == finals[0]["text"]

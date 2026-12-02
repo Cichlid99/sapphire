@@ -20,12 +20,13 @@ def _src(rel):
 # ── H1: cloud tools must not declare themselves local ──────────────────────
 
 _CLOUD_TOOLS = {
-    "plugins/email/tools/email_tool.py": ["get_inbox", "read_email", "archive_emails", "delete_emails",
+    "core/plugins/email/tools/email_tool.py": ["get_inbox", "read_email", "move_emails", "mark_emails",
                                           "search_emails", "forward_email", "get_recipients", "send_email"],
-    "plugins/twilio-voice/tools/phone_tool.py": ["phone_call"],
-    "plugins/claude-code/tools/claude_code_tools.py": ["code_session"],
-    "plugins/sapphire-store/tools/store_tools.py": ["store_browse", "store_install"],
-    "plugins/bitcoin/tools/bitcoin_tool.py": ["get_wallet", "send_bitcoin", "get_transactions"],
+    "core/plugins/twilio-voice/tools/phone_tool.py": ["phone_call"],
+    # claude-code: code_session died with agents v2 (2026-10-06). Claude Code is an agent KIND now,
+    # gated by the engine (cloud: true refused from a private chat) - see test_agents_engine.py.
+    "core/plugins/sapphire-store/tools/store_tools.py": ["store_browse", "store_install"],
+    "core/plugins/bitcoin/tools/bitcoin_tool.py": ["get_wallet", "send_bitcoin", "get_transactions"],
 }
 
 
@@ -60,7 +61,9 @@ def test_h1_cloud_tools_are_not_local(path, tools):
 
 
 def test_h1_mail_protocol_modules_declare_no_local_tool():
-    for path in (ROOT / "plugins").glob("*/tools/*.py"):
+    files = list((ROOT / "core" / "plugins").glob("*/tools/*.py"))
+    assert files, "no shipped plugin tool files found"
+    for path in files:
         src = path.read_text(encoding="utf-8")
         if "import smtplib" in src or "import imaplib" in src:
             assert '"is_local": True' not in src, f"{path} talks SMTP/IMAP yet flags a tool local"
@@ -92,6 +95,7 @@ def test_h11_store_service_key_routes_to_credentials():
     import core.api_fastapi  # noqa: F401 — the app imports it first; routes import it back (cycle-safe only in that order)
     from core.routes import settings as routes
     fake = MagicMock()
+    fake.corrupt_error = None          # a readable credentials file (the route refuses otherwise)
     with patch("core.credentials_manager.credentials", fake):
         assert routes._store_service_key("STT_FIREWORKS_API_KEY", " abc ") is True
         fake.set_service_api_key.assert_called_once_with("stt_fireworks", "abc")
@@ -245,7 +249,8 @@ def test_h8_cadence_turn_end_survives_an_engine_raise():
     src = _src("core/cadence.py")
     body = src[src.index("def run_turn("):src.index("def fire_once(")]
     assert "except Exception as e:" in body and body.index("except Exception as e:") < body.index("finally:")
-    assert "publish(Events.VOICE_TURN_END" in body
+    # _pub: the lane's own publisher (publish, or nothing on a quiet run for a room seat, 2026-10-12)
+    assert "_pub(Events.VOICE_TURN_END" in body and body.index("_pub(Events.VOICE_TURN_END") > body.index("finally:")
 
 
 def test_h9_barge_in_cancel_is_scoped_to_one_chat():
@@ -308,11 +313,21 @@ def test_h12_resolver_applies_the_hidden_rule_everywhere():
         assert names == {"a"}
         assert fm.resolve_tools("none") is None
         assert fm.resolve_tools("ghost") is None
+        # add_tools / drop_tools: single names on or off BEFORE the filters (a
+        # `self` agent's memory: read tools yes, write tools no; 2026-10-08)
+        names = {t["function"]["name"] for t in fm.resolve_tools("all", drop_tools=["b"])}
+        assert names == {"a", "c"}
+        names = {t["function"]["name"] for t in fm.resolve_tools("none", add_tools=["c"])}
+        assert names == {"c"}
+        # drop FIRST, then add: a name in both is ON (the self agent drops every
+        # memory tool and adds the read set - add-then-drop erased the adds)
+        names = {t["function"]["name"] for t in fm.resolve_tools("mod", add_tools=["b", "c"], drop_tools=["a", "c"])}
+        assert names == {"b", "c"}
 
 
 def test_h12_mirrors_are_delegates():
     assert "self.function_manager.resolve_tools(toolset_name, extra_toolsets)" in _src("core/chat/chat.py")
-    assert "self.fm.resolve_tools(toolset_name, extra_toolsets)" in _src("core/continuity/execution_context.py")
+    assert "self.fm.resolve_tools(toolset_name, extra_toolsets," in _src("core/continuity/execution_context.py")
     for rel in ("core/chat/chat.py", "core/continuity/execution_context.py"):
         assert "def _fn_names(name)" not in _src(rel)
 

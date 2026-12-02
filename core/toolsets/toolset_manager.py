@@ -54,6 +54,9 @@ class ToolsetManager:
                 with open(user_path, 'r', encoding='utf-8-sig') as f:
                     data = json.load(f)
                 self._toolsets = {k: v for k, v in data.items() if not k.startswith('_')}
+                # The ledger first: any save below writes it back, and a save
+                # before it was read dropped it - the once-adds then re-ran.
+                self._migrations = [m for m in (data.get('_migrations') or []) if isinstance(m, str)]
             except Exception as e:
                 # Fail-safe (2026-08-19): an unreadable file must not run the
                 # migrations below — they seed factory defaults and SAVE,
@@ -102,10 +105,17 @@ class ToolsetManager:
             if self._migrate_renamed_tools():
                 self._save_to_user()
                 logger.info("Migrated renamed meta-tool references in user toolsets")
+            # One-time additions, ledgered in the file's _migrations key: each
+            # runs once per install, so a tool the user removes afterwards
+            # stays removed. (The ledger is read before the first save above.)
+            if self._apply_once_adds():
+                self._save_to_user()
             logger.info(f"Loaded {len(self._toolsets)} toolsets")
             return
 
-        # First run — seed from core defaults
+        # First run — seed from core defaults (they already carry every
+        # one-time addition, so all are ledgered as done)
+        self._migrations = list(self._ONCE_ADDS)
         self._toolsets = {}
         try:
             with open(core_path, 'r', encoding='utf-8') as f:
@@ -129,26 +139,75 @@ class ToolsetManager:
         "create_piece": "prompt_pieces",
         "list_pieces": "prompt_pieces",
         "set_tts_voice": "set_voice",
+        # Agents v2 (2026-10-06): the five agent tools, trinity_* and code_session
+        # became four core tools. Any ONE of the old names grants all four - a
+        # toolset that could only spawn must also be able to peek and answer, or
+        # it could never resolve an agent's question.
+        "agent_options": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "spawn_agent": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "check_agents": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "recall_agent": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "dismiss_agent": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "code_session": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "trinity_open": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "trinity_read": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "trinity_write": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "trinity_list": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
+        "trinity_close": ["agent_list", "agent_peek", "agent_spawn", "agent_action"],
     }
+
+    # Tools added to shipped toolsets after installs already seeded their own
+    # copy. key -> {toolset: [tools]}. A key never changes meaning: a new
+    # addition gets a new key.
+    _ONCE_ADDS = {
+        # Her docs tool, unreachable in a new chat (limited_web) before 2.16.2
+        "help_docs_2026_11": {"limited_web": ["search_help_docs"],
+                              "personality": ["search_help_docs"]},
+    }
+
+    def _apply_once_adds(self):
+        """Add each pending _ONCE_ADDS entry's tools to the user's toolsets of
+        that name (a toolset the user deleted is skipped), then ledger it.
+        Returns True if the ledger or a toolset changed (caller persists)."""
+        changed = False
+        for key, adds in self._ONCE_ADDS.items():
+            if key in self._migrations:
+                continue
+            for ts_name, tools in adds.items():
+                funcs = (self._toolsets.get(ts_name) or {}).get("functions")
+                if not isinstance(funcs, list):
+                    continue
+                new = [t for t in tools if t not in funcs]
+                if new:
+                    funcs.extend(new)
+                    logger.info(f"Toolset '{ts_name}': added {', '.join(new)} (one-time: {key})")
+            self._migrations.append(key)
+            changed = True
+        return changed
 
     def _migrate_renamed_tools(self):
         """Rewrite renamed tool references in every user toolset, order-preserving
-        and deduped (the *_piece collapse can produce repeats). Names not in the
-        map are left untouched, so custom user tools are never disturbed. Returns
+        and deduped (the *_piece collapse can produce repeats). A map value may
+        be a list: one old name grants several new ones. Names not in the map
+        are left untouched, so custom user tools are never disturbed. Returns
         True if anything changed (caller persists)."""
         changed = False
-        for ts in self._toolsets.values():
+        for name, ts in self._toolsets.items():
             funcs = ts.get("functions")
             if not isinstance(funcs, list):
                 continue
             new_funcs, seen = [], set()
             for fn in funcs:
                 mapped = self._TOOL_RENAMES.get(fn, fn)
-                if mapped in seen:
-                    continue
-                seen.add(mapped)
-                new_funcs.append(mapped)
+                for one in (mapped if isinstance(mapped, list) else [mapped]):
+                    if one in seen:
+                        continue
+                    seen.add(one)
+                    new_funcs.append(one)
             if new_funcs != funcs:
+                logger.info(f"Toolset '{name}': renamed tools migrated "
+                            f"({', '.join(f for f in funcs if f not in new_funcs)} -> "
+                            f"{', '.join(f for f in new_funcs if f not in funcs)})")
                 ts["functions"] = new_funcs
                 changed = True
         return changed
@@ -281,6 +340,21 @@ class ToolsetManager:
             del self._toolsets[name]
             return self._save_to_user()
     
+    def repair_engine_drift(self, engine: str) -> list:
+        """Bring every toolset in step with the memory engine that runs
+        (core/toolsets/engine_drift.py). Returns the toolsets it changed."""
+        from core.toolsets import engine_drift
+        with self._lock:
+            p = engine_drift.plan(self._toolsets, engine)
+            for name, entry in p.items():
+                ts = self._toolsets[name]
+                ts['functions'] = engine_drift.apply(ts['functions'], entry)
+                logger.info(f"Toolset '{name}': in step with {engine} "
+                            f"(swapped {sorted(entry['swap']) or '-'}, added {entry['add'] or '-'})")
+            if p and not self._save_to_user():
+                raise RuntimeError("the toolsets file could not be written")
+            return sorted(p)
+
     def _save_to_user(self) -> bool:
         """Save all toolsets to user file."""
         user_path = self.USER_DIR / "toolsets.json"
@@ -289,6 +363,9 @@ class ToolsetManager:
             self.USER_DIR.mkdir(parents=True, exist_ok=True)
 
             data = {"_comment": "Your toolsets"}
+            migrations = getattr(self, "_migrations", None)
+            if migrations:
+                data["_migrations"] = migrations
             data.update(self._toolsets)
             
             tmp_path = user_path.with_suffix('.tmp')

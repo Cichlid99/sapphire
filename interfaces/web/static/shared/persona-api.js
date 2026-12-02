@@ -33,11 +33,15 @@ export const deletePersona = async (name) => {
     return res;
 };
 
-export const duplicatePersona = (name, newName) => fetchWithTimeout(`/api/personas/${encodeURIComponent(name)}/duplicate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: newName })
-});
+export const duplicatePersona = async (name, newName) => {
+    const res = await fetchWithTimeout(`/api/personas/${encodeURIComponent(name)}/duplicate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: newName })
+    });
+    await refreshInitData();  // the copy's forked prompt joins the prompt list
+    return res;
+};
 
 export const loadPersona = (name) => fetchWithTimeout(`/api/personas/${encodeURIComponent(name)}/load`, {
     method: 'POST'
@@ -85,9 +89,15 @@ export const importPersonaCard = async (file, { overwrite_prompt = false, overwr
     formData.append('overwrite_prompt', overwrite_prompt ? 'true' : 'false');
     formData.append('overwrite_avatar', overwrite_avatar ? 'true' : 'false');
     formData.append('overwrite_persona', overwrite_persona ? 'true' : 'false');
-    formData.append('keep_components', (keep_components || []).join(','));
+    formData.append('keep_components', JSON.stringify(keep_components || []));   // keys may hold commas
     const res = await fetch('/api/personas/import-card', { method: 'POST', headers: { 'X-CSRF-Token': csrf }, body: formData });
-    if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.detail || 'Import failed'); }
+    if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        const e = new Error(err.detail || 'Import failed');
+        e.status = res.status;
+        e.code = res.headers.get('X-Problem') || undefined;   // the confirm flow branches on it
+        throw e;
+    }
     const data = await res.json();
     refreshInitData();  // import creates a prompt server-side — bust cache so the persona's prompt shows
     return data;

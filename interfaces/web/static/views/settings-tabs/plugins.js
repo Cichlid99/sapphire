@@ -1,8 +1,11 @@
 // settings-tabs/plugins.js - Plugin Manager
+import { flash } from '../../shared/notify.js';
 import * as ui from '../../ui.js';
 import { showDangerConfirm } from '../../shared/danger-confirm.js';
 import { setupModalClose } from '../../shared/modal.js';
+import { ensureExtra } from '../../shared/extras.js';
 import pluginsAPI from '../../shared/plugins-api.js';
+import { responseError } from '../../shared/fetch.js';
 
 // Core plugins hidden from the toggle list: manifest/meta "essential": true
 // (boolean — a group STRING like "memory" marks switchable alternates and
@@ -85,8 +88,6 @@ const DANGER_PLUGINS = {
 };
 
 // Plugins that own a nav-rail view
-const PLUGIN_NAV_MAP = { continuity: 'triggers' };
-
 // Prevent double-click race condition on toggles
 const toggling = new Set();
 
@@ -110,6 +111,25 @@ function _sortPlugins(plugins) {
     );
 }
 
+// Alternates sharing a group-string `essential` (the two memory engines)
+// render as one pair under one head. Alphabetical order used to put MIDI
+// between them, and "one of these" was a clause cut off at the end of a
+// description (migration hunt 2026-11-01, B3).
+function _renderRows(sorted, ctx) {
+    const out = [], done = new Set();
+    for (const p of sorted) {
+        if (done.has(p.name)) continue;
+        const group = typeof p.essential === 'string' ? p.essential : '';
+        const mates = group ? sorted.filter(q => q.essential === group) : [p];
+        mates.forEach(q => done.add(q.name));
+        const rows = mates.map(q => _renderRow(q, ctx.lockedPlugins.includes(q.name))).join('');
+        out.push(mates.length > 1
+            ? `<div class="pm-pair" data-group="${_esc(group)}"><div class="pm-pair-head">${_esc(group)} engine: one of these runs at a time</div>${rows}</div>`
+            : rows);
+    }
+    return out.join('');
+}
+
 function _trustClass(p, locked) {
     if (locked) return 'pm-trust-core';
     const tier = p.verify_tier;
@@ -124,14 +144,15 @@ function _trustClass(p, locked) {
 // The toggle handler at the bottom of attachListeners calls these instead
 // of refreshTab(). 2026-04-30 (tiles), 2026-08-06 (rows).
 
+// Asks whichever shell holds this tab to show another one. The event bubbles
+// to the shell's root (#view-settings, or the setup view): the old lookup by
+// `.settings-view` class found nothing outside the Settings page (2026-10-22).
+function _navigate(el, tab) {
+    el.dispatchEvent(new CustomEvent('settings-navigate', { detail: { tab }, bubbles: true }));
+}
+
 function _bindGearClick(el, gearBtn, name) {
-    gearBtn.addEventListener('click', () => {
-        const settingsView = el.closest('.settings-view') || el.closest('[data-view="settings"]');
-        if (settingsView) {
-            settingsView.dispatchEvent(new CustomEvent('settings-navigate',
-                { detail: { tab: name }, bubbles: true }));
-        }
-    });
+    gearBtn.addEventListener('click', () => _navigate(el, name));
 }
 
 function _bindReloadClick(el, ctx, reloadBtn, name) {
@@ -145,8 +166,7 @@ function _bindReloadClick(el, ctx, reloadBtn, name) {
             const res = await fetch(`/api/plugins/${name}/reload`,
                 { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
             if (!res.ok) {
-                const body = await res.json().catch(() => ({}));
-                throw new Error(body.detail || `HTTP ${res.status}`);
+                throw await responseError(res);
             }
             ui.showToast(`Reloaded ${name}`, 'success');
             await ctx.refreshTab();
@@ -204,19 +224,16 @@ function _updateRowInPlace(el, ctx, name, locked) {
         }
     }
 
-    // Missing-deps warning strip — sync against cached.missing_deps.
+    // Packages strip — hard deps missing, or an optional extra not installed
+    // (core/extras.py `plugin:<name>`); sync against the cached entry.
     const existingWarn = card.querySelector('.pm-deps-warning');
-    const deps = cached.missing_deps || [];
-    if (deps.length && !existingWarn) {
+    const html = _depsStripHTML(cached);
+    if (html && !existingWarn) {
         const tmpl = document.createElement('div');
-        tmpl.innerHTML = `<div class="pm-deps-warning" data-plugin-deps="${_esc(name)}">
-            <span class="pm-deps-icon">&#x26A0;</span>
-            <span class="pm-deps-text">Missing: ${_esc(deps.join(', '))}</span>
-            <button class="btn btn-sm pm-deps-fix-btn" data-deps-plugin="${_esc(name)}">Install</button>
-        </div>`.trim();
+        tmpl.innerHTML = html.trim();
         card.appendChild(tmpl.firstElementChild);
         // .pm-deps-fix-btn is delegated, no manual bind needed.
-    } else if (!deps.length && existingWarn) {
+    } else if (!html && existingWarn) {
         existingWarn.remove();
     }
 
@@ -258,6 +275,9 @@ function _applySearch(el, ctx) {
         const match = !p || _matchesSearch(p, searchTerm);
         row.style.display = match ? '' : 'none';
         if (match) shown++;
+    });
+    el.querySelectorAll('.pm-pair').forEach(pair => {
+        pair.style.display = [...pair.querySelectorAll('.pm-row')].some(r => r.style.display !== 'none') ? '' : 'none';
     });
     const empty = el.querySelector('.pm-search-empty');
     if (empty) empty.style.display = (rows.length && !shown) ? '' : 'none';
@@ -357,6 +377,11 @@ function _renderRow(p, locked) {
             `<button class="pm-kebab-item pm-kebab-reload" data-plugin="${_esc(p.name)}">Reload</button>`
         );
     }
+    // Any band: system plugins (game-room) hold user data too. Purge =
+    // state file + chat rows gone, plugin stays installed and configured.
+    kebabItems.push(
+        `<button class="pm-kebab-item pm-kebab-danger plugin-purge-btn" data-plugin="${_esc(p.name)}">Purge data</button>`
+    );
     if (isUser) {
         kebabItems.push(
             `<button class="pm-kebab-item pm-kebab-danger plugin-uninstall-btn" data-plugin="${_esc(p.name)}">Uninstall</button>`
@@ -416,12 +441,7 @@ function _renderRow(p, locked) {
                 </label>
                 ${kebab}
             </div>
-            ${p.missing_deps?.length ? `
-            <div class="pm-deps-warning" data-plugin-deps="${_esc(p.name)}">
-                <span class="pm-deps-icon">&#x26A0;</span>
-                <span class="pm-deps-text">Missing: ${_esc(p.missing_deps.join(', '))}</span>
-                <button class="btn btn-sm pm-deps-fix-btn" data-deps-plugin="${_esc(p.name)}">Install</button>
-            </div>` : ''}
+            ${_depsStripHTML(p)}
             ${_surfacesStripHTML(p)}
             ${_envStripHTML(p)}
         </div>
@@ -434,6 +454,31 @@ function _renderRow(p, locked) {
 // per-plugin override core applies to prompt_inject/ghost_inject delivery.
 // Labels come from the list payload (core/hooks.py SURFACES).
 let _surfaceDefs = [];
+// The packages strip under a card: hard `pip_dependencies` that are missing
+// (the plugin is enabled but not loaded) or an optional `extra` not installed
+// (the plugin runs; one feature waits). Both install through the same button.
+function _depsStripHTML(p) {
+    const deps = p.missing_deps || [];
+    const extra = p.extra;
+    if (deps.length) {
+        return `
+            <div class="pm-deps-warning" data-plugin-deps="${_esc(p.name)}">
+                <span class="pm-deps-icon">&#x26A0;</span>
+                <span class="pm-deps-text">Missing: ${_esc(deps.join(', '))}</span>
+                <button class="btn btn-sm pm-deps-fix-btn" data-deps-plugin="${_esc(p.name)}">Install</button>
+            </div>`;
+    }
+    if (extra && !extra.installed && !extra.hard) {
+        return `
+            <div class="pm-deps-warning pm-deps-optional" data-plugin-deps="${_esc(p.name)}" title="${_esc(extra.note || '')}">
+                <span class="pm-deps-icon">&#x1F4E6;</span>
+                <span class="pm-deps-text">${_esc(extra.label)} — not installed</span>
+                <button class="btn btn-sm pm-deps-fix-btn" data-deps-plugin="${_esc(p.name)}">Install</button>
+            </div>`;
+    }
+    return '';
+}
+
 function _surfacesStripHTML(p) {
     if (!Array.isArray(p.surfaces) || !_surfaceDefs.length) return '';
     const active = new Set(p.surfaces_active || []);
@@ -452,11 +497,26 @@ function _surfacesStripHTML(p) {
 // Plugins with an "environment" manifest section run their services in a
 // dedicated conda env (sapphire-plugin-<name>). Backend: core/plugin_envs.py.
 
+// A service that is up but not ready yet, or failed to start
+// (core/service_health.py, for services declaring "health").
+function _svcNotReady(env) {
+    return (env?.services || []).map(s => s.health).find(h => h && h.state !== 'ready') || null;
+}
+
+function _svcText(h) {
+    if (h.state === 'error') return `Failed to start: ${h.error || 'see user/logs'}`;
+    const p = h.progress, pct = p?.total ? ` ${Math.floor(100 * p.done / p.total)}%` : '';
+    return `Starting - ${h.phase || 'working'}${pct}...`;
+}
+
 function _envStripHTML(p) {
     const env = p.env;
-    if (!env?.required || env.state === 'ready') return '';
     let text, btn = '';
-    if (env.state === 'building') {
+    if (!env?.required || env.state === 'ready') {
+        const h = _svcNotReady(env);
+        if (!h) return '';
+        text = _svcText(h);
+    } else if (env.state === 'building') {
         text = 'Building environment...';
     } else if (env.state === 'stale') {
         text = 'Environment outdated';
@@ -464,6 +524,10 @@ function _envStripHTML(p) {
     } else if (env.state === 'error') {
         text = 'Environment build failed';
         btn = 'Retry';
+    } else if (env.state === 'unsupported') {
+        text = env.why || 'Not available on this system';
+    } else if (env.state === 'client') {
+        text = `${env.client?.label || 'Client only'}: ${env.client?.help || 'uses its server on another computer'}`;
     } else if (env.state === 'no-conda') {
         text = 'Conda not found — needed for this plugin';
     } else {
@@ -493,6 +557,9 @@ function _syncEnvStrip(el, p) {
 
 // Simple Yes/No — deliberately lighter than the typed I-UNDERSTAND gate,
 // which the user has already cleared by this point if the plugin needed it.
+// A plugin that can use its server on another computer (manifest
+// environment.client) gets a third answer: 'client'. Resolves 'build',
+// 'client' or false.
 function _confirmEnvBuild(title, env) {
     return new Promise(resolve => {
         const overlay = document.createElement('div');
@@ -510,9 +577,13 @@ function _confirmEnvBuild(title, env) {
                         Building can download packages — possibly gigabytes — and take a while.
                         You can also build later from the plugin card.
                     </p>
+                    ${env.client ? `<p style="margin:10px 0 0;color:var(--text-secondary);line-height:1.5">
+                        <b>${_esc(env.client.label || 'Client only')}</b>: ${_esc(env.client.help || 'use its server on another computer, nothing downloaded here')}.
+                    </p>` : ''}
                 </div>
                 <div class="modal-footer">
                     <button class="btn btn-secondary env-no">Not now</button>
+                    ${env.client ? `<button class="btn btn-secondary env-client">${_esc(env.client.label || 'Client only')}</button>` : ''}
                     <button class="btn btn-primary env-yes">Build now</button>
                 </div>
             </div>`;
@@ -529,8 +600,22 @@ function _confirmEnvBuild(title, env) {
         setupModalClose(overlay, () => close(false));
         overlay.querySelector('.modal-x').addEventListener('click', () => close(false));
         overlay.querySelector('.env-no').addEventListener('click', () => close(false));
-        overlay.querySelector('.env-yes').addEventListener('click', () => close(true));
+        overlay.querySelector('.env-client')?.addEventListener('click', () => close('client'));
+        overlay.querySelector('.env-yes').addEventListener('click', () => close('build'));
     });
+}
+
+// Client only: the plugin's own setting carries it (core reads it to keep
+// the services off), then its settings page opens for where the server is.
+async function _chooseClient(el, cached, name, client) {
+    try {
+        await pluginsAPI.saveSettings(name, { [client.setting]: true });
+        if (cached?.env) cached.env.state = 'client';
+        _syncEnvStrip(el, cached);
+        _navigate(el, name);
+    } catch (err) {
+        ui.showToast(`Could not set client mode: ${err.message}`, 'error', 5000);
+    }
 }
 
 async function _startEnvBuild(el, ctx, name) {
@@ -554,6 +639,32 @@ async function _startEnvBuild(el, ctx, name) {
 }
 
 const envPolling = new Set();
+const svcPolling = new Set();
+
+// Follow a starting service until it is ready or failed (~30 min cap).
+async function _pollSvc(el, ctx, name) {
+    if (svcPolling.has(name)) return;
+    svcPolling.add(name);
+    try {
+        for (let i = 0; i < 900; i++) {
+            await new Promise(r => setTimeout(r, 2000));
+            let status;
+            try {
+                const res = await fetch(`/api/plugins/${name}/env-status`);
+                if (!res.ok) return;
+                status = await res.json();
+            } catch { continue; }
+            const cached = ctx.pluginList?.find(p => p.name === name);
+            if (!cached) return;
+            cached.env = status;
+            _syncEnvStrip(el, cached);
+            const h = _svcNotReady(status);
+            if (!h || h.state === 'error') return;
+        }
+    } finally {
+        svcPolling.delete(name);
+    }
+}
 
 async function _pollEnvBuild(el, ctx, name) {
     if (envPolling.has(name)) return;
@@ -676,7 +787,7 @@ export default {
                 </div>
             </div>
             <div class="pm-list">
-                ${sorted.length ? sorted.map(p => _renderRow(p, ctx.lockedPlugins.includes(p.name))).join('')
+                ${sorted.length ? _renderRows(sorted, ctx)
                     : '<p class="text-muted" style="text-align:center;padding:24px 0;">No plugins match this filter.</p>'}
                 <p class="pm-search-empty text-muted" style="display:none;text-align:center;padding:24px 0;">No plugins match this search.</p>
             </div>
@@ -831,13 +942,7 @@ export default {
 
         // Gear → navigate to plugin settings tab via custom event
         el.querySelectorAll('.pm-gear[data-settings-tab]').forEach(btn => {
-            btn.addEventListener('click', () => {
-                const tabName = btn.dataset.settingsTab;
-                const settingsView = el.closest('.settings-view') || el.closest('[data-view="settings"]');
-                if (settingsView) {
-                    settingsView.dispatchEvent(new CustomEvent('settings-navigate', { detail: { tab: tabName }, bubbles: true }));
-                }
-            });
+            btn.addEventListener('click', () => _navigate(el, btn.dataset.settingsTab));
         });
 
         // Kebab open/close. Click the dots → toggle the menu. Click anywhere
@@ -883,8 +988,7 @@ export default {
                         method: 'POST', headers: { 'X-CSRF-Token': csrf },
                     });
                     if (!res.ok) {
-                        const body = await res.json().catch(() => ({}));
-                        throw new Error(body.detail || `HTTP ${res.status}`);
+                        throw await responseError(res);
                     }
                     ui.showToast(`Reloaded ${name}`, 'success');
                     await ctx.refreshTab();
@@ -927,7 +1031,7 @@ export default {
                     urlInput.value = '';
                     await ctx.refreshTab();
                 } catch (err) {
-                    ui.showToast(`Install failed: ${err.message}`, 'error', 5000);
+                    flash(`Install failed: ${err.message}`, 'error', 5);   // the server's row is the record
                 } finally {
                     installUrlBtn.disabled = false;
                     installUrlBtn.textContent = 'Install';
@@ -966,7 +1070,7 @@ export default {
                     fileInput.value = '';
                     await ctx.refreshTab();
                 } catch (err) {
-                    ui.showToast(`Install failed: ${err.message}`, 'error', 5000);
+                    flash(`Install failed: ${err.message}`, 'error', 5);   // the server's row is the record
                 } finally {
                     installFileBtn.disabled = false;
                     installFileBtn.textContent = 'Upload';
@@ -981,6 +1085,7 @@ export default {
         // (envPolling guards against duplicates across re-renders).
         (ctx.pluginList || []).forEach(p => {
             if (p.env?.state === 'building') _pollEnvBuild(el, ctx, p.name);
+            else if (['starting', 'loading'].includes(_svcNotReady(p.env)?.state)) _pollSvc(el, ctx, p.name);
         });
 
         if (el._pluginsBound) return;
@@ -1021,6 +1126,38 @@ export default {
                 ui.showToast(`Uninstall failed: ${err.message}`, 'error', 5000);
                 btn.disabled = false;
                 btn.textContent = 'Uninstall';
+            }
+        });
+
+        // ── Purge data (delegated) ──
+        el.addEventListener('click', async e => {
+            const btn = e.target.closest('.plugin-purge-btn');
+            if (!btn) return;
+            const name = btn.dataset.plugin;
+            const ctx = el._pluginCtx;
+            const plugin = ctx.pluginList?.find(p => p.name === name);
+            const confirmed = await showDangerConfirm({
+                title: `Purge data: ${plugin?.title || name}`,
+                warnings: [
+                    'Everything this plugin stored about you is deleted — its state file and its rows in every chat',
+                    'The plugin stays installed and configured',
+                    'Rows in sealed (locked-vault) chats are skipped — unlock and purge again to reach them',
+                    'This cannot be undone',
+                ],
+                buttonLabel: 'Purge',
+            });
+            if (!confirmed) return;
+            btn.disabled = true;
+            btn.textContent = 'Purging...';
+            try {
+                const r = await pluginsAPI.purgePluginData(name);
+                const skipped = r.skipped_sealed ? ` · ${r.skipped_sealed} sealed chat(s) skipped` : '';
+                ui.showToast(`Purged ${plugin?.title || name}: ${r.rows} row(s), ${r.files} file(s)${skipped}`, 'success', 5000);
+            } catch (err) {
+                ui.showToast(`Purge failed: ${err.message}`, 'error', 5000);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Purge data';
             }
         });
 
@@ -1125,7 +1262,10 @@ export default {
             }
         });
 
-        // ── Install deps (delegated) ──
+        // ── Install packages (delegated): the ONE pip engine's modal —
+        // what it is, Install, pip's words as they come, done — for a hard
+        // dependency and an optional extra alike (core/extras.py). The server
+        // reloads the plugin when pip is through.
         el.addEventListener('click', async e => {
             const btn = e.target.closest('.pm-deps-fix-btn');
             if (!btn) return;
@@ -1133,78 +1273,25 @@ export default {
             const ctx = el._pluginCtx;
 
             btn.disabled = true;
-            btn.textContent = 'Checking...';
             try {
-                // First check what we're dealing with
-                const checkRes = await fetch(`/api/plugins/${name}/check-deps`);
-                if (!checkRes.ok) throw new Error('Failed to check deps');
-                const depInfo = await checkRes.json();
-
-                if (!depInfo.missing?.length) {
-                    ui.showToast('Dependencies already installed — reloading plugin', 'success');
-                    const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
-                    await fetch(`/api/plugins/${name}/reload`, { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
-                    await ctx.refreshTab();
-                    return;
-                }
-
-                const cmd = depInfo.command;
-                const envLabel = depInfo.env_type === 'conda' ? `conda env "${depInfo.env_name}"`
-                    : depInfo.env_type === 'venv' ? `venv "${depInfo.env_name}"` : 'system Python';
-
-                if (!depInfo.can_auto_install) {
+                const depInfo = await (await fetch(`/api/plugins/${name}/check-deps`)).json().catch(() => ({}));
+                if (depInfo && depInfo.can_auto_install === false) {
                     // System Python — manual only
-                    ui.showToast(`Cannot auto-install on ${envLabel}. Run manually:\n${cmd}`, 'warning', 0);
+                    ui.showToast(`Cannot auto-install on system Python. Run manually:\n${depInfo.command || ''}`, 'warning', 0);
                     btn.textContent = 'Manual';
                     btn.disabled = false;
                     return;
                 }
-
-                // Show confirmation with exact command
-                const confirmed = await showDangerConfirm({
-                    title: `Install Dependencies for ${name}`,
-                    warnings: [
-                        `This will run: ${cmd}`,
-                        `Environment: ${envLabel}`,
-                        'You can also run this command yourself in your terminal',
-                        'Packages are installed from PyPI (the public Python package index)',
-                    ],
-                    buttonLabel: 'Install Now',
-                });
-
-                if (!confirmed) {
-                    // User declined — offer copy
-                    try { await navigator.clipboard.writeText(cmd); } catch {}
-                    ui.showToast(`Command copied: ${cmd}`, 'info', 5000);
-                    btn.textContent = 'Install';
-                    btn.disabled = false;
-                    return;
-                }
-
-                btn.textContent = 'Installing...';
-                const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
-                const installRes = await fetch(`/api/plugins/${name}/install-deps`, {
-                    method: 'POST', headers: { 'X-CSRF-Token': csrf },
-                });
-                const result = await installRes.json();
-
-                if (result.status === 'ok') {
-                    ui.showToast(`Dependencies installed for ${name} — plugin reloaded`, 'success');
-                    // Update cached plugin data
+                const ok = await ensureExtra(`plugin:${name}`);
+                if (ok) {
                     const cached = ctx.pluginList?.find(p => p.name === name);
-                    if (cached) cached.missing_deps = [];
+                    if (cached) { cached.missing_deps = []; if (cached.extra) cached.extra.installed = true; }
                     await ctx.refreshTab();
-                } else if (result.status === 'partial') {
-                    ui.showToast(`Some deps still missing: ${result.still_missing.join(', ')}`, 'warning', 0);
-                    btn.textContent = 'Retry';
-                    btn.disabled = false;
                 } else {
-                    ui.showToast(`Install failed: ${result.message || 'unknown error'}`, 'error', 0);
-                    btn.textContent = 'Failed';
                     btn.disabled = false;
                 }
             } catch (err) {
-                ui.showToast(`Dep install failed: ${err.message}`, 'error', 5000);
+                ui.showToast(`Install failed: ${err.message}`, 'error', 5000);
                 btn.textContent = 'Install';
                 btn.disabled = false;
             }
@@ -1276,9 +1363,14 @@ export default {
                     throw new Error(body.detail || body.error || res.status);
                 }
                 const data = await res.json();
+                // data.warning rides for API callers; the notification row the
+                // route posted is the toast (shared/notify.js renders it once).
 
                 const cached = ctx.pluginList.find(p => p.name === name);
                 if (cached) cached.enabled = data.enabled;
+                // An engine switch: the Mind views' 3 s probe cache must not
+                // keep showing the old engine's tabs (hunt D7).
+                if (typeof cached?.essential === 'string') window._palaceProbe = null;
 
                 if (data.enabled && cached?.settingsUI) {
                     await ctx.loadPluginTab(name, cached.settingsUI);
@@ -1286,12 +1378,6 @@ export default {
                     const { unregisterPluginSettings } = await import('../../shared/plugin-registry.js');
                     unregisterPluginSettings(name);
                     ctx.syncDynamicTabs();
-                }
-
-                const navView = PLUGIN_NAV_MAP[name];
-                if (navView) {
-                    const navBtn = document.querySelector(`.nav-item[data-view="${navView}"]`);
-                    if (navBtn) navBtn.style.display = data.enabled ? '' : 'none';
                 }
 
                 // Sync sidebar (settings tab list) — cheap, no grid rerender.
@@ -1322,12 +1408,15 @@ export default {
 
                 window.dispatchEvent(new CustomEvent('functions-changed'));
                 document.dispatchEvent(new CustomEvent('sapphire:plugin_toggled', { detail: data }));
-                // Show sticky toast if plugin enabled but has missing deps
-                if (data.enabled && data.missing_deps?.length) {
-                    ui.showToast(
-                        `${cached?.title || name} needs: ${data.missing_deps.join(', ')} — go to Plugins to install`,
-                        'warning', 0
-                    );
+                // Just enabled and its packages are not here (hard deps, or an
+                // optional extra): offer the install now, on this click's say-so
+                // (core/extras.py). Declined → the card keeps its Install button.
+                if (data.enabled && (data.missing_deps?.length || (cached?.extra && !cached.extra.installed))) {
+                    ensureExtra(`plugin:${name}`).then(ok => {
+                        if (!ok) return;
+                        if (cached) { cached.missing_deps = []; if (cached.extra) cached.extra.installed = true; }
+                        ctx.refreshTab();
+                    }).catch(err => ui.showToast(`Install failed: ${err.message}`, 'error', 5000));
                 }
 
                 ui.showToast(`${cached?.title || name} ${data.enabled ? 'enabled' : 'disabled'}`, 'success');
@@ -1338,8 +1427,9 @@ export default {
                     && ['missing', 'stale', 'error'].includes(data.env.state)) {
                     if (cached) cached.env = data.env;
                     _syncEnvStrip(el, cached);
-                    const wantBuild = await _confirmEnvBuild(cached?.title || name, data.env);
-                    if (wantBuild) await _startEnvBuild(el, ctx, name);
+                    const choice = await _confirmEnvBuild(cached?.title || name, data.env);
+                    if (choice === 'build') await _startEnvBuild(el, ctx, name);
+                    if (choice === 'client') await _chooseClient(el, cached, name, data.env.client);
                 }
             } catch (err) {
                 e.target.checked = !e.target.checked;

@@ -39,7 +39,7 @@ _MAX_EVENT_IMAGE_BYTES = 10 * 1024 * 1024  # 10MB decoded, per image
 _VALID_IMAGE_MEDIA = {"image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"}
 
 
-def _extract_event_images(obj) -> list:
+def _extract_event_images(obj, notes: list = None) -> list:
     """Pull validated images from an event payload dict.
 
     Returns a list of {"data": <base64 str>, "media_type": <str>} that passed
@@ -47,6 +47,15 @@ def _extract_event_images(obj) -> list:
     plugin-supplied binary data: a signed plugin can still be buggy, so we
     decode-test every entry and cap count + size before anything reaches the
     LLM context or the chat DB. 2026-06-13.
+
+    Every survivor is normalized through core.images.for_chat (≤1536px long
+    edge, RGB JPEG — the one resize). What a vision model bills is pixels,
+    ~w*h/750, so this bounds an event image at ~3k tokens and roughly a fifth
+    of the bytes on the wire and in the DB. A plugin hands us whatever the
+    user posted (Discord: up to 10MB raw); before 2026-10-02 it went through
+    untouched. Anything that can't be decoded is dropped — the API would have
+    400'd the whole turn on it — and `notes`, when given, collects one human
+    line per removed image so the model is told instead of left guessing.
     """
     import base64
     if not isinstance(obj, dict):
@@ -54,30 +63,44 @@ def _extract_event_images(obj) -> list:
     raw = obj.get("images")
     if not isinstance(raw, list) or not raw:
         return []
+
+    def _drop(reason):
+        logger.warning(f"[EVENT-IMG] Dropped image — {reason}")
+        if notes is not None:
+            notes.append(reason)
+
     out = []
     for entry in raw[:_MAX_EVENT_IMAGES]:
         if not isinstance(entry, dict):
-            logger.warning("[EVENT-IMG] Dropped non-dict image entry")
+            _drop("entry is not an image record")
             continue
         data = entry.get("data")
         media_type = (entry.get("media_type") or "image/jpeg").lower()
         if not isinstance(data, str) or not data:
-            logger.warning("[EVENT-IMG] Dropped image entry with no base64 'data' string")
+            _drop("no image data")
             continue
         if media_type not in _VALID_IMAGE_MEDIA:
-            logger.warning(f"[EVENT-IMG] Dropped image with unsupported media_type {media_type!r}")
+            _drop(f"unsupported type {media_type}")
             continue
         try:
             decoded = base64.b64decode(data, validate=True)
         except Exception:
-            logger.warning("[EVENT-IMG] Dropped image entry — 'data' is not valid base64")
+            _drop("image data is not valid base64")
             continue
         if len(decoded) > _MAX_EVENT_IMAGE_BYTES:
-            logger.warning(f"[EVENT-IMG] Dropped image — {len(decoded)} bytes exceeds cap")
+            _drop(f"{len(decoded) // (1024 * 1024)}MB is over the {_MAX_EVENT_IMAGE_BYTES // (1024 * 1024)}MB cap")
             continue
-        out.append({"data": data, "media_type": media_type})
+        try:
+            from core import images as _ci
+            fitted = _ci.for_chat(decoded)
+        except Exception as e:
+            _drop(f"could not be processed ({e})")
+            continue
+        out.append({"data": base64.b64encode(fitted).decode("ascii"), "media_type": "image/jpeg"})
     if len(raw) > _MAX_EVENT_IMAGES:
         logger.warning(f"[EVENT-IMG] Payload had {len(raw)} images; capped to {_MAX_EVENT_IMAGES}")
+        if notes is not None:
+            notes.append(f"{len(raw) - _MAX_EVENT_IMAGES} more image(s) over the {_MAX_EVENT_IMAGES}-per-message cap")
     return out
 
 
@@ -235,6 +258,9 @@ class ContinuityExecutor:
         source = task.get("source", "")
         if source.startswith("plugin:"):
             return self._run_plugin_task(task, progress_callback, response_callback)
+        # A Device task runs one device action, no LLM (2026-10-06)
+        if task.get("device_action"):
+            return self._run_device_task(task, progress_callback, response_callback)
 
         # Deepcopy to protect against update_task mutating the dict while we
         # read it. Scheduler passes live refs from self._tasks.values(), so
@@ -257,10 +283,16 @@ class ContinuityExecutor:
             # run site. Absent/invalid → [] → behavior identical to text-only. 2026-06-13.
             try:
                 _img_obj = json.loads(event_data) if isinstance(event_data, str) else event_data
-                event_images = _extract_event_images(_img_obj)
+                _img_notes = []
+                event_images = _extract_event_images(_img_obj, _img_notes)
                 if event_images:
                     task["_event_images"] = event_images
                     logger.info(f"[EVENT-IMG] {len(event_images)} image(s) attached from event payload")
+                if _img_notes:
+                    # The model is told what it didn't get, in the user turn, so
+                    # "what's in the picture?" gets an honest answer. 2026-10-02.
+                    task["initial_message"] += "".join(
+                        f"\n(An attached image was removed before it reached you: {n})" for n in _img_notes)
             except (json.JSONDecodeError, TypeError):
                 pass
 
@@ -334,9 +366,13 @@ class ContinuityExecutor:
                 return self._run_background(task, result, progress_callback, response_callback,
                                             cancel_event=cancel_event)
 
-            # Named chat_target = foreground: switches to that chat, runs, restores
-            return self._run_foreground(task, result, progress_callback, response_callback,
-                                        cancel_event=cancel_event)
+            # Named chat_target = foreground: runs in that chat, waiting its turn
+            # in the chat's inbox (core/chat/inbox.py, wave I-3 2026-10-06). An
+            # event from a person on another surface (Discord, Telegram, email)
+            # stands with people; cron and webhooks stand with machines.
+            return self._run_foreground_queued(task, result, progress_callback, response_callback,
+                                               cancel_event=cancel_event,
+                                               lane='now' if event_data else 'later')
         finally:
             # Reset the event ContextVar. Harmless on today's fresh-thread-per-task
             # scheduler; load-bearing the day any pooled thread calls run() —
@@ -397,6 +433,84 @@ class ContinuityExecutor:
             )
         return settings
 
+    # ── one tail for both lanes (DRY scout, 2026-10-27: the background copy had
+    # drifted - a text-only browser TTS payload in the wrong voice, a doubled
+    # TTS gate that silenced public tasks, Discord errors swallowed) ──
+
+    def _reply_channel(self, task):
+        """Point Discord's auto-reply at the channel an event came from."""
+        reply_ch = task.get("_discord_reply_channel_id")
+        if not reply_ch:
+            return
+        try:
+            from plugins.discord.tools.discord_tools import _reply_channel_id
+            _reply_channel_id.set(reply_ch)
+        except ImportError:
+            pass                    # Discord plugin not loaded at all — expected path, quiet
+        except Exception as e:
+            # Loaded but broken: an auto-reply would land nowhere visible. Chaos scout #19.
+            logger.warning(f"[Continuity] Discord reply channel set failed (plugin loaded but broken): {e}")
+
+    def _deliver(self, task, response, private, response_cb, tts_enabled, browser_tts):
+        """A task's answer out: the reply callback (Discord/Telegram/email:
+        egress, never for a private chat or a privacy-required task), then
+        her voice - in the browser, or here."""
+        if not response:
+            return
+        if response_cb:
+            if private:
+                logger.info("[Continuity] reply callback suppressed — private chat or privacy-required task")
+            else:
+                try:
+                    response_cb(response)
+                except Exception as e:
+                    logger.error(f"[Continuity] Response callback failed: {e}")
+        if browser_tts:
+            if private:
+                logger.info("[Continuity] browser TTS skipped — private chat or privacy-required task")
+                return
+            # Carry the TASK's voice/pitch/speed in the payload: they're applied
+            # globally only for this run, and restored before the browser's
+            # /api/tts request can arrive - a text-only payload spoke the wrong voice.
+            tts = getattr(self.system, 'tts', None)
+            tv = self._task_voice(task)
+            publish(Events.TTS_SPEAK, {
+                "text": response, "task": task.get("name", ""),
+                "voice": tv["voice"] or getattr(tts, "voice_name", None),
+                "pitch": tv["pitch"] if tv["pitch"] is not None else getattr(tts, "pitch_shift", None),
+                "speed": tv["speed"] if tv["speed"] is not None else getattr(tts, "speed", None),
+            })
+        elif tts_enabled and getattr(self.system, 'tts', None):
+            # The privacy gate rides INSIDE speak_sync (one rule for every lane,
+            # broadsword H3): a pre-gate here doubled it against the operator's
+            # active chat and silenced public tasks.
+            try:
+                self.system.tts.speak_sync(response, chat_settings={"private_chat": bool(private)},
+                                           voice=self._task_voice(task))
+            except Exception as e:
+                logger.warning(f"[Continuity] TTS failed: {e}")
+
+    @staticmethod
+    def _message(task):
+        """The task's message, with {quiet} filled: how long the person has
+        been quiet, app-wide (core/idle.py) - "1 h 5 min", or "a while" when
+        it isn't known."""
+        msg = task.get("initial_message", "Hello.")
+        if isinstance(msg, str) and "{quiet}" in msg:
+            from core import idle
+            mins = idle.minutes(None, person=True)
+            msg = msg.replace("{quiet}", idle.words(mins) if mins is not None else "a while")
+        return msg
+
+    def _fail(self, result, task, prefix, e):
+        """One failure's words: logged, on the result, and to the UI."""
+        from core.chat.chat import friendly_llm_error
+        friendly = friendly_llm_error(e)
+        error_msg = f"{prefix}: {friendly or e}"
+        logger.error(f"[Continuity] {error_msg}", exc_info=True)
+        result["errors"].append(error_msg)
+        publish(Events.CONTINUITY_TASK_ERROR, {"task": task.get("name", "Unknown"), "error": friendly or str(e)})
+
     def _run_background(self, task: Dict[str, Any], result: Dict[str, Any],
                         progress_cb=None, response_cb=None, cancel_event=None) -> Dict[str, Any]:
         """Run task in background mode — fully isolated via ExecutionContext."""
@@ -423,18 +537,11 @@ class ContinuityExecutor:
                     cancel_check=(cancel_event.is_set if cancel_event is not None else None),
                 )
 
-                # Set Discord reply channel for auto-reply targeting
-                reply_ch = task.get("_discord_reply_channel_id")
-                if reply_ch:
-                    try:
-                        from plugins.discord.tools.discord_tools import _reply_channel_id
-                        _reply_channel_id.set(reply_ch)
-                    except ImportError:
-                        pass
+                self._reply_channel(task)
 
                 tts_enabled = task.get("tts_enabled", True)
                 browser_tts = task.get("browser_tts", False)
-                msg = task.get("initial_message", "Hello.")
+                msg = self._message(task)
                 # Ephemeral path doesn't persist — images are turn-only, shown to
                 # the LLM (vision-gated in ctx), no DB save / marker needed.
                 _ev_images = task.get("_event_images")
@@ -460,37 +567,10 @@ class ContinuityExecutor:
                     if getattr(ctx, "cancelled", False):
                         result["cancelled"] = True   # response is "" — nothing below fires
 
-                    if response_cb and response:
-                        # Same egress rule as the foreground lane: a
-                        # privacy_required task's response stays local.
-                        if bool(task_settings.get("privacy_required")):
-                            logger.info("[Continuity] reply callback suppressed — task requires privacy")
-                        else:
-                            try: response_cb(response)
-                            except Exception as _e: logger.error(f"[Continuity] Response callback failed: {_e}")
-
-                    if response:
-                        # P3-T5 (background/ephemeral path — no target chat):
-                        # privacy_required is the carrier; local-only TTS via
-                        # the same gate a private chat uses.
-                        if browser_tts:
-                            # Same gate as the foreground twin: a privacy-required
-                            # task's text never rides SSE to every open tab.
-                            if bool(task_settings.get("privacy_required")):
-                                logger.info("[Continuity] browser TTS skipped — task requires privacy")
-                            else:
-                                publish(Events.TTS_SPEAK, {"text": response, "task": task_name})
-                        elif tts_enabled and hasattr(self.system, 'tts') and self.system.tts:
-                            from core.voice_privacy import tts_gate_reason
-                            _gate = tts_gate_reason(
-                                {"private_chat": bool(task_settings.get("privacy_required"))})
-                            if _gate:
-                                logger.info(f"[Continuity] TTS gated: {_gate}")
-                            else:
-                                try:
-                                    self.system.tts.speak_sync(response)
-                                except Exception as tts_err:
-                                    logger.warning(f"[Continuity] TTS failed: {tts_err}")
+                    # P3-T5 (background/ephemeral path — no target chat):
+                    # privacy_required is the carrier.
+                    self._deliver(task, response, bool(task_settings.get("privacy_required")),
+                                  response_cb, tts_enabled, browser_tts)
 
                     result["responses"].append({
                         "iteration": 1,
@@ -498,15 +578,7 @@ class ContinuityExecutor:
                         "output": response or None
                     })
                 except Exception as e:
-                    from core.chat.chat import friendly_llm_error
-                    friendly = friendly_llm_error(e)
-                    error_msg = f"Task failed: {friendly or e}"
-                    logger.error(f"[Continuity] {error_msg}", exc_info=True)
-                    result["errors"].append(error_msg)
-                    publish(Events.CONTINUITY_TASK_ERROR, {
-                        "task": task.get("name", "Unknown"),
-                        "error": friendly or str(e),
-                    })
+                    self._fail(result, task, "Task failed", e)
 
                 if progress_cb:
                     progress_cb(1, 1)
@@ -514,15 +586,7 @@ class ContinuityExecutor:
                 result["success"] = len(result["errors"]) == 0
 
             except Exception as e:
-                from core.chat.chat import friendly_llm_error
-                friendly = friendly_llm_error(e)
-                error_msg = f"Background task failed: {friendly or e}"
-                logger.error(f"[Continuity] {error_msg}", exc_info=True)
-                result["errors"].append(error_msg)
-                publish(Events.CONTINUITY_TASK_ERROR, {
-                    "task": task.get("name", "Unknown"),
-                    "error": friendly or str(e),
-                })
+                self._fail(result, task, "Background task failed", e)
 
             finally:
                 self._restore_voice(original_voice)
@@ -562,6 +626,7 @@ class ContinuityExecutor:
                     # Marker = the UI's; the receipt line is the model's handle
                     # (core.images contract) so a plugin-delivered image can be
                     # filed with memory_save_image(source='img:...'). 2026-09-13.
+                    img["id"] = img_id      # the describer keys the caption to this row
                     markers.append(f"<<IMG::tool:{img_id}>>\n(image img:{img_id})")
                 else:
                     # DB write failed — don't append a marker pointing at a blob
@@ -572,9 +637,84 @@ class ContinuityExecutor:
                 logger.warning(f"[EVENT-IMG] Failed to persist event image: {e}")
         return ("\n" + "\n".join(markers)) if markers else ""
 
+    def _resolve_target_chat(self, task: Dict[str, Any]) -> str:
+        """The chat a foreground task runs in, as kept - found by its normalized
+        name or created. Raises ValueError when the name cannot be a chat or
+        the chat cannot be made (a name sealed in the locked vault: fail LOUDLY,
+        never a plaintext twin)."""
+        session_manager = self.system.llm_chat.session_manager
+        target_chat = task.get("chat_target", "").strip()
+        # Normalize the same way create_chat sanitizes: keep alnum/space/dash/underscore
+        normalized = "".join(c for c in target_chat if c.isalnum() or c in (' ', '-', '_')).strip()
+        normalized = normalized.replace(' ', '_').lower()
+        # Guard: all-non-alnum chat_target (e.g. "!!!") normalizes to empty.
+        # Proceeding would create/write to a blank-named chat file — bad
+        # on-disk state and session_manager behavior for "" is undefined.
+        # Fail the task loudly instead. Chaos scout #15 — 2026-04-20.
+        if not normalized:
+            raise ValueError(
+                f"chat_target {target_chat!r} normalizes to empty — "
+                "refusing to create/write blank-named chat."
+            )
+        existing_chats = {c["name"]: c["name"] for c in session_manager.list_chat_files()}
+        match = existing_chats.get(normalized)
+        if match:
+            return match
+        logger.info(f"[Continuity] Creating new chat: {target_chat}")
+        # create_chat now publishes CHAT_CREATED itself (the creation
+        # chokepoint), so no explicit publish here.
+        if not session_manager.create_chat(target_chat):
+            # Vaulted chats Phase 1 (Krem's ruling: fail LOUDLY): the
+            # name may belong to a chat sealed in a locked vault — the
+            # list above can't see it, but the row exists. Falling
+            # through would create a plaintext twin and write into it
+            # in the clear, the one unforgivable outcome. Any create
+            # failure kills the task.
+            raise ValueError(
+                f"chat_target '{target_chat}' could not be created "
+                f"(name already taken — possibly by a chat sealed in "
+                f"the locked vault) — task refused.")
+        return normalized
+
+    def _run_foreground_queued(self, task, result, progress_cb=None, response_cb=None,
+                               cancel_event=None, lane='later') -> Dict[str, Any]:
+        """A foreground task waits its turn in its chat's inbox and HOLDS the
+        chat while it runs (an exclusive stream registration, so a typed turn
+        cannot start on top of it). Before this (scout B, 2026-10-06) the task
+        ran beside a live turn and its transcript append waited 60 s, then
+        dropped - the tool effects already done, the chat missing the exchange."""
+        from core.chat import inbox
+        try:
+            target_chat = self._resolve_target_chat(task)
+        except Exception as e:
+            error_msg = f"Persistent chat task failed: {e}"
+            logger.error(f"[Continuity] {error_msg}", exc_info=True)
+            result["errors"].append(error_msg)
+            publish(Events.CONTINUITY_TASK_ERROR, {"task": task.get("name", "Unknown"), "error": str(e)})
+            result["completed_at"] = datetime.now().isoformat()
+            return result
+
+        def _body():
+            return self._run_foreground(task, result, progress_cb, response_cb,
+                                        cancel_event=cancel_event, target_chat=target_chat, hold=True)
+        try:
+            return inbox.turn(target_chat, _body, source=f"continuity:{task.get('name', '?')}", lane=lane)
+        except inbox.InboxRefused as e:
+            error_msg = f"Persistent chat task refused: {e}"
+            logger.warning(f"[Continuity] {error_msg}")
+            result["errors"].append(error_msg)
+            result["completed_at"] = datetime.now().isoformat()
+            return result
+
     def _run_foreground(self, task: Dict[str, Any], result: Dict[str, Any],
-                        progress_cb=None, response_cb=None, cancel_event=None) -> Dict[str, Any]:
+                        progress_cb=None, response_cb=None, cancel_event=None,
+                        target_chat=None, hold=False) -> Dict[str, Any]:
         """Run task with persistent chat history — no UI switching.
+
+        target_chat: the resolved chat name (see _resolve_target_chat); None
+        resolves it here. hold=True registers an exclusive stream on the chat
+        for the run's duration - ChatBusy propagates to the inbox, which tries
+        again when the chat frees up (never caught below).
 
         Voice-lock discipline: the lock is held for the ENTIRE duration of
         the task (snapshot → apply → LLM → TTS → restore). Before 2026-04-19
@@ -588,6 +728,41 @@ class ContinuityExecutor:
         from core.continuity.execution_context import ExecutionContext
 
         session_manager = self.system.llm_chat.session_manager
+        hold_sid = hold_name = None
+        if hold and target_chat:
+            # The chat is ours for the run. ChatBusy is NOT caught here: the
+            # inbox's drainer requeues this task at the head and tries again.
+            # Anything else (a test double without a stream registry) runs unheld.
+            from core.chat.chat import ChatBusy
+            try:
+                _held = self.system.llm_chat.begin_stream(chat_name=target_chat, exclusive=True)
+                if isinstance(_held, tuple) and len(_held) == 3:
+                    hold_sid, hold_name = _held[1], _held[2]
+            except ChatBusy:
+                raise
+            except Exception as e:
+                logger.debug(f"[Continuity] chat hold not taken for '{target_chat}': {e}")
+        try:
+            return self._run_foreground_held(task, result, progress_cb, response_cb, cancel_event,
+                                             target_chat, session_manager, ExecutionContext)
+        finally:
+            if hold_sid is not None:
+                if result.get("cancelled"):
+                    _held[0].cancel_flag = True    # a stopped run drops what it asked for
+                try:
+                    self.system.llm_chat.end_stream(hold_sid, hold_name)
+                except Exception as e:
+                    logger.debug(f"[Continuity] chat hold release failed: {e}")
+            # What her slash_command deferred in this run lands now its rows are
+            # written: a task turn never passes chat_streaming's finish_turn.
+            try:
+                from core import commands
+                commands.finish_turn(session_manager, target_chat)
+            except Exception as e:
+                logger.error(f"[Continuity] Waiting commands failed: {e!r}")
+
+    def _run_foreground_held(self, task, result, progress_cb, response_cb, cancel_event,
+                             target_chat, session_manager, ExecutionContext) -> Dict[str, Any]:
         original_voice: Dict[str, Any] = {}
         self._voice_lock.acquire()
         try:
@@ -599,44 +774,11 @@ class ContinuityExecutor:
             except Exception: pass
             self._voice_lock.release()
             raise
-        target_chat = task.get("chat_target", "").strip()
 
         try:
+            if not target_chat:
+                target_chat = self._resolve_target_chat(task)
             logger.info(f"[Continuity] Running '{task.get('name')}' with chat persistence, chat='{target_chat}'")
-
-            # Find existing chat or create new one
-            # Normalize the same way create_chat sanitizes: keep alnum/space/dash/underscore
-            normalized = "".join(c for c in target_chat if c.isalnum() or c in (' ', '-', '_')).strip()
-            normalized = normalized.replace(' ', '_').lower()
-            # Guard: all-non-alnum chat_target (e.g. "!!!") normalizes to empty.
-            # Proceeding would create/write to a blank-named chat file — bad
-            # on-disk state and session_manager behavior for "" is undefined.
-            # Fail the task loudly instead. Chaos scout #15 — 2026-04-20.
-            if not normalized:
-                raise ValueError(
-                    f"chat_target {target_chat!r} normalizes to empty — "
-                    "refusing to create/write blank-named chat."
-                )
-            existing_chats = {c["name"]: c["name"] for c in session_manager.list_chat_files()}
-            match = existing_chats.get(normalized)
-            if match:
-                target_chat = match
-            else:
-                logger.info(f"[Continuity] Creating new chat: {target_chat}")
-                # create_chat now publishes CHAT_CREATED itself (the creation
-                # chokepoint), so no explicit publish here.
-                if not session_manager.create_chat(target_chat):
-                    # Vaulted chats Phase 1 (Krem's ruling: fail LOUDLY): the
-                    # name may belong to a chat sealed in a locked vault — the
-                    # list above can't see it, but the row exists. Falling
-                    # through would create a plaintext twin and write into it
-                    # in the clear, the one unforgivable outcome. Any create
-                    # failure kills the task.
-                    raise ValueError(
-                        f"chat_target '{target_chat}' could not be created "
-                        f"(name already taken — possibly by a chat sealed in "
-                        f"the locked vault) — task refused.")
-                target_chat = normalized
 
             # Build ExecutionContext — isolated, no singleton mutation.
             # "Webhook specifies chat name" (trigger_config.chat_from_payload): the
@@ -659,6 +801,13 @@ class ContinuityExecutor:
                 task_settings = self._extract_task_settings(merged)
             else:
                 task_settings = self._extract_task_settings(task)
+            # The chat this run speaks in, by its RESOLVED name. ExecutionContext
+            # reads it for the budgeter's watermark and meter key (one per
+            # conversation), for tool provenance (set_tool_context) and for
+            # {session} affinity. The extractor never carried it, so every
+            # persistence run fit with no key: a from-scratch cut every round
+            # (the prefix moved between rounds), and no meter (2026-11-01).
+            task_settings["chat_target"] = target_chat
             # Privacy rides the CHAT here, not just the prompt (vaulted-chats
             # Phase 0, 2026-08-13). This lane is about to read the target
             # chat's whole transcript into the LLM request — before this, only
@@ -678,26 +827,11 @@ class ContinuityExecutor:
             )
 
             # Set Discord reply channel for auto-reply targeting
-            reply_ch = task.get("_discord_reply_channel_id")
-            if reply_ch:
-                try:
-                    from plugins.discord.tools.discord_tools import _reply_channel_id
-                    _reply_channel_id.set(reply_ch)
-                except ImportError:
-                    # Discord plugin not loaded at all — expected path, quiet.
-                    pass
-                except Exception as e:
-                    # Plugin loaded but discord_tools broken in some other way.
-                    # Silently ignoring would auto-reply land nowhere visible
-                    # with no diagnostic. Log loudly. Chaos scout #19.
-                    logger.warning(
-                        f"[Continuity] Discord reply channel set failed "
-                        f"(plugin loaded but broken): {e}"
-                    )
+            self._reply_channel(task)
 
             tts_enabled = task.get("tts_enabled", True)
             browser_tts = task.get("browser_tts", False)
-            msg = task.get("initial_message", "Hello.")
+            msg = self._message(task)
 
             # Plugin event images: save bytes to the chat DB (keyed to target_chat)
             # and append <<IMG::tool:id>> markers to the persisted text. The base64
@@ -710,10 +844,13 @@ class ContinuityExecutor:
             # Read history from target chat WITHOUT switching active chat.
             # The task's context_limit (when set) governs the history trim
             # too — before this, the global CONTEXT_LIMIT silently capped
-            # long-session tasks (the librarian's 128K nights) at read time.
+            # long-session tasks (the librarian's 128K nights) - at send time now:
+            # the whole chat is read here (0 = no trim in the reader) and ExecCtx
+            # fits it per call against the real window (core/chat/budget.py).
+            # Trimmed here too, the cut point drifted and her note undercounted.
             history_messages = session_manager.read_chat_messages(
                 target_chat, provider=task_settings.get("provider"),
-                context_limit=task_settings.get("context_limit")
+                context_limit=0
             )
 
             try:
@@ -783,6 +920,12 @@ class ContinuityExecutor:
                 if hasattr(ctx, 'new_messages') and ctx.new_messages:
                     from core.chat.chat_tool_calling import wire_to_canonical
                     canonical_messages = wire_to_canonical(ctx.new_messages)
+                    # The task's prompt is a user row the person never wrote: it
+                    # carries its origin, so the idle clock's restart seed never
+                    # takes a heartbeat for the person (core/idle.py).
+                    canonical_messages = [dict(m, origin=f"task:{task.get('name') or task.get('id')}")
+                                          if m.get("role") == "user" and not m.get("origin") else m
+                                          for m in canonical_messages]
                     appended = session_manager.append_messages_to_chat(
                         target_chat, canonical_messages)
                     if appended is False:
@@ -813,48 +956,10 @@ class ContinuityExecutor:
                             "error": degraded,
                         })
 
-                if response_cb and response:
-                    # Reply callbacks are egress (Discord/Telegram/email posts).
-                    # A private target chat's response must not leave the
-                    # machine — same rule the TTS gate below enforces.
-                    if bool(chat_settings.get("private_chat")) or bool(task_settings.get("privacy_required")):
-                        logger.info("[Continuity] reply callback suppressed — target chat is private")
-                    else:
-                        try: response_cb(response)
-                        except Exception as _e: logger.error(f"[Continuity] Response callback failed: {_e}")
-
-                if response:
-                    # P3-T5: TTS evaluates the TASK's chat, not the operator's
-                    # (the brain override is already reset here, so the
-                    # client-side self-gate would read the wrong chat). A
-                    # private chat's response never broadcasts to every tab.
-                    _priv_chat = bool(chat_settings.get("private_chat"))
-                    if browser_tts:
-                        if _priv_chat:
-                            logger.info("[Continuity] browser TTS skipped — target chat is private")
-                        else:
-                            # Carry the TASK's voice/pitch/speed in the payload:
-                            # they're still applied globally here, but the
-                            # finally below restores the operator's before the
-                            # browser's /api/tts request can possibly arrive —
-                            # a text-only payload always spoke the wrong voice.
-                            publish(Events.TTS_SPEAK, {
-                                "text": response, "task": task.get("name", ""),
-                                "voice": getattr(self.system.tts, "voice_name", None),
-                                "pitch": getattr(self.system.tts, "pitch_shift", None),
-                                "speed": getattr(self.system.tts, "speed", None),
-                            })
-                    elif tts_enabled and hasattr(self.system, 'tts') and self.system.tts:
-                        # The gate rides INSIDE speak_sync now (one rule for
-                        # every lane — broadsword H3). The old pre-gate here
-                        # was doubled by speak_sync's own self-gate reading
-                        # the operator's active chat, so a public task chat
-                        # went silent whenever the operator sat on a private one.
-                        try:
-                            self.system.tts.speak_sync(response, chat_settings={
-                                "private_chat": _priv_chat or bool(task_settings.get("privacy_required"))})
-                        except Exception as tts_err:
-                            logger.warning(f"[Continuity] TTS failed: {tts_err}")
+                # P3-T5: privacy is the TASK's chat's, never the operator's.
+                self._deliver(task, response,
+                              bool(chat_settings.get("private_chat")) or bool(task_settings.get("privacy_required")),
+                              response_cb, tts_enabled, browser_tts)
 
                 result["responses"].append({
                     "iteration": 1,
@@ -862,15 +967,7 @@ class ContinuityExecutor:
                     "output": response or None
                 })
             except Exception as e:
-                from core.chat.chat import friendly_llm_error
-                friendly = friendly_llm_error(e)
-                error_msg = f"Task failed: {friendly or e}"
-                logger.error(f"[Continuity] {error_msg}", exc_info=True)
-                result["errors"].append(error_msg)
-                publish(Events.CONTINUITY_TASK_ERROR, {
-                    "task": task.get("name", "Unknown"),
-                    "error": friendly or str(e),
-                })
+                self._fail(result, task, "Task failed", e)
 
             if progress_cb:
                 progress_cb(1, 1)
@@ -878,15 +975,7 @@ class ContinuityExecutor:
             result["success"] = len(result["errors"]) == 0
 
         except Exception as e:
-            from core.chat.chat import friendly_llm_error
-            friendly = friendly_llm_error(e)
-            error_msg = f"Persistent chat task failed: {friendly or e}"
-            logger.error(f"[Continuity] {error_msg}", exc_info=True)
-            result["errors"].append(error_msg)
-            publish(Events.CONTINUITY_TASK_ERROR, {
-                "task": task.get("name", "Unknown"),
-                "error": friendly or str(e),
-            })
+            self._fail(result, task, "Persistent chat task failed", e)
 
         finally:
             # Voice lock is already held by this thread from the acquire above —
@@ -923,7 +1012,33 @@ class ContinuityExecutor:
             result["errors"].append(f"Plugin task missing handler or plugin_dir")
             return result
 
-        full_path = Path(plugin_dir) / handler_path
+        # Only a handler inside the directory of the plugin the task names, as
+        # the loader knows it: a task's fields are data, never a path to run.
+        try:
+            from core.plugin_loader import plugin_loader as _pl
+            known = (_pl._plugins.get(plugin_name) or {}).get("path")
+            root = Path(known).absolute() if known else None
+            full_path = (Path(plugin_dir) / handler_path).absolute()
+            inside = (root is not None and Path(plugin_dir).resolve() == root.resolve()
+                      and full_path.resolve().is_relative_to(root.resolve()))
+        except Exception:
+            inside = False
+        if not inside:
+            logger.warning(f"[Continuity] Plugin task '{task.get('name')}' refused: its handler is not "
+                           f"inside the '{plugin_name}' plugin's own folder")
+            result["errors"].append("Plugin task refused: its handler is not inside its plugin's folder")
+            return result
+        try:
+            _on = bool((_pl._plugins.get(plugin_name) or {}).get("loaded"))
+        except Exception:
+            _on = True
+        if not _on:
+            # A runtime task (a clock alarm) outlives its plugin being switched
+            # off; it waits until the plugin is back instead of running a
+            # disabled plugin's code (hunt 21).
+            logger.info(f"[Continuity] Plugin task '{task.get('name')}' skipped: '{plugin_name}' is off")
+            result["errors"].append(f"Skipped: the {plugin_name} plugin is off")
+            return result
         if not full_path.exists():
             result["errors"].append(f"Handler not found: {full_path}")
             return result
@@ -950,7 +1065,8 @@ class ContinuityExecutor:
             }
 
             output = run_func(event)
-            result["responses"].append({"output": str(output) if output else None})
+            if output:                      # none: a tick, not an event (the notification center logs no row)
+                result["responses"].append({"output": str(output)})
             result["success"] = True
             # The handler's one-line receipt used to live only in activity.json
             # (a count) and tasks.json (purged per boot) — three days of dev
@@ -975,6 +1091,46 @@ class ContinuityExecutor:
         result["completed_at"] = datetime.now().isoformat()
         return result
 
+    def _run_device_task(self, task: Dict[str, Any], progress_cb=None, response_cb=None) -> Dict[str, Any]:
+        """Run the task's one device action through the device engine as the
+        owner (core itself): a locked capability still runs, a `danger`
+        action never got past the scheduler's check. The device's answer is
+        the receipt; ok=False is a task error (toast + activity)."""
+        from core.devices import engine
+        da = task.get("device_action") or {}
+        result = {
+            "success": False,
+            "task_id": task.get("id"),
+            "task_name": task.get("name"),
+            "started_at": datetime.now().isoformat(),
+            "responses": [],
+            "errors": []
+        }
+        where = f"{da.get('device')} / {da.get('capability')} / {da.get('action')}"
+        try:
+            told, ok = engine.run(da.get("device"), da.get("capability"), da.get("action"),
+                                  da.get("value") or "", owner=True)
+            text = engine.text_of(told)
+        except Exception as e:
+            logger.error(f"[Continuity] Device task '{task.get('name')}' crashed: {e}", exc_info=True)
+            text, ok = f"{where} failed: {type(e).__name__}", False
+        if text:                            # responses are what was said; an empty answer is not one
+            result["responses"].append({"output": text})
+        result["success"] = bool(ok)
+        logger.info(f"[Continuity] Device task '{task.get('name')}' {where} -> "
+                    f"{'ok' if ok else 'FAILED'}: {text[:200] if text else '(no answer)'}")
+        if response_cb and text:
+            try: response_cb(text)
+            except Exception as _e: logger.error(f"[Continuity] Response callback failed: {_e}")
+        if not ok:
+            result["errors"].append(text or where)
+            publish(Events.CONTINUITY_TASK_ERROR, {"task": task.get("name", "Unknown"),
+                                                   "error": text or f"{where} failed"})
+        if progress_cb:
+            progress_cb(1, 1)
+        result["completed_at"] = datetime.now().isoformat()
+        return result
+
     def _resolve_persona(self, task: Dict[str, Any]) -> Dict[str, Any]:
         """If task has a persona, merge persona settings as defaults under task-level overrides."""
         persona_name = task.get("persona", "")
@@ -985,8 +1141,11 @@ class ContinuityExecutor:
             from core.personas import persona_manager
             persona = persona_manager.get(persona_name)
             if not persona:
-                logger.warning(f"[Continuity] Persona '{persona_name}' not found, skipping")
-                return task
+                # Running on bare task settings put a deleted persona's task
+                # on default scopes — the silent-default class the except
+                # below exists to stop (scout S3, hunt 2026-11-08).
+                raise LookupError(f"persona '{persona_name}' no longer exists — "
+                                  f"edit this task to pick another persona")
 
             ps = persona.get("settings", {})
             resolved = dict(task)
@@ -1001,10 +1160,10 @@ class ContinuityExecutor:
                 "voice": "voice",
                 "pitch": "pitch",
                 "speed": "speed",
-                "llm_primary": "provider",
-                "llm_model": "model",
                 "inject_datetime": "inject_datetime",
             }
+            # (llm_primary/llm_model are NOT in the map — the brain merges as
+            # a PAIR below, never field by field.)
             # Scope keys: persona key == task key (e.g. memory_scope → memory_scope)
             scope_keys = set(scope_setting_keys())
             for setting_key in scope_keys:
@@ -1030,6 +1189,22 @@ class ContinuityExecutor:
                 sentinels = _empty_sentinels_scope if task_key in scope_keys else _empty_sentinels
                 if task_val in sentinels:
                     resolved[task_key] = persona_val
+
+            # The brain is a PAIR (2026-10-07): provider and model merge
+            # together — a persona's model belongs to the persona's provider
+            # and must never ride onto the task's. The task defers (auto /
+            # none / blank) → the persona's whole pair; the task pins a
+            # provider → its own model stands, inheriting the persona's only
+            # when both name the same provider. A model beside auto drops.
+            from core.chat.llm_providers.resolve import normalize_pair
+            pp, pm = normalize_pair(ps.get("llm_primary"), ps.get("llm_model"))
+            tp, tm = normalize_pair(resolved.get("provider"), resolved.get("model"))
+            if tp in ("auto", "none"):
+                if pp != "auto":
+                    tp, tm = pp, pm
+            elif not tm and tp == pp:
+                tm = pm
+            resolved["provider"], resolved["model"] = tp, tm
 
             logger.info(f"[Continuity] Resolved persona '{persona_name}' into task settings")
             return resolved
@@ -1062,60 +1237,23 @@ class ContinuityExecutor:
         return validate_voice(voice)
 
     def _restore_voice(self, snapshot: Dict[str, Any]) -> None:
-        """Restore TTS voice/pitch/speed from snapshot. Each setter gets its own
-        try — a single failure can't short-circuit the others, and we log which
-        one failed rather than swallowing the whole restore. Scout chaos #1/#2/#14."""
-        if not snapshot:
-            return
-        tts = getattr(self.system, 'tts', None)
-        if not tts:
-            return
-        for field, setter_name in (("voice", "set_voice"), ("pitch", "set_pitch"), ("speed", "set_speed")):
-            val = snapshot.get(field)
-            if val is None:
-                continue
-            try:
-                setter = getattr(tts, setter_name)
-                if field == "voice":
-                    setter(self._validate_voice(val))
-                else:
-                    setter(val)
-            except Exception as e:
-                logger.warning(f"[Continuity] Failed to restore TTS {field}={val!r}: {e}")
-        logger.debug(f"[Continuity] Restored voice settings: {snapshot}")
+        """Nothing to restore: a task no longer retunes the shared TTS client
+        (hunt 21). It used to set the task's voice globally for the whole run
+        and put back a snapshot at the end - a chat switch meanwhile was
+        undone, and any reply born during the run spoke in the task's voice.
+        The task's voice now rides its own speech (_task_voice)."""
+        return None
 
     def _apply_voice(self, task: Dict[str, Any]) -> None:
-        """Apply voice/pitch/speed settings to TTS. Per-setter try so a
-        mid-apply failure doesn't silently leave TTS half-configured — we
-        RAISE on any failure so the caller (_run_foreground / _run_background)
-        can restore from snapshot and mark the task errored, rather than
-        continuing with a mixed voice that then persists across tasks.
-        Scout chaos #1/#2/#14 — 2026-04-21."""
-        tts = getattr(self.system, 'tts', None)
-        if not tts:
-            return
-        for field, setter_name in (("voice", "set_voice"), ("pitch", "set_pitch"), ("speed", "set_speed")):
-            val = task.get(field)
-            # "voice" uses truthy check (empty string = unset); numeric fields
-            # use is-not-None (0.0 is a legit speed-multiplier on some setups,
-            # although unusual).
-            if field == "voice":
-                if not val:
-                    continue
-            else:
-                if val is None:
-                    continue
-            try:
-                setter = getattr(tts, setter_name)
-                if field == "voice":
-                    setter(self._validate_voice(val))
-                else:
-                    setter(val)
-            except Exception as e:
-                # Re-raise so the caller rolls back to snapshot. Logging here
-                # identifies WHICH setter failed — restore path will log its
-                # own recovery attempt.
-                logger.error(f"[Continuity] TTS apply failed at {field}={val!r}: {e}")
-                raise
+        """Validate the task's voice up front (a bad one fails the task early,
+        as before); nothing global is set. See _restore_voice."""
+        self._task_voice(task)
+
+    def _task_voice(self, task: Dict[str, Any]) -> Dict[str, Any]:
+        """{voice, speed, pitch} the task speaks with; a field it doesn't set is
+        None (the client's own, the operator's chat's)."""
+        voice = task.get("voice") or None
+        return {"voice": self._validate_voice(voice) if voice else None,
+                "speed": task.get("speed"), "pitch": task.get("pitch")}
 
     # _apply_task_settings removed — ExecutionContext handles all isolation now

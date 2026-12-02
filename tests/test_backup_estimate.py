@@ -20,6 +20,16 @@ def test_cache_floor_models_always_excluded():
     assert not _is_excluded("memory/library.db", [])
 
 
+def test_cache_floor_game_library_always_excluded():
+    """Uploaded game files (WADs, ROMs) are re-uploadable; saves ride the chat db."""
+    assert _cache_excluded("game-room/library")
+    assert _cache_excluded("game-room/library/abc123.wad")
+    assert _is_excluded("game-room/library/abc123.wad", [])
+    assert not _cache_excluded("game-room/library-notes.txt")
+    assert not _cache_excluded("game-room/settings.json")
+    assert not _is_excluded("history/sapphire_history.db", [])
+
+
 def test_privacy_floor_always_excluded():
     assert _privacy_excluded("plugin_state/foo.bad-123")
     assert _privacy_excluded("x.tmp")
@@ -27,6 +37,8 @@ def test_privacy_floor_always_excluded():
     assert _privacy_excluded("plugins/discord_mcp_key.json")
     assert _privacy_excluded("mcp_client.json")
     assert _privacy_excluded("sapphire-health.token")
+    assert _privacy_excluded("browser/sapphire/Default/Cookies")      # the browser plugin's live sessions
+    assert not _privacy_excluded("browsers.json")
     assert not _privacy_excluded("history/sapphire_history.db")
 
 
@@ -143,3 +155,36 @@ def test_backup_filter_skips_symlinks():
     reg = tarfile.TarInfo("user/history/chat.db")
     reg.type = tarfile.REGTYPE
     assert _backup_filter(reg) is not None
+
+
+def test_db_walks_skip_the_privacy_floor(tmp_path, monkeypatch):
+    # Chromium's own .db files under user/browser are open in Chromium: no
+    # checkpoint, snapshot or VACUUM may touch them (privacy scout 2026-10-27)
+    user = tmp_path / "user"
+    (user / "history").mkdir(parents=True)
+    (user / "browser" / "sapphire" / "Default").mkdir(parents=True)
+    (user / "history" / "chat.db").write_bytes(b"")
+    (user / "browser" / "sapphire" / "Default" / "heavy_ad_intervention_opt_out.db").write_bytes(b"")
+    monkeypatch.setattr(backup_manager, "user_dir", user)
+    assert [p.name for p in backup_manager._user_dbs()] == ["chat.db"]
+
+
+def test_comfyui_media_is_out_unless_its_plugin_says_in(monkeypatch):
+    """What ComfyUI made is left out of every backup (one clip can outweigh the rest of
+    user/); the plugin's own switch brings it back. Its workflows are always in."""
+    from core.plugin_loader import plugin_loader
+    said = {}
+    monkeypatch.setattr(plugin_loader, 'get_plugin_settings', lambda name: dict(said) if name == 'comfyui' else {})
+    assert _is_excluded("comfyui/outputs", [])
+    assert _is_excluded("comfyui/outputs/wave-20261124-101010-ab12cd34.mp4", [])
+    assert not _is_excluded("comfyui/workflows/wave.json", [])
+    assert not _is_excluded("comfyui/outputs-old/x.mp4", [])        # no false prefix match
+    said['backup_outputs'] = True
+    assert not _is_excluded("comfyui/outputs/wave-20261124-101010-ab12cd34.mp4", [])
+    assert _is_excluded("comfyui/outputs/x.mp4", ["comfyui"])       # the person's own pattern still decides
+
+    def boom(name):
+        raise OSError('settings unreadable')
+    monkeypatch.setattr(plugin_loader, 'get_plugin_settings', boom)
+    assert _is_excluded("comfyui/outputs/x.mp4", [])                # cannot tell: as shipped, out
+    assert not _is_excluded("memory/library.db", [])                # and nothing else is touched

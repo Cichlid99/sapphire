@@ -17,6 +17,7 @@ import pytest
 
 from core.tts.providers.base import BaseTTSProvider
 from core.tts.stream_pump import StreamingTTSPump
+from core.paths import SYSTEM_PLUGINS_DIR
 
 
 def _system_with(provider, voice="af_heart", speed=1.0):
@@ -63,7 +64,7 @@ def test_elevenlabs_does_not_support_streaming():
     import importlib.util
     spec = importlib.util.spec_from_file_location(
         "elevenlabs_provider",
-        "plugins/elevenlabs/provider.py",
+        str(SYSTEM_PLUGINS_DIR / "elevenlabs" / "provider.py"),
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -74,7 +75,7 @@ def test_gtts_does_not_support_streaming():
     import importlib.util
     spec = importlib.util.spec_from_file_location(
         "gtts_provider",
-        "plugins/gtts/provider.py",
+        str(SYSTEM_PLUGINS_DIR / "gtts" / "provider.py"),
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -97,42 +98,45 @@ class _LegacyOnly:
     def generate(self, text, voice, speed): return b"x"
 
 
-def test_pump_inert_for_legacy_provider_no_hooks_fire(streaming_on, fresh_hooks):
-    """A plugin listening to tts_stream_start must NOT see a ghost event
-    when the active provider can't stream. Otherwise a captioning banner
-    would show ghost captions for non-streaming providers."""
+def test_legacy_provider_is_voiced_whole_and_every_hook_fires(streaming_on, fresh_hooks):
+    """An engine that can't stream is held and voiced at the flush by the same
+    pump (2026-11-10): the hooks an avatar or a captions plugin listens to fire
+    for it too, in order, with real audio behind them (no ghost events)."""
     seen = []
     fresh_hooks.register("tts_stream_start", lambda ev: seen.append("start"), plugin_name="t")
     fresh_hooks.register("tts_chunk_text",   lambda ev: seen.append("text"),  plugin_name="t")
     fresh_hooks.register("tts_chunk_audio",  lambda ev: seen.append("audio"), plugin_name="t")
     fresh_hooks.register("tts_stream_end",   lambda ev: seen.append("end"),   plugin_name="t")
     pump = StreamingTTSPump(system=_system_with(_LegacyOnly()))
-    assert pump.enabled is False
+    assert pump.enabled is True
     pump.push("Hello there. ")
     pump.push("More.")
+    assert seen == ["start"]                     # nothing made while the LLM writes
     out = list(pump.flush_and_close())
-    assert out == []
-    assert seen == []  # zero hook fires
+    assert [e["type"] for e in out] == ["tts_chunk", "tts_stream_end"]
+    assert seen == ["start", "text", "audio", "end"]
 
 
 # ---------------------------------------------------------------------------
 # 3. Setting disabled — no events, no hook fires (even with capable provider)
 # ---------------------------------------------------------------------------
 
-def test_pump_inert_when_setting_off_even_with_capable_provider(monkeypatch, fresh_hooks):
+def test_setting_off_voices_the_reply_whole_through_the_same_hooks(monkeypatch, fresh_hooks):
     import config
     monkeypatch.setattr(config, "TTS_ENABLED", True, raising=False)
     monkeypatch.setattr(config, "TTS_STREAMING_ENABLED", False, raising=False)
     seen = []
     fresh_hooks.register("tts_stream_start", lambda ev: seen.append("start"), plugin_name="t")
     fresh_hooks.register("tts_chunk_text",   lambda ev: seen.append("text"),  plugin_name="t")
+    fresh_hooks.register("tts_chunk_audio",  lambda ev: seen.append("audio"), plugin_name="t")
     pump = StreamingTTSPump(system=_system_with(_StreamCapable()))
-    assert pump.enabled is False
+    assert pump.enabled is True
     pump.push("Hello there. ")
     pump.push("More.")
+    assert seen == ["start"]
     out = list(pump.flush_and_close())
-    assert out == []
-    assert seen == []
+    assert [e["type"] for e in out] == ["tts_chunk", "tts_stream_end"]
+    assert seen == ["start", "text", "audio"]
 
 
 def test_pump_inert_when_tts_globally_off(monkeypatch, fresh_hooks):
@@ -165,9 +169,8 @@ def test_captioning_plugin_handlers_load_cleanly():
     off (default state). Its handlers are no-ops at registration time —
     only fire when the pump runs."""
     from pathlib import Path
-    handler_file = Path("plugins/captioning/hooks/captions.py")
-    if not handler_file.exists():
-        pytest.skip("captioning plugin not installed in this checkout")
+    handler_file = SYSTEM_PLUGINS_DIR / "captioning" / "hooks" / "captions.py"
+    assert handler_file.exists(), f"captioning ships with Sapphire; missing at {handler_file}"
     source = handler_file.read_text(encoding="utf-8")
     namespace = {"__name__": "captioning_hooks"}
     exec(compile(source, str(handler_file), "exec"), namespace)

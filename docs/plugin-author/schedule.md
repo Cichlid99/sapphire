@@ -62,6 +62,10 @@ def run(event):
 
 The handler file must export a `run(event)` function. The return value is optional — if provided, it's logged to the schedule activity feed.
 
+Three rules of that file: it is run fresh on every fire, in an empty namespace, so **module-level variables do not survive between runs** (keep state in `plugin_state`) and relative imports do not work; it must sit inside your plugin's folder; and it is skipped while the plugin is off.
+
+A task made at runtime (an alarm the user asked for) is created with `scheduler.create_task({..., "source": "plugin:<name>", "handler": ..., "plugin_dir": ..., "runtime": True, "delete_after_run": True}, trusted=True)`: unlike a manifest task it is stored, so it survives a restart. The clock plugin's alarms work this way.
+
 ### Event Fields
 
 | Key | Type | Description |
@@ -89,17 +93,21 @@ def run(event):
 
 ### Sending a Message via LLM
 
-Scheduled tasks can trigger the AI to speak or respond:
+Scheduled tasks can trigger the AI to speak or respond. Put the request in the chat's inbox: it waits its turn if she is mid-reply, and its header line tells her the user did not type it. Never call `system.llm_chat.chat()` for this (a full turn that reads as the user's own words and can collide with a reply in progress):
 
 ```python
+from core.chat import inbox
+
 def run(event):
     system = event["system"]
-    if system and system.llm_chat:
-        response = system.llm_chat.chat("Give me a morning briefing")
-        if system.tts:
-            system.tts.speak(response)
-    return "Briefing delivered"
+    chat = system.llm_chat.get_active_chat()        # or a chat name from your settings
+    inbox.tell(chat, "Give me a morning briefing.", source='my-plugin',
+               header_line=inbox.header('My plugin', 'schedule', 'morning briefing'),
+               speak='speakers')                    # None for text only
+    return "Briefing asked for"
 ```
+
+`inbox.tell` returns at once; her answer lands in the chat as a turn of its own. See [Starting a turn yourself](tools.md#starting-a-turn-yourself).
 
 ---
 
@@ -112,6 +120,23 @@ Schedule handlers use `def run(event)`. **Hook handlers do NOT** — they use th
 | Schedule handler | `def run(event)` |
 | Hook handler | `def pre_chat(event)`, `def prompt_inject(event)`, etc. |
 | Hook fallback | `def handle(event)` |
+
+---
+
+## How long it's been quiet: `core.idle`
+
+One clock for "how long since anyone talked", the same one her idle line and the context budgeter read:
+
+```python
+from core import idle
+idle.minutes('default')               # minutes since the last message in that chat (anyone's), or None
+idle.minutes('default', person=True)  # since the person last wrote there
+idle.minutes()                        # since the last message in ANY chat (app-wide)
+idle.minutes(person=True)             # since the person last wrote anywhere: never moves backwards
+idle.since(chat, person=False)        # the same as an epoch time
+```
+
+It survives restarts (a chat's first ask reads its stored rows' timestamps). A sealed (vaulted) chat answers `None`. Use it in a scheduled handler to act only when things are quiet, instead of keeping your own timer.
 
 ---
 
@@ -128,5 +153,6 @@ PLUGIN SCHEDULED TASKS:
 - Tasks appear under Triggers (Scheduled); removed when the plugin unloads (disable/uninstall/hot-reload). Plugin tasks are re-registered from the manifest+settings on every boot — Triggers-UI edits to them do NOT persist; settings-linked fields are the durable knobs, and the loader re-syncs the live task on every plugin settings save.
 - Handler contract: the file must export `def run(event)`. event = {"system": VoiceChatSystem, "config": config module, "task": task dict, "plugin_state": PluginState}. Optional return value is logged to the schedule activity feed.
 - PluginState: `state.get(key, default)` / `state.save(key, value)` — persistent per-plugin key-value store.
+- Idle clock: `from core import idle`; `idle.minutes(chat=None, person=False)` → minutes since the last message (None = no chat known; chat=None = any chat); `idle.since(...)` epoch. Stamped by history as rows land, seeded from stored timestamps after a restart, None for sealed chats.
 - Naming rule: `run(event)` is ONLY for schedule handlers. Hook handlers use the hook-point name (`def pre_chat(event)`, `def prompt_inject(event)`, ...) or `def handle(event)` as fallback — a hook handler named `run` silently fails to register.
 - Webhook tasks are user-created in Triggers (Webhooks), not manifest-declared: HTTP hits `/api/events/webhook/{path}` with the auto-generated secret in the `x-webhook-secret` header. Full docs: docs/DAEMONS-WEBHOOKS.md.

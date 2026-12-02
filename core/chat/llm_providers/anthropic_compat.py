@@ -21,7 +21,7 @@ import time
 import uuid
 from typing import Dict, Any, List, Optional, Generator
 
-from .base import BaseProvider, LLMResponse, ToolCall, retry_on_rate_limit
+from .base import BaseProvider, LLMResponse, ToolCall, retry_on_rate_limit, probe_failed
 
 logger = logging.getLogger(__name__)
 
@@ -89,12 +89,13 @@ class AnthropicCompatProvider(BaseProvider):
                 model=self.model,
                 max_tokens=1,
                 messages=[{"role": "user", "content": "hi"}],
-                timeout=self.health_check_timeout
+                timeout=self.health_check_timeout,
+                **self._hdr_kwargs()
             )
             return True
         except Exception as e:
             logger.debug(f"Anthropic-compat health check failed: {e}")
-            return False
+            return probe_failed(self, e)
 
     def test_connection(self) -> dict:
         """Test with an actual API call."""
@@ -103,7 +104,8 @@ class AnthropicCompatProvider(BaseProvider):
                 model=self.model,
                 max_tokens=1024,
                 messages=[{"role": "user", "content": "Say hello in exactly 5 words."}],
-                timeout=self.health_check_timeout
+                timeout=self.health_check_timeout,
+                **self._hdr_kwargs()
             )
             # Skip thinking blocks — reasoning models (e.g. MiniMax M3) return a
             # ThinkingBlock first, which has no `.text`. Grab the first text block.
@@ -255,7 +257,17 @@ class AnthropicCompatProvider(BaseProvider):
         if api_messages and api_messages[0].get("role") == "assistant":
             api_messages.insert(0, {"role": "user", "content": "[conversation started]"})
 
-        return system_prompt, api_messages
+        # Two user rows side by side (a failed turn's error row is never
+        # replayed, so the retry's line follows the failed one) are one turn:
+        # Anthropic itself merges them, MiniMax / Z.AI-style hosts 400 (hunt 20).
+        merged = []
+        for m in api_messages:
+            if merged and m["role"] == "user" and merged[-1]["role"] == "user":
+                as_blocks = lambda c: c if isinstance(c, list) else [{"type": "text", "text": c}]
+                merged[-1] = {"role": "user", "content": as_blocks(merged[-1]["content"]) + as_blocks(m["content"])}
+            else:
+                merged.append(m)
+        return system_prompt, merged
 
     def _convert_tools(self, tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Convert OpenAI tool format to Anthropic format."""
@@ -295,7 +307,7 @@ class AnthropicCompatProvider(BaseProvider):
         request_kwargs = {
             "model": params.get('model') or self.model,
             "messages": api_messages,
-            "max_tokens": params.get("max_tokens") or 4096,  # null-safe: blanked Max Tok persists JSON null (2026-09-20)
+            "max_tokens": params.get("max_tokens") or 8192,  # null-safe: blanked Max Tok persists JSON null (2026-09-20)
         }
 
         if system_prompt:
@@ -320,6 +332,7 @@ class AnthropicCompatProvider(BaseProvider):
         if tools:
             request_kwargs["tools"] = self._convert_tools(tools)
 
+        request_kwargs.update(self._hdr_kwargs())   # extra_headers ({session}/{version}), if configured
         response = retry_on_rate_limit(self._client.messages.create, **request_kwargs)
         return self._parse_response(response)
 
@@ -338,7 +351,7 @@ class AnthropicCompatProvider(BaseProvider):
         request_kwargs = {
             "model": params.get('model') or self.model,
             "messages": api_messages,
-            "max_tokens": params.get("max_tokens") or 4096,  # null-safe: blanked Max Tok persists JSON null (2026-09-20)
+            "max_tokens": params.get("max_tokens") or 8192,  # null-safe: blanked Max Tok persists JSON null (2026-09-20)
         }
 
         if system_prompt:
@@ -374,6 +387,8 @@ class AnthropicCompatProvider(BaseProvider):
         usage = None
         in_thinking_block = False
         first_chunk_time = None
+
+        request_kwargs.update(self._hdr_kwargs())   # extra_headers ({session}/{version}), if configured
 
         def _create_stream():
             return self._client.messages.stream(**request_kwargs)
@@ -440,10 +455,15 @@ class AnthropicCompatProvider(BaseProvider):
                     if hasattr(event, 'delta') and hasattr(event.delta, 'stop_reason'):
                         finish_reason = event.delta.stop_reason
                     if hasattr(event, 'usage'):
+                        # The SDK types input_tokens Optional (None, not
+                        # absent): a gateway that sends only output_tokens
+                        # made None + int kill every turn at its end (hunt 19).
+                        _in = getattr(event.usage, 'input_tokens', None) or (usage or {}).get('prompt_tokens', 0) or 0
+                        _out = getattr(event.usage, 'output_tokens', None) or 0
                         usage = {
-                            "prompt_tokens": getattr(event.usage, 'input_tokens', 0),
-                            "completion_tokens": getattr(event.usage, 'output_tokens', 0),
-                            "total_tokens": getattr(event.usage, 'input_tokens', 0) + getattr(event.usage, 'output_tokens', 0)
+                            "prompt_tokens": _in,
+                            "completion_tokens": _out,
+                            "total_tokens": _in + _out
                         }
 
             # Try to capture thinking blocks with signatures from final message
@@ -534,7 +554,8 @@ class AnthropicCompatProvider(BaseProvider):
             }
 
         if thinking_text:
-            final_content = f"<think>{thinking_text}</think>\n\n{content_text}"
+            from core import think as _think
+            final_content = _think.wrap(thinking_text, content_text)
         else:
             final_content = content_text
 

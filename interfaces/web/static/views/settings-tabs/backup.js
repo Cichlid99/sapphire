@@ -1,15 +1,18 @@
 // settings-tabs/backup.js - Backup management
 import * as ui from '../../ui.js';
+import { showDangerConfirm } from '../../shared/danger-confirm.js';
+import { responseError, errorText } from '../../shared/fetch.js';
 
 let backups = { daily: [], weekly: [], monthly: [], manual: [], update: [] };
 let expanded = {};
+let sendPoll = null;
 
 export default {
     id: 'backup',
     name: 'Backup',
     icon: '\uD83D\uDCBE',
     description: 'Automatic and manual backups of user data',
-    keys: ['BACKUPS_ENABLED', 'BACKUPS_HOUR', 'BACKUPS_KEEP_DAILY', 'BACKUPS_KEEP_WEEKLY', 'BACKUPS_KEEP_MONTHLY', 'BACKUPS_KEEP_MANUAL', 'BACKUPS_MAX_SIZE_WARN_MB'],
+    keys: ['BACKUPS_ENABLED', 'BACKUPS_HOUR', 'BACKUPS_KEEP_DAILY', 'BACKUPS_KEEP_WEEKLY', 'BACKUPS_KEEP_MONTHLY', 'BACKUPS_KEEP_MANUAL', 'BACKUPS_MAX_SIZE_WARN_MB', 'BACKUPS_DIR'],
 
     render(ctx) {
         return `
@@ -17,9 +20,31 @@ export default {
             <div id="backup-health"></div>
             ${ctx.renderFields(this.keys)}
 
+            <div class="backup-section-divider" style="margin-top:12px">
+                <h4 style="margin:0 0 6px;font-size:var(--font-sm)">Encryption</h4>
+                <div style="font-size:var(--font-xs);color:var(--text-muted);margin-bottom:8px;line-height:1.6">
+                    One password seals everything that leaves this machine. <strong>Write it down</strong> &mdash; nothing else opens a sealed backup.
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                    <span id="backup-pw-state" style="font-size:var(--font-xs);font-weight:600;padding:4px 9px;border-radius:999px;white-space:nowrap;background:var(--bg-tertiary);color:var(--text-muted)">&hellip;</span>
+                    <input type="password" id="backup-pw" autocomplete="new-password" placeholder="Set the backup password…"
+                        style="flex:1;min-width:200px;padding:8px 10px;background:var(--bg-tertiary);border:1px solid var(--border);border-radius:6px;color:var(--text-bright);box-sizing:border-box">
+                    <button class="btn-sm" id="backup-pw-save">Save</button>
+                    <span id="backup-pw-msg" style="font-size:var(--font-xs);color:var(--text-secondary)"></span>
+                </div>
+                <label style="display:flex;gap:8px;align-items:center;margin-top:10px;font-size:var(--font-sm);cursor:pointer">
+                    <input type="checkbox" id="backup-encrypt">
+                    <span>Encrypt local backups too <span style="color:var(--text-muted);font-size:var(--font-xs)">(off by default &mdash; they sit beside the live data; lose the password, lose them)</span></span>
+                </label>
+            </div>
+
             <div class="backup-hero">
                 <button class="backup-now-btn" id="backup-now">Backup Now</button>
-                <div class="backup-stats" id="backup-stats"></div>
+                <button class="backup-now-btn backup-send-btn" id="backup-send" disabled title="Sends the newest backup, sealed, to every device that holds backups">Send to devices</button>
+                <div>
+                    <div class="backup-stats" id="backup-stats"></div>
+                    <div class="backup-stats" id="backup-devices"></div>
+                </div>
             </div>
 
             <div class="backup-info" style="margin:16px 0;padding:12px 16px;background:var(--bg-secondary);border-radius:8px;font-size:var(--font-sm);line-height:1.6">
@@ -76,6 +101,61 @@ export default {
         await this.loadBackups(el);
         await this.loadRestoreResult(el);
 
+        // Encryption: THE backup password (moved here from Remembrance
+        // 2026-10-06) + the local-encrypt switch behind the I-UNDERSTAND gate.
+        const pwInput = el.querySelector('#backup-pw');
+        const pwMsg = el.querySelector('#backup-pw-msg');
+        el.querySelector('#backup-pw-save')?.addEventListener('click', async () => {
+            const pw = pwInput.value;
+            if (!pw) { pwMsg.textContent = 'Enter a password first'; return; }
+            try {
+                const r = await fetch('/api/backup/password', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf() },
+                    body: JSON.stringify({ password: pw })
+                });
+                if (!r.ok) throw await responseError(r);
+                pwInput.value = '';
+                pwMsg.textContent = '\u2713 saved \u2014 write it down!';
+                await this.loadHealth(el);
+            } catch (e) { pwMsg.textContent = '\u2717 ' + e.message; }
+        });
+        const encBox = el.querySelector('#backup-encrypt');
+        if (encBox) {
+            encBox.checked = !!ctx.getValue('BACKUPS_ENCRYPT_LOCAL');
+            encBox.addEventListener('change', async () => {
+                const enabling = encBox.checked;
+                if (enabling) {
+                    const ok = await showDangerConfirm({
+                        title: 'Encrypt local backups',
+                        warnings: [
+                            'Every new local backup is sealed with your backup password; the plain .tar.gz is not kept',
+                            'Lose the password and those backups cannot be opened by anyone, ever',
+                            'If no password is set, NO backup is made until you set one (never a plain one instead)',
+                            'Backups already in the folder stay as they are',
+                        ],
+                        detail: 'Backups that leave this machine are always encrypted, whatever you choose here.',
+                        buttonLabel: 'Encrypt local backups',
+                    });
+                    if (!ok) { encBox.checked = false; return; }
+                }
+                try {
+                    const r = await fetch('/api/settings/batch', {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf() },
+                        body: JSON.stringify({ settings: { BACKUPS_ENCRYPT_LOCAL: enabling } })
+                    });
+                    if (!r.ok) throw await responseError(r);
+                    ctx.commit('BACKUPS_ENCRYPT_LOCAL', enabling);
+                    ui.showToast(enabling ? 'Local backups will be encrypted' : 'Local backups stay plain', 'success');
+                    await this.loadHealth(el);
+                } catch (e) {
+                    encBox.checked = !enabling;
+                    ui.showToast(`Could not save: ${e.message}`, 'error');
+                }
+            });
+        }
+
         // Exclude patterns — prefill from saved, AUTO-SAVE on blur + debounced
         // typing (no Save Changes needed; backups read it live).
         const exTa = el.querySelector('#backup-excludes');
@@ -98,7 +178,7 @@ export default {
                         },
                         body: JSON.stringify({ settings: { BACKUPS_EXCLUDE_PATTERNS: lines } })
                     });
-                    if (!r.ok) throw new Error(`HTTP ${r.status}`);   // never commit an unconfirmed write
+                    if (!r.ok) throw await responseError(r);   // never commit an unconfirmed write
                     ctx.commit('BACKUPS_EXCLUDE_PATTERNS', lines);
                 } catch (_) { lastSaved = null; }  // allow retry on failure
             };
@@ -184,10 +264,45 @@ export default {
                     ui.showToast(`Backup created: ${data.filename}`, 'success');
                     await this.loadBackups(el);
                 } else {
-                    ui.showToast('Backup failed', 'error');
+                    ui.showToast(`Backup not made. ${await errorText(res)}`, 'error');
                 }
-            } catch (e) { ui.showToast('Backup failed', 'error'); }
+            } catch (e) { ui.showToast(`Backup not made. ${e.message}`, 'error'); }
             finally { btn.disabled = false; btn.textContent = 'Backup Now'; }
+        });
+
+        // Send to devices (2026-10-06): the nightly ship, on demand. Answers
+        // at once; the health door says when it lands, so poll until it does.
+        el.querySelector('#backup-send')?.addEventListener('click', async () => {
+            const btn = el.querySelector('#backup-send');
+            btn.disabled = true;
+            const since = Date.now() / 1000;
+            let res, data = {};
+            try {
+                res = await fetch('/api/backup/send', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf() },
+                    body: JSON.stringify({})
+                });
+                try { data = await res.json(); } catch {}
+            } catch { ui.showToast('Send failed', 'error'); btn.disabled = false; return; }
+            if (!res.ok) { ui.showToast(data.detail || 'Send failed', 'error'); btn.disabled = false; return; }
+            ui.showToast(`Sending ${data.filename} to ${(data.targets || []).join(', ')}…`, 'info', 6000);
+            const started = Date.now();
+            clearInterval(sendPoll);
+            sendPoll = setInterval(async () => {
+                const h = await this.loadHealth(el);
+                const d = h?.devices;
+                if (!d || d.shipping) {
+                    if (Date.now() - started > 35 * 60 * 1000) clearInterval(sendPoll);
+                    return;
+                }
+                clearInterval(sendPoll);
+                const ls = d.last_ship;
+                if (!ls || ls.ts < since) return;
+                if (ls.error) { ui.showToast(`Not sent: ${ls.error}`, 'error', 12000); return; }
+                for (const r of ls.results || [])
+                    ui.showToast(`${r.target}: ${r.msg}`, r.ok ? 'success' : 'error', r.ok ? 6000 : 12000);
+            }, 5000);
         });
     },
 
@@ -210,19 +325,59 @@ export default {
         if (!box) return;
         let h = null;
         try { h = await (await fetch('/api/backup/health')).json(); } catch {}
-        if (!h) { box.innerHTML = ''; return; }
+        if (!h) { box.innerHTML = ''; return null; }
+        this.renderDevices(el, h.devices);
         const bad = [];
         if (h.halted) bad.push(`<strong>Backups HALTED</strong> — corruption sentinel(s): <code>${(h.sentinels || []).map(esc).join(', ')}</code>. Fix the affected DB, then delete the flag file(s) in <code>user/health/</code> to resume.`);
         if (h.enabled && h.scheduler_alive === false) bad.push('<strong>Backup scheduler thread is not running</strong> — scheduled backups will not fire until restart.');
         if (h.last_scheduled_result && /FAILED/.test(h.last_scheduled_result)) bad.push(`Last scheduled run: <code>${esc(h.last_scheduled_result)}</code>`);
         if (h.enabled && h.newest && h.newest.age_hours != null && h.newest.age_hours > 48) bad.push(`Newest backup is <strong>${Math.round(h.newest.age_hours / 24)} day(s) old</strong>.`);
         if (!h.newest && h.enabled) bad.push('<strong>No backups exist yet.</strong>');
+        if (h.backup_dir_error) bad.push(`<strong>Backup folder:</strong> ${esc(h.backup_dir_error)}`);
+        if (h.encrypt && h.password_status !== 'ok') bad.push(`<strong>Encryption is on but the backup password is ${h.password_status === 'missing' ? 'not set' : 'unreadable'}</strong> \u2014 no backups are being made. ${h.password_status === 'missing' ? 'Set one' : 'Re-enter it'} in the Encryption box below.`);
+        const pwState = el.querySelector('#backup-pw-state');
+        const pwInput = el.querySelector('#backup-pw');
+        const pwOk = h.password_status === 'ok';
+        if (pwInput) pwInput.placeholder = pwOk ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022  type a new one to change it' : 'Set the backup password\u2026';
+        if (pwState) {
+            pwState.textContent = pwOk ? '\u2713 Password set' : (h.password_status === 'missing' ? '\u2717 No password' : '\u26A0 Password unreadable');
+            pwState.style.background = pwOk ? 'rgba(108,204,108,0.15)' : 'rgba(224,108,108,0.15)';
+            pwState.style.color = pwOk ? 'var(--success,#6ecc6e)' : 'var(--danger,#e06c6c)';
+            pwState.title = pwOk ? 'Stored scrambled in ~/.config/sapphire, never inside a backup'
+                : (h.password_status === 'missing' ? 'Devices and the offsite vault receive nothing until one is set' : 'The saved password cannot be read on this machine. Re-enter it.');
+        }
+        const folder = h.backup_dir ? ` \u00b7 folder: <code>${esc(h.backup_dir)}</code>` : '';
         if (!bad.length) {
             const age = h.newest && h.newest.age_hours != null ? `${h.newest.age_hours}h ago` : 'n/a';
-            box.innerHTML = `<div style="margin-bottom:12px;padding:8px 12px;border-radius:8px;font-size:var(--font-sm);background:rgba(108,204,108,0.10);border:1px solid rgba(108,204,108,0.4)">&#10003; Backups healthy — newest: ${esc(age)}${h.scheduler_alive ? ' · scheduler running' : ''}</div>`;
-            return;
+            box.innerHTML = `<div style="margin-bottom:12px;padding:8px 12px;border-radius:8px;font-size:var(--font-sm);background:rgba(108,204,108,0.10);border:1px solid rgba(108,204,108,0.4)">&#10003; Backups healthy — newest: ${esc(age)}${h.scheduler_alive ? ' · scheduler running' : ''}${h.encrypt ? ' · encrypted' : ''}${folder}</div>`;
+            return h;
         }
         box.innerHTML = `<div style="margin-bottom:12px;padding:10px 12px;border-radius:8px;font-size:var(--font-sm);line-height:1.6;background:rgba(224,108,108,0.12);border:1px solid var(--danger,#e06c6c)">${bad.map(b => `<div>&#9888; ${b}</div>`).join('')}</div>`;
+        return h;
+    },
+
+    renderDevices(el, d) {
+        // Who holds backups, what is in flight, how the last send went.
+        const line = el.querySelector('#backup-devices');
+        const btn = el.querySelector('#backup-send');
+        if (!line || !btn) return;
+        const targets = d?.targets || [];
+        if (!targets.length) {
+            line.textContent = 'No device holds backups yet (a satellite with a card, or a computer with a backup folder, in Settings > Devices).';
+            btn.disabled = true;
+            return;
+        }
+        let text = `Devices: ${targets.join(' · ')}`;
+        if (d.shipping) text += ` — sending ${d.shipping}…`;
+        else if (d.last_ship) {
+            const ago = Math.round((Date.now() / 1000 - d.last_ship.ts) / 60);
+            const when = ago < 60 ? `${ago} min ago` : `${Math.round(ago / 60)} h ago`;
+            const verdict = d.last_ship.error ? `✗ ${d.last_ship.error}`
+                : (d.last_ship.results || []).map(r => `${r.ok ? '✓' : '✗'} ${r.target}`).join(' ');
+            text += ` — last sent ${when}: ${verdict}`;
+        }
+        line.textContent = text;
+        btn.disabled = !!d.shipping;
     },
 
     async loadRestoreResult(el) {
@@ -310,10 +465,13 @@ export default {
                 const filename = btn.dataset.filename;
                 if (!confirm(`Delete ${filename}?`)) return;
                 try {
-                    const res = await fetch(`/api/backup/delete/${encodeURIComponent(filename)}`, { method: 'DELETE' });
+                    const res = await fetch(`/api/backup/delete/${encodeURIComponent(filename)}`,
+                        { method: 'DELETE', headers: { 'X-CSRF-Token': csrf() } });
                     if (res.ok) {
                         ui.showToast('Deleted', 'success');
                         await this.loadBackups(el);
+                    } else {
+                        ui.showToast(`Couldn't delete ${filename}. Another program may have it open.`, 'error');
                     }
                 } catch { ui.showToast('Delete failed', 'error'); }
             });

@@ -13,41 +13,16 @@ import numpy as np
 import re
 import threading
 import tempfile
+import traceback
 import psutil
-# Quiet-egress (negspace E4, 2026-08-31): kokoro fetches config/model/voice
-# files via hf_hub, which pings huggingface.co on EVERY load even when the
-# cache is fully warm. Arm HF offline mode BEFORE the kokoro import (hf_hub
-# reads the env at import time) — but only when the model cache already
-# exists, so first-run downloads still work. Telemetry off unconditionally.
-# A voice missing from the cache lifts offline at synth time (_synth) and
-# retries online; init failures retry the same way below.
-_hf_home = os.environ.get('HF_HOME') or os.path.join(
-    os.path.expanduser('~'), '.cache', 'huggingface')
-_kokoro_snaps = os.path.join(_hf_home, 'hub', 'models--hexgrad--Kokoro-82M',
-                             'snapshots')
-try:
-    _kokoro_cached = os.path.isdir(_kokoro_snaps) and bool(os.listdir(_kokoro_snaps))
-except OSError:
-    _kokoro_cached = False
-if _kokoro_cached:
-    os.environ.setdefault('HF_HUB_OFFLINE', '1')
-os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')
 
-
-def _hf_go_online():
-    """Lift HF offline mode for the rest of this process (a restart
-    re-arms). hf_hub modules may bind the flag as a module global at
-    import, so flip env AND every huggingface_hub module attr."""
-    os.environ['HF_HUB_OFFLINE'] = '0'
-    for _name, _mod in list(sys.modules.items()):
-        if _name.startswith('huggingface_hub') and hasattr(_mod, 'HF_HUB_OFFLINE'):
-            try:
-                _mod.HF_HUB_OFFLINE = False
-            except Exception:
-                pass
-
-
-from kokoro import KPipeline
+# Her words never reach a log. Ours goes to stderr; stdout belongs to the
+# libraries, and misaki prints a word it can't read (en.py 'TODO:NUM'), so
+# stdout goes nowhere. kokoro's own loguru logger is off (kokoro/__init__).
+sys.stdout = open(os.devnull, 'w', encoding='utf-8')  # cp1252 on Windows raised mid-G2P
+os.environ.setdefault('HF_HUB_DISABLE_TELEMETRY', '1')  # pure phone-home UA
+from huggingface_hub import hf_hub_download, try_to_load_from_cache
+from kokoro import KModel, KPipeline
 
 # Dump Python traceback on SIGSEGV/SIGFPE/SIGABRT to stderr
 faulthandler.enable()
@@ -73,8 +48,11 @@ try:
     logger.info(f"Loaded TTS server config: {HOST}:{PORT}")
 except Exception as e:
     logger.warning(f"Could not load config, using defaults: {e}")
-    HOST = '0.0.0.0'
+    HOST = '127.0.0.1'
     PORT = 5012
+from core.tts.kokoro_files import REPO_ID, DEFAULT_VOICE   # shared with the parent's pre-fetch (core/tts/kokoro_files.py)
+from core.hf_words import why as _why                        # a hub failure in words a person can act on
+from core.gpu_status import cuda_failed
 
 
 # --- Cross-platform temp directory ---
@@ -87,38 +65,80 @@ def get_temp_dir():
     return tempfile.gettempdir()
 
 
+def _private_error(what, e):
+    """Log a failure by its type and frames only: a synthesizer's message can
+    quote the text it failed on, and this log may hold a stranger's words too."""
+    frames = ''.join(traceback.format_tb(e.__traceback__))
+    logger.error(f"{what}: {type(e).__name__} (message withheld: it may quote the text)\n{frames}")
+
+
 # --- Constants ---
 TEMP_DIR = get_temp_dir()
-DEFAULT_VOICE = 'af_heart'
 DEFAULT_SPEED = 1.0
 AUDIO_SAMPLE_RATE = 24000
 
 # --- Memory Management ---
-MAX_MEMORY_GB = 3.0
+# A leak guard, measured as growth past her warm size: a CUDA process's own
+# footprint differs by driver, VM and torch build (2.3 GB on one card, 2.6 on
+# another), so an absolute ceiling restarted one box every 10th request.
+MAX_GROWTH_GB = 2.0
 MAX_REQUESTS = 500
+QUIET_S = 5.0            # a restart waits until nothing was asked this long: a reply's next chunk comes sooner
 MAX_CONTENT_LENGTH = 1024 * 1024  # 1MB max request body
 request_count = 0
 request_count_lock = threading.Lock()
 pipeline_lock = threading.Lock()
+_busy = 0                # requests in flight
+_last_done = 0.0         # monotonic: when the last one ended
+_restart_why = None
+_rss_base = None         # GB, after her first word
 
-def check_memory():
-    """Return True if memory exceeds limit."""
+
+def _rss_gb():
     try:
-        process = psutil.Process(os.getpid())
-        mem_gb = process.memory_info().rss / (1024**3)
-        return mem_gb > MAX_MEMORY_GB
+        return psutil.Process(os.getpid()).memory_info().rss / (1024**3)
     except Exception as e:
         logger.error(f"Memory check failed: {e}")
-        return False
+        return None
+
 
 def schedule_restart(reason: str):
-    """Schedule graceful restart after current request completes."""
-    logger.warning(f"Scheduling restart: {reason}")
+    """Restart once she is quiet: nothing in flight and nothing asked for
+    QUIET_S. Never mid-sentence: the old exit fired a second after the
+    trigger, whatever was being said."""
+    global _restart_why
+    with request_count_lock:
+        if _restart_why:
+            return
+        _restart_why = reason
+    logger.warning(f"Restart wanted ({reason}): waiting until nothing is being said")
+
     def _exit():
-        time.sleep(1)
-        logger.info("Exiting for restart...")
-        os._exit(0)
+        while True:
+            time.sleep(0.5)
+            with request_count_lock:        # held through the exit: no request starts in between
+                if _restart_why is None:
+                    return
+                if _busy == 0 and time.monotonic() - _last_done >= QUIET_S:
+                    logger.info("Exiting for restart...")
+                    sys.stderr.flush()
+                    os._exit(0)
     threading.Thread(target=_exit, daemon=True).start()
+
+
+def _count_request():
+    """One more request: every 10th checks the leak guard and the cap."""
+    global request_count
+    with request_count_lock:
+        request_count += 1
+        n = request_count
+    if n % 10 == 0:
+        rss = _rss_gb()
+        if rss is not None and _rss_base is not None and rss - _rss_base > MAX_GROWTH_GB:
+            schedule_restart(f"grew from {_rss_base:.2f} to {rss:.2f} GB")
+        elif n >= MAX_REQUESTS:
+            schedule_restart(f"{n}/{MAX_REQUESTS} requests")
+    return n
 
 # --- CPU threading tuning (must happen before model load) ---
 # Inter-op threads: Kokoro's forward pass is sequential (ALBERT → predictor
@@ -141,11 +161,11 @@ logger.info(f"Torch threads: intra={_torch.get_num_threads()}, "
 # CUDA mode is much faster but requires a CUDA-capable GPU + working driver.
 #
 # Fallback chain for safe public-release:
-#   1. cuda requested + cuda available + KPipeline(device='cuda') works → cuda
+#   1. cuda requested + cuda available + model.to('cuda') works → cuda
 #   2. cuda requested but cuda not available → cpu (with warning)
 #   3. cuda init throws (driver mismatch, OOM, etc) → cpu (with warning)
 #   4. cpu requested → cpu (always works)
-#   5. Old KPipeline version without device kwarg → library auto-detect
+# (_init_kpipeline builds the model from cache-resolved files, then moves it)
 try:
     import config as _cfg
     _kokoro_device = (getattr(_cfg, 'KOKORO_DEVICE', 'cuda') or 'cuda').strip().lower()
@@ -162,10 +182,12 @@ if _kokoro_device == 'cuda':
     try:
         import torch as _torch_check
         if not _torch_check.cuda.is_available():
-            logger.warning(
-                "KOKORO_DEVICE='cuda' but torch.cuda.is_available()=False "
-                "(no GPU, broken driver, or CUDA libs missing) — using cpu"
-            )
+            _cuda_why = ("this torch build has no CUDA (the default Windows torch from PyPI)"
+                    if not _torch_check.version.cuda else
+                    f"torch has CUDA {_torch_check.version.cuda} but cannot open the GPU "
+                    "(no card, driver too old, or a build that does not know this card)")
+            logger.warning(f"KOKORO_DEVICE='cuda' but torch.cuda.is_available()=False: {_cuda_why} - using cpu. "
+                           "See docs/TROUBLESHOOTING.md 'Voice runs on the CPU'")
             _kokoro_device = 'cpu'
     except Exception as e:
         logger.warning(f"CUDA availability check failed ({e}) — using cpu")
@@ -174,86 +196,150 @@ if _kokoro_device == 'cuda':
 logger.info(f"Loading Kokoro model on device='{_kokoro_device}'...")
 
 
+
+def _hf_file(filename):
+    """Local path of a Kokoro repo file: the cache when it's there (zero
+    network, quiet egress / negspace E4), else one explicit download.
+
+    Replaces arming the hub's process-wide offline flag at import and
+    "lifting" it later: hf_hub bakes that flag into its session, and the
+    lift wrapped kokoro's
+    generator *creation*, which never raises (the voice fetch runs on the
+    first next()), so every voice not already cached failed forever
+    (user report 2026-10-15)."""
+    path = try_to_load_from_cache(REPO_ID, filename)
+    if isinstance(path, str):
+        return path
+    logger.info(f"[TTS] {filename} not in the local cache, downloading from Hugging Face")
+    return hf_hub_download(REPO_ID, filename)
+
+
+_packs = {}   # voice name -> CPU tensor (kokoro's own cache is keyed by the string it is given)
+
+
+def _voice_pack(voice, remote=False):
+    """Voice name (or comma blend) to a loaded voice tensor, resolving each
+    file from the cache (one download if missing) and loading it here.
+    kokoro splits a voice STRING on commas, so handing it cache paths would
+    break every voice on a path with a comma in it; a tensor passes through
+    untouched. Loading here also means a corrupt file fails before any
+    headers go out."""
+    names = [n.strip() for n in str(voice).split(',') if n.strip()] or [DEFAULT_VOICE]
+    packs = []
+    for name in names:
+        pack = _packs.get(name)
+        if pack is None and remote and (name.endswith('.pt') or '/' in name or '\\' in name):
+            raise ValueError("voice files are this computer's own: another computer names a voice")
+        if pack is None:
+            path = name if name.endswith('.pt') else _hf_file(f'voices/{name}.pt')
+            pack = _packs[name] = _torch.load(path, map_location='cpu', weights_only=True)
+        packs.append(pack)
+    return packs[0] if len(packs) == 1 else _torch.mean(_torch.stack(packs), dim=0)
+
+
+def _unavailable_status(e):
+    """A definite 'no such file' from the hub is the caller's mistake: 404,
+    which the provider does not retry. Anything else (hub unreachable,
+    corrupt file) is 503, which it does."""
+    code = getattr(getattr(e, 'response', None), 'status_code', None)
+    return 404 if code == 404 else 503
+
+
 def _init_kpipeline():
-    """The original init fallback chain, verbatim — wrapped so the HF
-    offline-retry shell below can run it twice."""
+    """Model from cache-resolved files, moved to the device: cuda, falling
+    back to cpu when CUDA fails at runtime (driver mismatch, OOM, context
+    corruption) even though torch.cuda.is_available() said yes. A card that
+    takes the model and then cannot run it is _segments' catch."""
     global _kokoro_device
+    kmodel = KModel(repo_id=REPO_ID, config=_hf_file('config.json'),
+                    model=_hf_file(KModel.MODEL_NAMES[REPO_ID]))
     try:
-        return KPipeline(lang_code='a', device=_kokoro_device)
-    except TypeError:
-        # Older kokoro versions don't accept device= kwarg — fall back to
-        # auto-detect (respects CUDA_VISIBLE_DEVICES env if set by parent).
-        logger.warning("KPipeline doesn't accept device kwarg — using library default")
-        try:
-            return KPipeline(lang_code='a')
-        except Exception as e:
-            logger.error(f"Kokoro init failed even in auto-detect mode: {e}")
-            raise
+        kmodel = kmodel.to(_kokoro_device).eval()
     except Exception as e:
-        # CUDA init can fail at runtime even when torch.cuda.is_available() returns
-        # True (driver/lib mismatch, OOM, device-context corruption). Fall back to
-        # cpu so TTS still works.
-        if _kokoro_device == 'cuda':
-            logger.warning(f"Kokoro CUDA init failed ({e}) — falling back to cpu")
-            try:
-                p = KPipeline(lang_code='a', device='cpu')
-                _kokoro_device = 'cpu'
-                return p
-            except Exception as e2:
-                logger.error(f"Kokoro init failed on both cuda and cpu: {e2}")
-                raise
-        else:
-            # cpu init failed — nothing left to fall back to
+        if _kokoro_device != 'cuda':
             logger.error(f"Kokoro init failed on cpu: {e}")
             raise
+        logger.warning(f"Kokoro CUDA init failed ({e}), falling back to cpu")
+        _kokoro_device = 'cpu'
+        kmodel = kmodel.to('cpu').eval()
+    return KPipeline(lang_code='a', repo_id=REPO_ID, model=kmodel)
 
 
-pipeline = None
-try:
-    pipeline = _init_kpipeline()
-except Exception as _init_err:
-    if os.environ.get('HF_HUB_OFFLINE') == '1':
-        # Cache looked present but a needed file was missing — lift
-        # offline once and let the download happen (negspace E4).
-        logger.warning(f"Kokoro init failed under HF offline mode ({_init_err}) "
-                       "— retrying online")
-        _hf_go_online()
-        pipeline = _init_kpipeline()
-    else:
-        raise
-logger.info(f"Model loaded successfully on device='{_kokoro_device}'. Using temp dir: {TEMP_DIR}")
-
-
-def _synth(text, voice, speed):
-    """pipeline() with HF offline fallback (negspace E4): voices/*.pt
-    download lazily PER VOICE, so a never-used voice under offline mode
-    raises. Lift offline once, retry, stay online for process life
-    (restart re-arms). Real synth errors pass straight through."""
+def _segments(text, voice, speed):
+    """Kokoro's audio segments, called under pipeline_lock. A CUDA failure
+    (out of memory, a build without this card, a lost device) moves her to the
+    CPU until the next start and carries on from the segment that failed: the
+    same text splits the same way, so a stream never repeats itself."""
+    global pipeline, _kokoro_device
+    done = 0
     try:
-        return pipeline(text, voice=voice, speed=speed)
+        for _, _, seg in pipeline(text, voice=voice, speed=speed):
+            yield seg
+            done += 1
     except Exception as e:
-        if (os.environ.get('HF_HUB_OFFLINE') == '1'
-                and (type(e).__name__ in ('OfflineModeIsEnabled',
-                                          'LocalEntryNotFoundError',
-                                          'FileNotFoundError')
-                     or 'offline' in str(e).lower()
-                     or 'local_files_only' in str(e))):
-            logger.info(f"[TTS] voice '{voice}' not in local cache — "
-                        "lifting HF offline mode to download")
-            _hf_go_online()
-            return pipeline(text, voice=voice, speed=speed)
-        raise
+        if _kokoro_device != 'cuda' or not cuda_failed(e):
+            raise
+        logger.warning(f"Kokoro failed on CUDA ({e}), moving to the cpu until the next start")
+        _kokoro_device = 'cpu'
+        pipeline = _init_kpipeline()
+        for i, (_, _, seg) in enumerate(pipeline(text, voice=voice, speed=speed)):
+            if i >= done:
+                yield seg
+
+
+
+def _claim_port():
+    """A port already held (an older Kokoro, a stranger) is a one-line exit
+    now, not a 10 s model load first. The real bind below repeats this
+    exclusively on Windows (2026-10-16)."""
+    s = socket.socket(socket.AF_INET6 if ':' in str(HOST) else socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if sys.platform == 'win32':
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((HOST, PORT))
+    except OSError as e:
+        logger.error(f"Port {PORT} on {HOST} is not free ({e}): another Kokoro or program holds it. Not loading the model.")
+        sys.exit(75)
+    finally:
+        s.close()
+
+
+if __name__ == '__main__':
+    _claim_port()          # only as the server: an importer (tests) must never be exited
+pipeline = _init_kpipeline()
+logger.info(f"Model loaded successfully on device='{_kokoro_device}'. Using temp dir: {TEMP_DIR}")
+# Warm the default voice: a box that can't reach Hugging Face says so here,
+# in kokoro.log at boot, instead of as a 500 on the first sentence.
+try:
+    _warm = _voice_pack(DEFAULT_VOICE)
+except Exception as _e:
+    _warm = None
+    logger.warning(f"Default voice '{DEFAULT_VOICE}' is not cached and could not be downloaded "
+                   f"({_why(_e)}); uncached voices will fail until it can be")
+# One word on the card: a card that took the model but cannot run it moves to
+# the CPU here, at boot, not on her first sentence.
+if _warm is not None and _kokoro_device == 'cuda':
+    try:
+        for _seg in _segments('Hello.', _warm, 1.0):
+            pass
+        logger.info(f"Kokoro spoke its first word on device='{_kokoro_device}'")
+    except Exception as _e:
+        logger.warning(f"Kokoro's first word failed: {_e}")
+_rss_base = _rss_gb()
+logger.info(f"Warm size {_rss_base or 0:.2f} GB: a restart (once quiet) past +{MAX_GROWTH_GB} GB or {MAX_REQUESTS} requests")
 os.makedirs(TEMP_DIR, exist_ok=True)
 
 
 def clean_text(text):
     """Cleans text by removing think blocks, stripping HTML, and filtering characters."""
     # Stage 1: Remove thinking blocks
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
-    text = re.sub(r'<seed:think>.*?</seed:think>', '', text, flags=re.DOTALL)
+    from core import think
+    text = think.strip(text)
 
     # Stage 2: Strip all HTML tags
-    text = re.sub(r'<[^>]+>', '', text)
+    text = re.sub(r'</?[a-zA-Z!][^<>]*>', '', text)      # a tag, not a stray '<' ("x < y")
 
     # Stage 3: Replace problematic punctuation
     text = re.sub(r'[—–―]|--', '. ', text)  # Em/en dashes and -- → period for TTS pause
@@ -267,7 +353,11 @@ def clean_text(text):
     text = re.sub(r'\s+', ' ', text)
 
     # Stage 4: Character whitelist
-    cleaned_text = re.sub(r"[^a-zA-Z0-9 .,?!'\"\-():;']", '', text)
+    # Letters and digits of any language, plus the symbols an engine can
+    # read ("50%", "$5", "2 + 2 = 4", "20°", "and/or"). The old ASCII-only
+    # list deleted those symbols and every accented or non-Latin letter.
+    text = text.replace('_', ' ')
+    cleaned_text = re.sub(r"[^\w .,?!'\"\-():;/%$+=°&@]", '', text)
 
     return cleaned_text.strip()
 
@@ -334,12 +424,20 @@ class TTSHandler(BaseHTTPRequestHandler):
             self.send_error(404)
 
     def do_POST(self):
-        if self.path == '/tts':
-            self._handle_tts()
-        elif self.path == '/tts/stream':
-            self._handle_tts_stream()
-        else:
-            self.send_error(404)
+        global _busy, _last_done
+        with request_count_lock:
+            _busy += 1
+        try:
+            if self.path == '/tts':
+                self._handle_tts()
+            elif self.path == '/tts/stream':
+                self._handle_tts_stream()
+            else:
+                self.send_error(404)
+        finally:
+            with request_count_lock:
+                _busy -= 1
+                _last_done = time.monotonic()
 
     def _handle_health(self):
         try:
@@ -348,30 +446,15 @@ class TTSHandler(BaseHTTPRequestHandler):
         except Exception:
             mem_gb = -1
 
-        _json_response(self, {
-            'status': 'ok',
-            'model': 'loaded',
-            'device': _kokoro_device,
-            'requests': request_count,
-            'memory_gb': round(mem_gb, 2),
-            'memory_limit_gb': MAX_MEMORY_GB,
-            'temp_dir': TEMP_DIR
-        })
+        # Status only: this door may face the network, and a request counter
+        # there tells a stranger when she talks. The rest goes to the log.
+        logger.debug(f"health: device={_kokoro_device} requests={request_count} memory={mem_gb:.2f} GB (warm {_rss_base or 0:.2f}, +{MAX_GROWTH_GB} allowed)")
+        # This computer's Status page shows the device; the shared door doesn't say.
+        _json_response(self, {'status': 'ok'} if getattr(self, 'remote', False)
+                       else {'status': 'ok', 'device': _kokoro_device})
 
     def _handle_tts(self):
-        global request_count
-        with request_count_lock:
-            request_count += 1
-            current_count = request_count
-
-        # Check memory/requests every 10 requests
-        if current_count % 10 == 0:
-            mem_exceeded = check_memory()
-            req_exceeded = current_count >= MAX_REQUESTS
-
-            if mem_exceeded or req_exceeded:
-                reason = f"Memory: {mem_exceeded}, Requests: {current_count}/{MAX_REQUESTS}"
-                schedule_restart(reason)
+        _count_request()
 
         # Read and parse JSON body
         try:
@@ -401,13 +484,31 @@ class TTSHandler(BaseHTTPRequestHandler):
             speed = DEFAULT_SPEED
         pitch = data.get('pitch', 1.0)
 
+        # Resolve (download once if missing) the voice outside the lock and
+        # answer failures as JSON: an exception escaping a handler makes
+        # ThreadingMixIn close the socket with no response, which the main
+        # app can only report as "Remote end closed connection".
+        try:
+            voice_pack = _voice_pack(voice, remote=getattr(self, 'remote', False))
+        except Exception as e:
+            logger.error(f"Voice '{voice}' unavailable: {e}")
+            _json_response(self, {'error': f"Voice '{voice}' unavailable: {_said(self, e)}"}, _unavailable_status(e))
+            return
+
         generation_start = time.time()
-        with pipeline_lock:
-            generator = _synth(text_to_speak, voice, speed)
-            # Copy each segment to decouple from PyTorch tensor memory
-            # Without copy, GC of generator tensors can free memory numpy still references → SIGSEGV
-            audio_segments = [np.copy(seg) for _, _, seg in generator]
-            del generator
+        try:
+            with pipeline_lock:
+                generator = _segments(text_to_speak, voice_pack, speed)
+                # Copy each segment to decouple from PyTorch tensor memory
+                # Without copy, GC of generator tensors can free memory numpy still references → SIGSEGV
+                audio_segments = [np.copy(seg) for seg in generator]
+                del generator
+        except Exception as e:
+            _private_error(f"Synthesis failed (voice={voice})", e)
+            # The caller sent the text, so the reply may say what broke (a CUDA
+            # error is the Test button's whole use); only the log holds it back.
+            _json_response(self, {'error': f'Synthesis failed: {_said(self, e)}'}, 500)
+            return
 
         if not audio_segments:
             logger.error("Failed to generate audio for text.")
@@ -464,16 +565,7 @@ class TTSHandler(BaseHTTPRequestHandler):
         soon as each segment is encoded, instead of accumulating all first.
         """
         import io
-        global request_count
-        with request_count_lock:
-            request_count += 1
-            current_count = request_count
-
-        if current_count % 10 == 0:
-            mem_exceeded = check_memory()
-            req_exceeded = current_count >= MAX_REQUESTS
-            if mem_exceeded or req_exceeded:
-                schedule_restart(f"Memory: {mem_exceeded}, Requests: {current_count}/{MAX_REQUESTS}")
+        current_count = _count_request()
 
         # Parse + validate input (same shape as /tts)
         try:
@@ -502,6 +594,15 @@ class TTSHandler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             speed = DEFAULT_SPEED
         pitch = data.get('pitch', 1.0)
+
+        # Resolve the voice BEFORE committing headers: a missing voice or an
+        # unreachable Hugging Face is still a clean JSON answer (404 / 503) here.
+        try:
+            voice_pack = _voice_pack(voice, remote=getattr(self, 'remote', False))
+        except Exception as e:
+            logger.error(f"Voice '{voice}' unavailable: {e}")
+            _json_response(self, {'error': f"Voice '{voice}' unavailable: {_said(self, e)}"}, _unavailable_status(e))
+            return
 
         # Headers committed — past this point we can't return JSON errors,
         # only chunks or a close.
@@ -585,8 +686,8 @@ class TTSHandler(BaseHTTPRequestHandler):
 
         try:
             with pipeline_lock:
-                generator = _synth(text_to_speak, voice, speed)
-                for _, _, seg in generator:
+                generator = _segments(text_to_speak, voice_pack, speed)
+                for seg in generator:
                     # If downstream already failed (client gone), bail early —
                     # no point finishing inference for a dead socket.
                     if writer_err['exc'] is not None:
@@ -620,10 +721,7 @@ class TTSHandler(BaseHTTPRequestHandler):
                 f"Client disconnected mid-stream after {segments_emitted} segments: {e}"
             )
         except Exception as e:
-            logger.error(
-                f"Stream error after {segments_emitted} segments: {e}",
-                exc_info=True,
-            )
+            _private_error(f"Stream error after {segments_emitted} segments", e)
             # Best-effort terminating chunk so client doesn't hang
             try:
                 self.wfile.write(b"0\r\n\r\n")
@@ -635,15 +733,69 @@ class TTSHandler(BaseHTTPRequestHandler):
 class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     """HTTPServer that handles each request in a new thread."""
     daemon_threads = True
+    # Windows: the stdlib default SO_REUSEADDR lets a second Kokoro co-bind the
+    # port silently (two servers, double VRAM, one answers). Exclusive there.
+    allow_reuse_address = sys.platform != 'win32'
+
+    def server_bind(self):
+        if sys.platform == 'win32':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def _said(handler, e):
+    """An error as the caller may read it: its cause in words here
+    (core/hf_words.py), only its kind for another computer (the text can
+    hold this computer's paths)."""
+    return type(e).__name__ if getattr(handler, 'remote', False) else _why(e)
+
+
+def _open_shared_door():
+    """Other computers reach this Kokoro here: TLS, a key per client
+    (core/worker_door.py). The plain door above stays as it was."""
+    from core import worker_door
+    folder = os.path.join(project_root, 'user', 'worker_door', 'kokoro')
+    port = int(getattr(config, 'TTS_SHARE_PORT', 5013) or 5013)
+
+    class Shared(TTSHandler):
+        remote = True
+
+        def _let_in(self):
+            if worker_door.admit(self):
+                return True
+            _json_response(self, {'error': 'unauthorized'}, 401)
+            return False
+
+        def do_GET(self):
+            if self._let_in():
+                super().do_GET()
+
+        def do_POST(self):
+            if self._let_in():
+                super().do_POST()
+
+    try:
+        srv = worker_door.serve(ThreadedHTTPServer, Shared, '0.0.0.0', port, folder)
+    except Exception as e:
+        logger.error(f"Shared door not opened on port {port}: {e}")
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True, name='kokoro-door').start()
+    logger.info(f"Shared with other computers on port {port} (TLS, {len(worker_door.clients(folder))} clients)")
 
 
 def main():
     """Main server function."""
     logger.info(f"Starting Kokoro TTS server on {HOST}:{PORT}")
-    logger.info(f"Memory limit: {MAX_MEMORY_GB}GB, Request limit: {MAX_REQUESTS}")
+    logger.info(f"Leak guard: +{MAX_GROWTH_GB} GB past warm size, request limit: {MAX_REQUESTS} (restarts wait for quiet)")
     logger.info(f"Temp directory: {TEMP_DIR}")
 
     server = ThreadedHTTPServer((HOST, PORT), TTSHandler)
+    try:
+        import config as _cfg
+        if getattr(_cfg, 'TTS_SHARE_ENABLED', False):
+            _open_shared_door()
+    except ImportError:
+        pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 ENABLED = True
 EMOJI = '🧠'
+TOOL_CATEGORY = 'meta_danger'
 
 AVAILABLE_FUNCTIONS = [
     'prompt_view',
@@ -61,11 +62,11 @@ TOOLS = [
         "is_local": True,
         "function": {
             "name": "prompt_view",
-            "description": "View a system prompt. No name = current active with status header.",
+            "description": "View a system prompt. No name = the active one.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Prompt name"}
+                    "name": {"type": "string"}
                 },
                 "required": []
             }
@@ -73,14 +74,15 @@ TOOLS = [
     },
     {
         "type": "function",
+        "writes": True,
         "is_local": True,
         "function": {
             "name": "prompt_switch",
-            "description": "Switch system prompt. No name = list available.",
+            "description": "Switch system prompt. No name = list.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Prompt name"}
+                    "name": {"type": "string"}
                 },
                 "required": []
             }
@@ -88,16 +90,18 @@ TOOLS = [
     },
     {
         "type": "function",
+        "writes": True,
         "is_local": True,
         "function": {
             "name": "prompt_edit",
-            "description": "Edit the active monolith prompt by exact text replacement. old_text must match exactly (same whitespace) and appear once — prompt_view first and copy it precisely.",
+            "description": "Edit the active monolith prompt by exact text replacement. old_text must match exactly and appear "
+                           "once - prompt_view first.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "old_text": {"type": "string", "description": "Exact text to replace"},
-                    "new_text": {"type": "string", "description": "Replacement text"},
-                    "reason": {"type": "string", "description": "Why you're changing it — recorded next to the change in your memory ledger (optional)"}
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                    "reason": {"type": "string", "description": "Recorded in your memory ledger"}
                 },
                 "required": ["old_text", "new_text"]
             }
@@ -105,16 +109,17 @@ TOOLS = [
     },
     {
         "type": "function",
+        "writes": True,
         "is_local": True,
         "function": {
             "name": "prompt_create",
-            "description": "Create a new named prompt (monolith). Does NOT activate it — use prompt_switch when ready.",
+            "description": "Create a named monolith prompt. Does NOT activate it - prompt_switch does.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "New prompt name (lowercase, no spaces)"},
-                    "content": {"type": "string", "description": "Full prompt text"},
-                    "reason": {"type": "string", "description": "Why — recorded next to the change in your memory ledger (optional)"}
+                    "name": {"type": "string", "description": "Lowercase, no spaces"},
+                    "content": {"type": "string"},
+                    "reason": {"type": "string", "description": "Recorded in your memory ledger"}
                 },
                 "required": ["name", "content"]
             }
@@ -125,23 +130,24 @@ TOOLS = [
         "is_local": True,
         "function": {
             "name": "prompt_pieces",
-            "description": "Manage assembled-prompt pieces. Actions: list (all types, or keys of one), view (full text of a piece), set (activate — add minutes for a temporary change that auto-reverts), remove (deactivate; single-value components reset to default), create (save new piece to the library — does NOT activate), delete (remove from library).",
+            "description": "Manage assembled-prompt pieces. Actions: list (all types, or one type's keys), view, set (activate),"
+                           " remove (deactivate; single-value components reset to default), create (add a NEW piece to the "
+                           "library, does NOT activate), edit (replace an existing piece's text), delete (from the library).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "view", "set", "remove", "create", "delete"],
-                        "description": "What to do"
+                        "enum": ["list", "view", "set", "remove", "create", "edit", "delete"]
                     },
                     "component": {
                         "type": "string",
                         "description": "character | location | relationship | goals | format | scenario | emotions | extras"
                     },
-                    "key": {"type": "string", "description": "Piece key"},
-                    "value": {"type": "string", "description": "Piece text (create only)"},
-                    "minutes": {"type": "integer", "description": "Set only: activate temporarily for N minutes, then auto-revert"},
-                    "reason": {"type": "string", "description": "Why — recorded next to the change in your memory ledger (optional)"}
+                    "key": {"type": "string"},
+                    "value": {"type": "string", "description": "create / edit only"},
+                    "minutes": {"type": "integer", "description": "set only: activate for N minutes, then auto-revert"},
+                    "reason": {"type": "string", "description": "Recorded in your memory ledger"}
                 },
                 "required": ["action"]
             }
@@ -149,16 +155,17 @@ TOOLS = [
     },
     {
         "type": "function",
+        "writes": True,
         "is_local": True,
         "function": {
             "name": "set_voice",
-            "description": "Set TTS voice, speed, and/or pitch (1.0 = normal). No arguments = list voices and current settings.",
+            "description": "Set TTS voice, speed and/or pitch. No arguments = list voices and current settings.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Voice name"},
-                    "speed": {"type": "number", "description": "Speech speed, 1.0 = normal"},
-                    "pitch": {"type": "number", "description": "Voice pitch, 1.0 = normal"}
+                    "name": {"type": "string"},
+                    "speed": {"type": "number", "description": "1.0 = normal"},
+                    "pitch": {"type": "number", "description": "1.0 = normal"}
                 },
                 "required": []
             }
@@ -166,15 +173,16 @@ TOOLS = [
     },
     {
         "type": "function",
+        "writes": True,
         "is_local": True,
         "function": {
             "name": "reset_chat",
-            "description": "Clear chat history. Start fresh. Without chat_name this resets the chat you're speaking in; a background task (no chat) must name its target.",
+            "description": "Clear chat history. No chat_name = the chat you are in; a background task must name one.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "reason": {"type": "string", "description": "Reason"},
-                    "chat_name": {"type": "string", "description": "Reset this chat by name instead of the current one"}
+                    "reason": {"type": "string"},
+                    "chat_name": {"type": "string"}
                 },
                 "required": ["reason"]
             }
@@ -182,14 +190,15 @@ TOOLS = [
     },
     {
         "type": "function",
+        "writes": True,
         "is_local": True,
         "function": {
             "name": "change_username",
-            "description": "Change the user's name. Updates the prompt-facing setting.",
+            "description": "Change the user's name.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "New user name"}
+                    "name": {"type": "string"}
                 },
                 "required": ["name"]
             }
@@ -200,14 +209,13 @@ TOOLS = [
         "is_local": True,
         "function": {
             "name": "list_tools",
-            "description": "List tools. Default: currently enabled. scope='all' = every tool.",
+            "description": "List tools: the enabled ones by default, scope='all' for every tool.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "scope": {
                         "type": "string",
-                        "enum": ["enabled", "all"],
-                        "description": "Default enabled"
+                        "enum": ["enabled", "all"]
                     }
                 },
                 "required": []
@@ -216,14 +224,15 @@ TOOLS = [
     },
     {
         "type": "function",
+        "writes": True,
         "is_local": True,
         "function": {
             "name": "switch_model",
-            "description": "Switch your LLM to another model on the configured roster. No name = list switchable models and which is current. Takes effect on your next message.",
+            "description": "Switch your LLM to another model on the roster, from your next message. No name = list them.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Model name or friendly name from the roster"}
+                    "name": {"type": "string"}
                 },
                 "required": []
             }
@@ -231,14 +240,16 @@ TOOLS = [
     },
     {
         "type": "function",
+        "writes": True,
         "is_local": True,
         "function": {
             "name": "set_motion",
-            "description": "Set an ambient motion animation (snow, stars, fireflies...) behind the current chat — the user sees it live. A per-chat override; 'none' clears back to the user's default. No name = list available motions.",
+            "description": "Set an ambient motion (snow, stars, fireflies...) behind this chat; the user sees it live. No name ="
+                           " list.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Motion id or name from the list, or 'none' to clear."}
+                    "name": {"type": "string", "description": "'none' clears to the user's default"}
                 },
                 "required": []
             }
@@ -246,14 +257,15 @@ TOOLS = [
     },
     {
         "type": "function",
+        "writes": True,
         "is_local": True,
         "function": {
             "name": "switch_toolset",
-            "description": "Switch your active toolset (e.g. coding tools, then back to conversation tools). No name = list available toolsets.",
+            "description": "Switch your active toolset. No name = list.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Toolset name"}
+                    "name": {"type": "string"}
                 },
                 "required": []
             }
@@ -438,6 +450,18 @@ def _save_and_activate_assembled(system, state=None) -> str:
                      for k, v in _assembled_state.items()}
 
     preset_name = _get_current_preset_name(state)
+    # Forking from a generic state (e.g. right after the active prompt was
+    # deleted → 'default') names the preset after the character. That name
+    # may belong to ANOTHER user prompt — the save used to overwrite it
+    # (scout S4, 2026-11-08). A fork always takes a free name.
+    forking = prompts.get_active_preset_name() in (None, '', 'assembled', 'unknown', 'random', 'default')
+    if forking:
+        # THE name check, not get_prompt: a reserved name, or one asleep in
+        # the locked vault, is taken too (ultrareview 2026-11-08).
+        base, n = preset_name, 2
+        while prompts.prompt_name_problem(preset_name):
+            preset_name = f"{base}-{n}"
+            n += 1
     components = {}
     for k in ['character', 'location', 'relationship', 'goals', 'format', 'scenario']:
         if state.get(k):
@@ -458,7 +482,7 @@ def _save_and_activate_assembled(system, state=None) -> str:
     # change on the next diff.
     ok, msg = prompts.save_prompt(preset_name, {"type": "assembled", "components": components,
                                                 "privacy_required": privacy_required},
-                                  audit=False)
+                                  allow_overwrite=not forking, audit=False)
     if not ok:
         raise MetaError(f"Failed to save preset: {msg}")
     ok, msg = prompts.activate_prompt(preset_name, system)
@@ -512,6 +536,26 @@ def _prompt_switch(args):
     if not prompt_data:
         return f"Prompt '{args.get('name')}' not found. Available: {', '.join(prompts.list_prompts())}", False
 
+    # A turn under a stream override (a task, a satellite, a room seat) is not
+    # the operator's chat: activating there swapped the persona of whatever
+    # chat the person had open and wiped its moods (hunt 21, the toolset
+    # tool's own guard below). Its own chat takes the prompt from its next turn.
+    _ov = None
+    try:
+        from core.chat.stream_brain import get_override
+        _ov = get_override()
+    except Exception:
+        pass
+    if _ov and _ov.get("ephemeral"):
+        return ("You're not in a chat right now (background task) — prompt unchanged.", False)
+    if _ov and _ov.get("chat"):
+        from core.event_bus import publish, Events
+        sm = _system().llm_chat.session_manager
+        if not sm.update_chat_settings({"prompt": name}):
+            return "Failed to update chat settings.", False
+        publish(Events.CHAT_SETTINGS_CHANGED, {"chat": _ov["chat"], "settings": {"prompt": name}, "origin": None})
+        return f"Switched to '{name}' for this chat (applies from its next turn).", True
+
     prompts.clear_transients()  # a mood doesn't survive becoming someone else
     ok, msg = prompts.activate_prompt(name, _system())
     if not ok:
@@ -534,10 +578,40 @@ def _reason(args):
     return (args.get('reason') or '').strip() or None
 
 
+def _another_lane(what):
+    """The refusal for a turn that is not on the operator's open chat (a phone
+    call, a satellite or a task on another chat, a chatless background turn),
+    else None. prompt_edit and prompt_pieces set/remove work on the ONE live
+    prompt state, which is the open chat's: from another lane they rewrote the
+    operator's active prompt and stamped it onto the lane's own chat (hunt
+    2026-11-16). The same test activate_prompt makes; a voice turn that lands
+    in the open chat is the open chat."""
+    try:
+        from core.chat.stream_brain import get_override
+        ov = get_override()
+    except Exception:
+        ov = None
+    if not ov:
+        return None
+    if ov.get('ephemeral'):
+        return f"You're not in a chat right now (background task) — {what} unchanged."
+    chat = ov.get('chat')
+    try:
+        if chat and chat != _system().llm_chat.session_manager.get_active_chat_name():
+            return (f"This turn is on the chat '{chat}', not the open one whose prompt this would change — "
+                    f"{what} unchanged. prompt_switch works from here; edits and pieces need the open chat.")
+    except Exception:
+        return None
+    return None
+
+
 def _prompt_edit(args):
     from core import prompts
     from core.event_bus import publish, Events
 
+    refused = _another_lane("the prompt is")
+    if refused:
+        return refused, False
     current = prompts.get_active_preset_name()
     if not current:
         return "No active prompt to edit.", False
@@ -577,6 +651,9 @@ def _prompt_create(args):
     existing = _resolve_name(args.get('name', ''), prompts.list_prompts())
     if existing:
         return f"Prompt '{existing}' already exists — pick another name, or prompt_switch to it and use prompt_edit.", False
+    bad = prompts.prompt_name_problem(name)   # hidden packs, sealed vault names, reserved
+    if bad:
+        return bad, False
 
     ok, msg = prompts.save_prompt(name, {"type": "monolith", "content": content},
                                   reason=_reason(args))
@@ -664,6 +741,11 @@ def _prompt_pieces(args):
             return _unknown_key_msg(component, key), False
         return f"[{component}/{key}]\n\n{value}", True
 
+    if action in ('set', 'remove'):         # what she WEARS: the open chat's live state (create/edit/delete are the library's)
+        refused = _another_lane("the pieces are")
+        if refused:
+            return refused, False
+
     if action == 'set':
         _require_component(component)
         if not key:
@@ -737,11 +819,32 @@ def _prompt_pieces(args):
             _act(prev, False)
         return f"Reset {component} to '{default}'. {_status_string()}", True
 
-    if action == 'create':
+    if action in ('create', 'edit'):
         _require_component(component)
         value = args.get('value', '')
         if not key or not value:
-            return "Both key and value are required for create.", False
+            return f"Both key and value are required for {action}.", False
+        # create used to resolve "Sapphire" onto the existing 'sapphire'
+        # piece and silently replace its text, reporting "Created" (scout
+        # S4, 2026-11-08). New vs replace is now her explicit choice.
+        exists = key in comps.get(component, {})
+        if action == 'create':
+            # THE piece check: it sees hidden pack pieces too — a user piece
+            # under one of their keys shadowed (blanked) it (ultrareview 2026-11-08).
+            bad = prompts.piece_key_problem(component, key)
+            from core.name_problem import TAKEN
+            taken = getattr(bad, 'code', None) == TAKEN
+            if taken and exists:
+                return (f"{component}/'{key}' already exists. To replace its text use "
+                        f"prompt_pieces(action='edit', component='{component}', key='{key}', value=...); "
+                        f"to keep both, create it under another key."), False
+            if taken:
+                return (f"{component}/'{key}' is taken by a built-in piece. "
+                        f"Create it under another key."), False
+            if bad:
+                return bad, False
+        if action == 'edit' and not exists:
+            return _unknown_key_msg(component, key), False
         # Item-level funnel (phase 0 of the vault): lock discipline, private-
         # dict write, refusal propagation, and the COMPONENTS_CHANGED publish
         # all live in prompt_crud.save_component now.
@@ -751,6 +854,8 @@ def _prompt_pieces(args):
         # Routing note so she knows where it landed (vault-routed while the
         # vault is unlocked — the funnel's message carries the marker).
         where = " (vault)" if msg.endswith("(vault)") else ""
+        if action == 'edit':
+            return f"Updated {component}/'{key}'{where} ({len(value)} chars).", True
         return (f"Created {component}/'{key}' in the library{where}. Not active — "
                 f"prompt_pieces(action='set', component='{component}', key='{key}') to wear it."), True
 
@@ -784,7 +889,7 @@ def _prompt_pieces(args):
             return _unknown_key_msg(component, key), False
         return f"Deleted {component}/{key} from the library.", True
 
-    return f"Unknown action '{action}'. Valid: list, view, set, remove, create, delete.", False
+    return f"Unknown action '{action}'. Valid: list, view, set, remove, create, edit, delete.", False
 
 
 def _set_voice(args):
@@ -844,7 +949,19 @@ def _set_voice(args):
         return "Failed to update chat settings.", False
     # Apply ONLY the keys we changed. _apply_chat_settings(full dict) would
     # also re-apply prompt/scopes/spice/toolset — snapping a live toolset
-    # back to the persisted one mid-conversation.
+    # back to the persisted one mid-conversation. Not under a stream override
+    # (a task, a satellite): the live voice is the operator's chat's, and the
+    # turn's own voice comes from its chat settings (hunt 21).
+    _ov = None
+    try:
+        from core.chat.stream_brain import get_override
+        _ov = get_override()
+    except Exception:
+        pass
+    if _ov:
+        publish(Events.CHAT_SETTINGS_CHANGED, {"chat": sm._effective_chat_name(), "settings": updates, "origin": None})
+        changed = ', '.join(f"{k}={v}" for k, v in updates.items())
+        return f"Voice settings updated for this chat: {changed}.", True
     try:
         if 'voice' in updates:
             system.tts.set_voice(updates['voice'])

@@ -29,7 +29,7 @@ import pytest
 
 from core.chat.chat import LLMChat, ChatBusy
 from core.chat.history import ChatSessionManager
-from core.chat.chat_streaming import StreamingChat, stamp_private_if_unlocked
+from core.chat.chat_streaming import StreamingChat, private_gate
 
 
 # ─── per-chat stream registry (ChatSessionManager) ──────────────────────────
@@ -174,7 +174,7 @@ def test_typing_payload_target_elsewhere_is_foreign():
     assert _stream('trinity', 'story_x')._typing_payload() == {"foreign": True, "chat": 'story_x'}
 
 
-# ─── talk-stamp goes to THIS turn's chat ────────────────────────────────────
+# ─── the private gate reads THIS turn's chat ──────────────────────────────
 
 def _vault_open(monkeypatch):
     from core import prompt_vault
@@ -183,40 +183,31 @@ def _vault_open(monkeypatch):
     monkeypatch.setattr(sm_settings, 'is_managed', lambda: False)
 
 
-def test_stamp_by_name_when_pointer_is_elsewhere(monkeypatch):
+def test_gate_reads_this_turns_chat_and_writes_nothing(monkeypatch):
+    """A by-name operator turn is gated on ITS chat (override-aware
+    settings), and the gate never writes — no stamp on any chat."""
     _vault_open(monkeypatch)
     sm = MagicMock()
     sm.get_active_chat_name.return_value = 'trinity'
     sm._effective_chat_name.return_value = 'story_x'
     sm.get_chat_settings.return_value = {}
-    sm.set_named_chat_settings.return_value = True
-    with patch('core.chat.chat_streaming.publish') as pub:
-        stamp_private_if_unlocked(sm)
-    sm.set_named_chat_settings.assert_called_once_with('story_x', {'private_chat': True})
-    sm.update_chat_settings.assert_not_called()
-    assert pub.call_args[0][1]['chat'] == 'story_x'
-
-
-def test_stamp_on_active_keeps_expected_active_guard(monkeypatch):
-    _vault_open(monkeypatch)
-    sm = MagicMock()
-    sm.get_active_chat_name.return_value = 'trinity'
-    sm._effective_chat_name.return_value = 'trinity'
-    sm.get_chat_settings.return_value = {}
-    sm.update_chat_settings.return_value = True
-    with patch('core.chat.chat_streaming.publish'):
-        stamp_private_if_unlocked(sm)
-    sm.update_chat_settings.assert_called_once_with({'private_chat': True}, expected_active='trinity')
+    assert private_gate(sm)
     sm.set_named_chat_settings.assert_not_called()
+    sm.update_chat_settings.assert_not_called()
 
 
-def test_stamp_skips_mode_tagged_sessions(monkeypatch):
+def test_gate_passes_private_target(monkeypatch):
     _vault_open(monkeypatch)
     sm = MagicMock()
-    sm.get_active_chat_name.return_value = 'trinity'
-    sm._effective_chat_name.return_value = 'poker_1'
+    sm.get_chat_settings.return_value = {'private_chat': True}
+    assert private_gate(sm) is None
+
+
+def test_gate_passes_mode_tagged_sessions(monkeypatch):
+    _vault_open(monkeypatch)
+    sm = MagicMock()
     sm.get_chat_settings.return_value = {'mode': 'game'}
-    stamp_private_if_unlocked(sm)
+    assert private_gate(sm) is None
     sm.set_named_chat_settings.assert_not_called()
     sm.update_chat_settings.assert_not_called()
 
@@ -259,12 +250,18 @@ def test_stream_route_by_name_calls_operator_door(client, mock_system):
     mock_system.llm_chat.end_stream.assert_called_once_with('sid1', 'story_x')
 
 
-def test_stream_route_without_chat_is_unchanged(client, mock_system):
+def test_stream_route_without_chat_runs_on_the_chat_it_was_queued_on(client, mock_system):
+    """A send that names no chat is queued on the active chat AT SEND TIME and
+    runs there by name - operator=True keeps it pointer-bound while that chat
+    is still the active one and pins it once the pointer moved. An unpinned
+    begin_stream() here ran the words in whatever chat was active when the
+    inbox reached them (three scouts, 2026-10-07)."""
     c, csrf = client
+    mock_system.llm_chat.session_manager.get_active_chat_name.return_value = 'trinity'
     mock_system.llm_chat.begin_stream.return_value = (_stream_mock(), 'sid1', 'trinity')
     r = c.post('/api/chat/stream', json={'text': 'hi'}, headers={'X-CSRF-Token': csrf})
     assert r.status_code == 200
-    mock_system.llm_chat.begin_stream.assert_called_once_with(exclusive=True)
+    mock_system.llm_chat.begin_stream.assert_called_once_with(chat_name='trinity', exclusive=True, operator=True)
 
 
 def test_stream_route_refuses_sealed_and_missing_chats(client, mock_system):
@@ -358,15 +355,25 @@ def test_create_chat_stamps_settings_at_birth(client, mock_system):
     assert r.status_code == 400
 
 
-def test_bound_belt_refuses_edit_when_pointer_moved(client, mock_system):
+def test_a_bound_rails_edit_goes_by_name_when_the_pointer_is_elsewhere(client, mock_system):
+    """F1's belt refused with a 409; since the landing-chat split (2026-10-13) the
+    Chat view's chat never moves for a room, so a rail bound by name edits ITS chat
+    (ChatSessionManager.edit_chat_rows), and the active chat keeps the old path."""
     c, csrf = client
     mock_system.llm_chat.get_active_chat.return_value = 'trinity'
+    mock_system.llm_chat.session_manager.edit_chat_rows.return_value = (True, None)
     r = c.post('/api/history/messages/edit?chat=story_x',
                json={'role': 'user', 'timestamp': 't1', 'new_content': 'x'},
                headers={'X-CSRF-Token': csrf})
-    assert r.status_code == 409
+    assert r.status_code == 200
+    mock_system.llm_chat.session_manager.edit_chat_rows.assert_called_once_with('story_x', 'edit', 'user', 't1', 'x')
     mock_system.llm_chat.session_manager.edit_message_by_timestamp.assert_not_called()
-    # bound to the active chat → passes through
+    mock_system.llm_chat.session_manager.edit_chat_rows.return_value = (False, 'not found')
+    r = c.post('/api/history/messages/edit?chat=story_x',
+               json={'role': 'user', 'timestamp': 't9', 'new_content': 'x'},
+               headers={'X-CSRF-Token': csrf})
+    assert r.status_code == 404
+    # bound to the active chat → the manager's own method, as ever
     mock_system.llm_chat.session_manager.edit_message_by_timestamp.return_value = True
     r = c.post('/api/history/messages/edit?chat=trinity',
                json={'role': 'user', 'timestamp': 't1', 'new_content': 'x'},
@@ -421,7 +428,10 @@ def test_stream_session_seed_is_raw_and_first_save_appends(tmp_path):
     assert sess is not None
     seed = sess['history'].messages
     assert seed[0]['content'][1]['type'] == 'image', "seed must be the raw store, not the LLM view"
-    assert sm._rows_state['story_x'] == {"offset": 0, "count": 2}
+    # the watermark rides on the override's OWN list (2026-10-08): the shared
+    # _rows_state[name] is the active lane's and is never written from a seed
+    assert sess['history']._rows_state == {"offset": 0, "count": 2}
+    assert 'story_x' not in sm._rows_state
     from core.chat import stream_brain
     tok = stream_brain.set_override(sess)
     try:
@@ -432,7 +442,7 @@ def test_stream_session_seed_is_raw_and_first_save_appends(tmp_path):
     data = sm.export_chat('story_x')
     assert [m['role'] for m in data['messages']] == ['user', 'assistant', 'user', 'assistant']
     assert data['messages'][0]['content'][1]['type'] == 'image', "image row must survive the override save"
-    assert sm._rows_state['story_x'] == {"offset": 0, "count": 4}
+    assert sess['history']._rows_state == {"offset": 0, "count": 4}
 
 
 def test_stream_session_refuses_chat_with_unreadable_rows(tmp_path):

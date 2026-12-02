@@ -3,10 +3,12 @@ import * as api from '../api.js';
 import * as ui from '../ui.js';
 import * as audio from '../audio.js';
 import * as chat from '../chat.js';
+import { stripThink } from '../shared/think.js';
 import {
     getIsProc,
     getTtsEnabled,
     getPromptPrivacyRequired,
+    getPrivateGate,
     setProc,
     setAbortController,
     setIsCancelling,
@@ -22,16 +24,36 @@ export async function handleTrash(idx) {
     if (len !== null) setHistLen(len);
 }
 
-export async function handleRegen(idx) {
-    if (getIsProc()) {
-        console.log('Regenerate blocked: isProc is true');
+// The private gate, read off a FRESH status (a stale painted flag here loses
+// a reply: regen deletes before the server can refuse). Opens the picker.
+async function _gated() {
+    const { gateFrom, openPrivatePicker } = await import('../shared/private-picker.js');
+    if (getPrivateGate() || gateFrom(await api.fetchStatus().catch(() => null))) {
+        openPrivatePicker({ reason: 'send' });
+        return true;
+    }
+    return false;
+}
+
+// One regen at a time from this tab, from the click: busy is only set after
+// the history fetch, so a slow link let a second confirmed click start a
+// second flow that hid Stop for the first (hunt 21).
+let _regenning = false;
+
+// ask: false when it was typed (/retry): the words already said so.
+export async function handleRegen(idx, ask = true) {
+    if (getIsProc() || _regenning) {
+        console.log('Regenerate blocked: busy');
         return;
     }
     // Same guard as handleSend — and it must run BEFORE chat.handleRegen,
     // which deletes the old reply before streaming (a backend refusal after
     // that point loses the message).
+    // The private gate too: the server refuses a public-chat turn while the
+    // vault is open, and by then the old reply would already be gone.
+    if (await _gated()) return;
     if (getPromptPrivacyRequired()) {
-        ui.showToast('This prompt is marked private — toggle the eyeball to make this chat private', 'error');
+        ui.showToast('This prompt is marked private — unlock the vault (🔒) to talk with it', 'error');
         return;
     }
     console.log(`Regenerating message ${idx}`);
@@ -41,7 +63,10 @@ export async function handleRegen(idx) {
     // mirror (main.js gates on !getAbortController()), so a live foreign
     // turn never flipped isProc and regen proceeded into a 409 AFTER
     // deleting the turn (S1 #3, hunt 2026-08-30).
-    if (!confirm('Regenerate this response?')) return;
+    if (ask && !confirm('Regenerate this response?')) return;
+    // again AFTER the dialog: it can sit open while the vault opens in
+    // another tab, and the delete below runs before the server's refusal
+    if (ask && await _gated()) return;
 
     // Regen means "that answer was wrong" — cut its voice at the click, not
     // at the new turn's first chunk (a slow CPU = 10s+ of the wrong answer
@@ -49,25 +74,29 @@ export async function handleRegen(idx) {
     // last answer until the new voice arrives. Krem's ruling A, 2026-09-08.
     audio.stop(true);
 
-    const abortController = new AbortController();
-    setAbortController(abortController);
-    setIsCancelling(false);
+    _regenning = true;
+    try {
+        const abortController = new AbortController();
+        setAbortController(abortController);
+        setIsCancelling(false);
 
-    const audioFn = getTtsEnabled() ? audio.playText : null;
+        const audioFn = getTtsEnabled() ? audio.playText : null;
 
-    const len = await chat.handleRegen(
-        idx, 
-        setProc, 
-        audioFn, 
-        refresh, 
-        abortController,
-        getIsCancelling
-    );
-    
-    if (len !== null) setHistLen(len);
+        const len = await chat.handleRegen(
+            idx,
+            setProc,
+            audioFn,
+            refresh,
+            abortController,
+            getIsCancelling
+        );
+
+        if (len !== null) setHistLen(len);
+    } finally {
+        _regenning = false;
+    }
 }
 
-const THINK_RE = /<(?:seed:)?think[^>]*>[\s\S]*?<\/(?:seed:think|seed:cot_budget_reflect|think)>/gi;
 const _msgEls = () => document.querySelectorAll('#chat-container .message:not(.status):not(.error)');
 
 // Edit wave (2026-09-10): the editor shows the prose only (thinking stays on
@@ -89,7 +118,7 @@ export async function handleEdit(idx) {
         const last = msg.parts.filter(p => p.type === 'content').pop();
         text = last ? (last.text || '') : '';
     }
-    text = text.replace(THINK_RE, '').trim();
+    text = stripThink(text);
     if (!text) {
         ui.showToast('Nothing to edit here — that reply is thinking only', 'warning');
         return;
@@ -127,13 +156,14 @@ export async function handleEdit(idx) {
     });
 }
 
-export async function handleContinue(idx) {
+export async function handleContinue(idx, ask = true) {
     if (getIsProc()) {
         console.log('Continue blocked: isProc is true');
         return;
     }
+    if (await _gated()) return;
     console.log(`Continuing message ${idx}`);
-    
+
     const abortController = new AbortController();
     setAbortController(abortController);
     setIsCancelling(false);
@@ -146,7 +176,8 @@ export async function handleContinue(idx) {
         audioFn, 
         refresh, 
         abortController,
-        getIsCancelling
+        getIsCancelling,
+        ask
     );
     
     if (len !== null) setHistLen(len);

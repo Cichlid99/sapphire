@@ -271,7 +271,7 @@ def test_images_ephemeral_persists_the_words_only():
         sc.images_ephemeral = True
         list(sc.chat_stream('the cue', images=frames))
         mock_main._build_base_messages.assert_called_with('the cue', images=frames, files=None)   # the model saw them
-        sm.add_user_message.assert_called_once_with('the cue')                                    # the row did not
+        sm.add_user_message.assert_called_once_with('the cue', source=None)                                    # the row did not
         sm.reset_mock(); mock_main._build_base_messages.reset_mock()
         provider.chat_completion_stream.return_value = iter([{'type': 'content', 'text': 'ok'}, {'type': 'done', 'response': None}])
         sc2 = StreamingChat(mock_main)
@@ -311,7 +311,30 @@ def test_think_loop_is_cancelled_and_the_pair_dropped():
     llm.session_manager.remove_last_messages.assert_called_once_with(2)     # the cue + the think-only row
     end = published[-1][1]
     assert end['text'] == '' and end['speak'] is None and end['dropped'] is True
+    assert end['why'] == f'thinking never finished (past {cadence.THINK_BUDGET_CHARS} chars with no words, cut off here)'
     sysobj.tts.speak.assert_not_called()
+
+
+def test_a_length_death_is_named_for_the_asker():
+    """A reasoning model that thinks to the model's own ceiling (finish=length, no words)
+    is not the budget cut and not a pass: the END event and the turn report say which
+    (a room host across the network got '(she said nothing)' for all three, 2026-10-12)."""
+    events = [{'type': 'content', 'text': '<think>and on and on'},
+              {'type': 'final', 'text': '<think>and on and on', 'cancelled': False, 'finish': 'length'}]
+    sysobj, stream, llm = _system(events, active='c', rows=2)
+    llm.session_manager.remove_last_messages.return_value = True
+    cadence._system = sysobj
+    published, seen = [], []
+    with patch('core.cadence.publish', side_effect=lambda et, data=None: published.append((et, data))):
+        out = cadence.run_turn('c', 'cue', on_event=seen.append)
+    assert out == ''
+    end = published[-1][1]
+    assert end['dropped'] is True and end['tools'] == []
+    assert end['why'] == 'the model hit its reply token limit (finish=length) before any words'
+    # the report comes after the engine's events, for a door's asker (an MCP ask)
+    assert seen[-1] == {'type': 'turn_report', 'text': '', 'tools': [], 'finish': 'length',
+                        'why': 'the model hit its reply token limit (finish=length) before any words'}
+    assert [e['type'] for e in seen] == ['content', 'final', 'turn_report']
 
 
 def test_think_only_answer_is_a_no_answer_and_stays_when_not_live():
@@ -406,6 +429,7 @@ def test_tool_only_turn_is_an_answer_not_a_drop():
     llm.session_manager.remove_last_messages.assert_not_called()
     end = published[-1][1]
     assert end['dropped'] is False and end['speak'] is None and end['text'] == ''
+    assert end['why'] == 'ran poker_move and ended without words' and end['tools'] == ['poker_move']
     sysobj.tts.speak.assert_not_called()
 
 
@@ -424,3 +448,298 @@ def test_refused_turn_is_never_her_answer():
     assert end['text'] == '' and end['speak'] is None
     sysobj.tts.speak.assert_not_called()
     llm.session_manager.remove_last_messages.assert_not_called()
+
+
+# ── the device lane (satellites, 2026-09-27) ────────────────────────────────
+
+def test_run_turn_device_lane_speaks_on_that_device():
+    sysobj, stream, llm = _system([{'type': 'final', 'text': 'It is noon.', 'cancelled': False}])
+    llm.session_manager.get_settings_for.return_value = {'private_chat': False, 'tts': 'x'}
+    cadence._system = sysobj
+    published = []
+    with patch('core.cadence.publish', side_effect=lambda et, data=None: published.append((et, data))), \
+         patch('core.devices.voice.say', return_value=('Said there', True)) as say:
+        out = cadence.run_turn('kitchen-chat', 'what time is it', speak='device:kitchen', source='device:kitchen')
+    assert out == 'It is noon.'
+    say.assert_called_once_with('kitchen', 'It is noon.',
+                                chat_settings={'private_chat': False, 'tts': 'x'})
+    sysobj.tts.speak.assert_not_called()                 # never on this machine's speakers too
+    assert published[0][1]['source'] == 'device:kitchen'
+    assert published[-1][1]['speak'] == 'device:kitchen'
+
+
+def test_run_turn_takes_a_brain_hands_out_the_stream_and_can_run_quiet():
+    """A room's seat turn (core/rooms.py, 2026-10-12): the caller's brain goes on the
+    stream, the stream is handed out the moment it exists (Stop, a seat clock), and
+    quiet=True publishes no VOICE_TURN event - the caller paints the turn itself."""
+    events = [{'type': 'content', 'text': 'Hi.'}, {'type': 'final', 'text': 'Hi.', 'cancelled': False}]
+    sysobj, stream, llm = _system(events)
+    cadence._system = sysobj
+    held, published = [], []
+    brain = {'chat': 'c', 'settings': {}, 'system_prompt': 'p', 'tools': None, 'history': []}
+    with patch('core.cadence.publish', side_effect=lambda et, data=None: published.append((et, data))):
+        out = cadence.run_turn('c', 'cue', brain=brain, on_stream=held.append, quiet=True)
+    assert out == 'Hi.' and held == [stream] and stream.brain is brain and published == []
+    # loud by default, no brain set
+    sysobj2, stream2, _ = _system(events)
+    cadence._system = sysobj2
+    with patch('core.cadence.publish', side_effect=lambda et, data=None: published.append((et, data))):
+        cadence.run_turn('c', 'cue')
+    assert not hasattr(stream2, 'brain')
+    assert [et for et, _ in published] == ['voice_turn_start', 'voice_turn_chunk', 'voice_turn_end']
+
+
+def test_run_turn_shows_its_own_events_to_the_hook():
+    events = [{'type': 'tool_start', 'name': 'web_search'}, {'type': 'tool_end', 'name': 'web_search'},
+              {'type': 'final', 'text': 'Done.', 'cancelled': False}]
+    sysobj, stream, llm = _system(events)
+    cadence._system = sysobj
+    seen = []
+    with patch('core.cadence.publish'):
+        assert cadence.run_turn('c', 'cue', on_event=seen.append) == 'Done.'
+    # ...and, after them, the turn's own report (what she said, the tools, why nothing)
+    assert [e['type'] for e in seen] == ['tool_start', 'tool_end', 'final', 'turn_report']
+    assert seen[-1] == {'type': 'turn_report', 'text': 'Done.', 'why': '', 'tools': ['web_search'], 'finish': None}
+    sysobj2, _, _ = _system(events)
+    cadence._system = sysobj2
+
+    def broken(event):
+        raise RuntimeError('hook fell over')
+    with patch('core.cadence.publish'):
+        assert cadence.run_turn('c', 'cue', on_event=broken) == 'Done.'     # the turn still stands
+
+
+def test_an_unreachable_chat_is_refused_before_anything_is_published():
+    # A missing, sealed or unreadable chat (settings None) used to get its
+    # text published as VOICE_TURN_START and only then be refused inside the
+    # engine (scout C, 2026-10-06). Now it is refused first, quietly.
+    sysobj, stream, llm = _system([{'type': 'final', 'text': 'Hi', 'cancelled': False}])
+    llm.session_manager.get_settings_for.return_value = None       # a sealed chat
+    cadence._system = sysobj
+    with patch('core.cadence.publish') as pub, pytest.raises(RuntimeError, match="isn't reachable"):
+        cadence.run_turn('c', 'cue', speak='device:pi')
+    pub.assert_not_called()
+    llm.begin_stream.assert_not_called()
+
+
+def test_device_lane_fails_closed_and_quietly():
+    sysobj, stream, llm = _system([{'type': 'final', 'text': 'Hi', 'cancelled': False}])
+    llm.session_manager.get_settings_for.return_value = {'private_chat': True}   # a private chat
+    cadence._system = sysobj
+    with patch('core.cadence.publish'), \
+         patch('core.devices.voice.say', side_effect=RuntimeError('satellite fell over')) as say:
+        assert cadence.run_turn('c', 'cue', speak='device:pi') == 'Hi'      # the turn still stands
+    assert say.call_args.kwargs['chat_settings'] == {'private_chat': True}
+    sysobj2, _, _ = _system([{'type': 'final', 'text': 'partial', 'cancelled': True}])
+    cadence._system = sysobj2
+    with patch('core.cadence.publish'), patch('core.devices.voice.say') as say2:
+        cadence.run_turn('c', 'cue', speak='device:pi')
+    say2.assert_not_called()                                           # cancelled = not spoken
+
+
+# --- the device lane, sentence by sentence -------------------------------------------
+
+def test_stream_speech_makes_her_voice_as_she_writes_and_skips_the_whole_say():
+    events = [{'type': 'content', 'text': 'It is noon. '},
+              {'type': 'tts_chunk', 'audio_b64': 'QUJD', 'content_type': 'audio/ogg', 'index': 0},
+              {'type': 'content', 'text': 'The sun is out.'},
+              {'type': 'tts_chunk', 'audio_b64': 'REVG', 'content_type': 'audio/ogg', 'index': 1},
+              {'type': 'final', 'text': 'It is noon. The sun is out.', 'cancelled': False}]
+    sysobj, stream, llm = _system(events)
+    llm.session_manager.get_settings_for.return_value = {'private_chat': False, 'tts': 'x'}
+    cadence._system = sysobj
+    seen = []
+    with patch('core.cadence.publish'), patch('core.devices.voice.say') as say:
+        out = cadence.run_turn('kitchen-chat', 'what time is it', speak='device:kitchen',
+                               source='device:kitchen', on_event=seen.append, stream_speech=True)
+    assert out == 'It is noon. The sun is out.'
+    assert stream.suppress_tts is False                  # the pump runs for this turn
+    assert stream.tts_split_override == 'sentence'
+    assert stream.tts_force is True
+    assert stream.tts_chat_settings == {'private_chat': False, 'tts': 'x'}   # THIS chat gates it
+    assert [e['type'] for e in seen if e['type'] == 'tts_chunk'] == ['tts_chunk', 'tts_chunk']
+    say.assert_not_called()                              # already spoken, sentence by sentence
+
+
+def test_stream_speech_falls_back_to_the_whole_reply_when_no_sentence_was_made():
+    sysobj, stream, llm = _system([{'type': 'content', 'text': 'Hi.'},
+                                   {'type': 'final', 'text': 'Hi.', 'cancelled': False}])
+    llm.session_manager.get_settings_for.return_value = {'private_chat': True}
+    cadence._system = sysobj
+    with patch('core.cadence.publish'), \
+         patch('core.devices.voice.say', return_value=('Said there', True)) as say:
+        assert cadence.run_turn('c', 'cue', speak='device:pi', stream_speech=True) == 'Hi.'
+    say.assert_called_once_with('pi', 'Hi.', chat_settings={'private_chat': True})
+
+
+def test_stream_speech_means_nothing_off_a_device_lane():
+    sysobj, stream, llm = _system([{'type': 'final', 'text': 'Hi.', 'cancelled': False}])
+    cadence._system = sysobj
+    with patch('core.cadence.publish'):
+        cadence.run_turn('c', 'cue', speak='speakers', stream_speech=True)
+    assert stream.suppress_tts is True                   # the speakers lane speaks whole, as before
+    sysobj.tts.speak.assert_called_once()
+
+
+def test_a_turn_with_tools_answers_with_every_round_of_her_prose():
+    """Round one says 'let me look', a tool runs, round two has the answer.
+    The engine's `final` carries round two only; her message is both (over
+    MCP, Blue saw only Purple's second half - 2026-10-03)."""
+    events = [{'type': 'content', 'text': 'Let me check '}, {'type': 'content', 'text': 'the weather.'},
+              {'type': 'tool_start', 'name': 'web_search'}, {'type': 'tool_end', 'name': 'web_search'},
+              {'type': 'tool_start', 'name': 'get_website'}, {'type': 'tool_end', 'name': 'get_website'},
+              {'type': 'content', 'text': 'It is 64 and clear.'},
+              {'type': 'final', 'text': 'It is 64 and clear. (hooked)', 'cancelled': False}]
+    sysobj, stream, llm = _system(events)
+    cadence._system = sysobj
+    with patch('core.cadence.publish') as publish:
+        out = cadence.run_turn('c', 'weather?')
+    assert out == 'Let me check the weather.\n\nIt is 64 and clear. (hooked)'      # final stands for the last round only
+    assert publish.call_args.args[1]['text'] == out
+
+
+def test_a_tool_round_with_no_words_adds_nothing():
+    events = [{'type': 'tool_start', 'name': 'x'}, {'type': 'tool_end', 'name': 'x'},
+              {'type': 'content', 'text': '<think>hm</think>'}, {'type': 'tool_start', 'name': 'y'}, {'type': 'tool_end', 'name': 'y'},
+              {'type': 'content', 'text': 'Done.'}, {'type': 'final', 'text': 'Done.', 'cancelled': False}]
+    sysobj, stream, llm = _system(events)
+    cadence._system = sysobj
+    with patch('core.cadence.publish'):
+        assert cadence.run_turn('c', 'go') == 'Done.'
+
+
+def test_a_refused_turn_keeps_none_of_the_rounds():
+    events = [{'type': 'content', 'text': 'Starting.'}, {'type': 'tool_start', 'name': 'x'}, {'type': 'tool_end', 'name': 'x'},
+              {'type': 'final', 'text': 'refused', 'cancelled': False, 'error': True}]
+    sysobj, stream, llm = _system(events)
+    cadence._system = sysobj
+    with patch('core.cadence.publish'), pytest.raises(RuntimeError, match='refused'):
+        cadence.run_turn('c', 'go')
+
+
+def test_keep_prompt_keeps_the_row_when_the_answer_is_empty_or_stopped():
+    """A door's text item (an agent's report, an MCP message, a call
+    transcript) rides run_turn through the inbox; its prompt row IS the
+    record. Stop on her reply used to erase the report itself (day-ruiner
+    scout, 2026-10-07). Cadence's own prompts keep the old rule."""
+    events = [{'type': 'final', 'text': '', 'cancelled': True}]
+    sysobj, stream, llm = _system(events, active='c', rows=2)
+    llm.session_manager.remove_last_messages.return_value = True
+    cadence._system = sysobj
+    with patch('core.cadence.publish'):
+        out = cadence.run_turn('c', '[Agent Forge (claude_code) — done in 2m; not typed by the user]\nAll tests pass.',
+                               speak=None, source='agent:claude_code', keep_prompt=True)
+    assert out == ''
+    llm.session_manager.remove_last_messages.assert_not_called()
+    # the inbox's text items ask for it
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / 'core' / 'chat' / 'inbox.py').read_text(encoding='utf-8')
+    assert 'keep_prompt=True' in src
+
+
+def test_run_turn_publishes_its_tool_calls_so_the_tab_paints_them_live():
+    """Krem, 2026-10-08: an agent-report turn showed think › think › prose
+    live; the tool calls between them appeared only after a refresh. The engine's
+    tool_start/tool_end reach run_turn; they ride the bus now, the same gate
+    (chat, foreign) as the chunks, ephemeral like them."""
+    sysobj, stream, llm = _system([{'type': 'content', 'text': 'checking '},
+                                   {'type': 'tool_start', 'id': 'c1', 'name': 'agent_peek', 'args': {'agent': 'Delta'}},
+                                   {'type': 'tool_end', 'id': 'c1', 'name': 'agent_peek', 'result': 'done', 'error': False},
+                                   {'type': 'content', 'text': 'all good.'},
+                                   {'type': 'final', 'text': 'all good.', 'cancelled': False}])
+    cadence._system = sysobj
+    published = []
+    with patch('core.cadence.publish', side_effect=lambda et, data=None: published.append((et, data))):
+        cadence.run_turn('c', 'the report')
+    names = [et for et, _ in published]
+    assert names == ['voice_turn_start', 'voice_turn_chunk', 'voice_turn_tool', 'voice_turn_tool',
+                     'voice_turn_chunk', 'voice_turn_end']
+    start, end = published[2][1], published[3][1]
+    assert start == {'message_id': published[0][1]['message_id'], 'chat': 'c', 'foreign': True, 'phase': 'start',
+                     'id': 'c1', 'name': 'agent_peek', 'args': {'agent': 'Delta'}}
+    assert end['phase'] == 'end' and end['result'] == 'done' and end['error'] is False and end['chat'] == 'c'
+    from core.event_bus import EventBus
+    assert 'voice_turn_tool' in EventBus._EPHEMERAL_TYPES, 'tool args/results are chat content: never replayed'
+    from pathlib import Path
+    js = (Path(__file__).resolve().parent.parent / 'interfaces' / 'web' / 'static' / 'main.js').read_text(encoding='utf-8')
+    handler = js.split("eventBus.on('voice_turn_tool'")[1].split("eventBus.on('voice_turn_end'")[0]
+    assert '_notMine(data) || _roomsNotMine(data) || !_voiceTurnActive' in handler and 'ui.startTool(' in handler and 'ui.endTool(' in handler
+
+
+# ── touch: a player turn restarts her clock (2026-10-10) ────────────────────
+
+def test_touch_restarts_the_clock_and_ignores_her_own_turn():
+    cadence.arm('c', mode='timer', min_s=100, max_s=100)
+    rec = cadence._records['c']
+    rec['next_at'] = cadence._now() + 1          # about to fire
+    rec['skips'] = 3
+    st = cadence.touch('c')
+    assert st['armed'] and 99 <= st['next_in'] <= 100
+    assert rec['skips'] == 0 and rec['last_at'] is not None
+    # her own turn in flight: not a touch — _fire owns that clock
+    rec['running'] = True
+    rec['next_at'] = cadence._now() + 1
+    assert cadence.touch('c') is None and rec['next_at'] - cadence._now() <= 1
+    assert cadence.touch('nobody') is None
+    # a pending moment waits the min gap from the touch too
+    rec['running'] = False
+    cadence.touch('c')
+    cadence.poke('c', 'a moment')
+    assert not cadence._due(rec, cadence._now())
+
+
+def test_turn_end_on_the_bus_touches_only_armed_chats():
+    cadence.arm('c', mode='timer', min_s=100, max_s=100)
+    rec = cadence._records['c']
+    rec['next_at'] = cadence._now() + 1
+    cadence._on_turn_end({'type': 'ai_typing_end', 'data': {'chat': 'other', 'foreign': True}})
+    assert rec['next_at'] - cadence._now() <= 1
+    cadence._on_turn_end({'type': 'ai_typing_end', 'data': {'chat': 'c', 'foreign': False}})
+    assert rec['next_at'] - cadence._now() > 90
+    cadence._on_turn_end({'data': {}})
+    cadence._on_turn_end(None)
+
+
+def test_start_registers_the_turn_end_hook_once(monkeypatch):
+    calls = []
+
+    class Bus:
+        def on(self, types, fn):
+            calls.append((tuple(types), fn))
+
+    class T:
+        def __init__(self, *a, **k): pass
+        def start(self): pass
+        def is_alive(self): return True
+
+    monkeypatch.setattr('core.event_bus.get_event_bus', lambda: Bus())
+    monkeypatch.setattr(cadence.threading, 'Thread', T)
+    monkeypatch.setattr(cadence, '_listening', False)
+    monkeypatch.setattr(cadence, '_thread', None)
+    cadence.start(object())
+    cadence.start(object())
+    assert calls == [((cadence.Events.AI_TYPING_END,), cadence._on_turn_end)]
+
+
+def test_a_failed_turn_raises_the_cause_in_words():
+    """A seat with no model loaded in LM Studio (opening night, 2026-10-13): the
+    provider's 400 reached the room as "RuntimeError" and the words sat in the
+    journal. The error a turn raises is in words where its shape is known
+    (friendly_llm_error), the raw name and text only when it is not."""
+    class _BadRequest(Exception):
+        status_code = 400
+
+    def _dies(err):
+        yield {'type': 'content', 'text': ''}
+        raise err
+    lms = _BadRequest("Error code: 400 - {'error': {'message': \"No models loaded. Please load a model in the "
+                      "developer page or use the 'lms load' command.\", 'param': 'model'}}")
+    sysobj, stream, llm = _system(_dies(lms), active='c')
+    cadence._system = sysobj
+    with patch('core.cadence.publish'), pytest.raises(RuntimeError, match='^LM Studio has no model loaded. Open LM Studio'):
+        cadence.run_turn('c', 'cue')
+    llm.end_stream.assert_called_once_with('sid', 'c')
+    sysobj, stream, llm = _system(_dies(ValueError('the stream broke')), active='c')
+    cadence._system = sysobj
+    with patch('core.cadence.publish'), pytest.raises(RuntimeError, match='^ValueError: the stream broke$'):
+        cadence.run_turn('c', 'cue')

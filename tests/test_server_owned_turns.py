@@ -2,6 +2,7 @@
 viewers. Born from a phone locking mid-reply — the SSE socket dropped, the
 route generator was closed, the engine's finally wrote "[Cancelled during
 tool execution]" with nobody pressing Stop. Record: tmp/server-owned-turns-plan.md."""
+import json
 import threading
 import time
 from unittest.mock import MagicMock, patch
@@ -138,6 +139,40 @@ def test_cancel_before_llm_done_ends_the_turn_and_closes_the_engine():
     rest = list(it)
     assert rest == [{'type': 'turn_end', 'cancelled': True, 'seq': 2}]
     assert log == ['closed']          # the engine was closed by the TURN, after the cancel
+
+
+def test_the_lane_frees_at_llm_done_while_the_audio_tail_still_runs():
+    """Krem on server Sapph (2026-10-08): three queued messages popped only
+    after he stopped her TTS. Turn.llm_done is the lane's end: set the moment
+    the llm_done event passes, while the tail (tts_chunk...) is still being
+    fed and `done` is not."""
+    import queue as _q
+    q = _q.Queue()
+    s = FakeStream()
+    t = Turn(s, fed_gen(q))
+    v = t.attach(audio=True)
+    t.start()
+    it = iter(v)
+    q.put({'type': 'content', 'text': 'words'})
+    assert next(it)['text'] == 'words'
+    assert not t.llm_done.is_set()
+    s.llm_done = True
+    q.put({'type': 'llm_done', 'tts_streamed': True})
+    assert next(it)['type'] == 'llm_done'
+    assert t.llm_done.wait(2), "the lane must free on llm_done"
+    assert not t.done.is_set(), "...while the turn itself still runs its tail"
+    q.put({'type': 'tts_chunk', 'audio_b64': 'zz'})     # the tail goes on
+    assert next(it)['type'] == 'tts_chunk'
+    q.put(None)
+    assert t.done.wait(2)
+
+
+def test_a_cancel_or_error_before_llm_done_frees_the_lane_too():
+    s = FakeStream()
+    t = Turn(s, gen_of([{'type': 'content', 'text': 'x'}], raise_after=0))
+    t.attach(audio=True)
+    t.start()
+    assert t.done.wait(2) and t.llm_done.is_set()
 
 
 def test_cancel_after_llm_done_is_a_clean_done():
@@ -342,6 +377,9 @@ def test_stream_route_wire_format_unchanged_plus_seq(client, mock_system):
     r = c.post('/api/chat/stream', json={'text': 'hi'}, headers={'X-CSRF-Token': csrf})
     assert r.status_code == 200
     lines = [l for l in r.text.split('\n') if l.startswith('data: ')]
+    # one line precedes the engine's: the turn's ticket (reattach-by-ticket, 2026-10-07)
+    assert '"type": "ticket"' in lines[0] and '"ticket": "' in lines[0]
+    lines = lines[1:]
     assert '"type": "content", "text": "hello", "seq": 1' in lines[0]
     assert '"type": "tool_start"' in lines[1] and '"type": "tool_end"' in lines[2]
     assert '"type": "llm_done"' in lines[3] and '"seq": 4' in lines[3]
@@ -362,7 +400,8 @@ def test_stream_route_engine_raise_is_an_error_line(client, mock_system):
     mock_system.llm_chat.begin_stream.return_value = (stream, 'sid1', 'trinity')
     r = c.post('/api/chat/stream', json={'text': 'hi'}, headers={'X-CSRF-Token': csrf})
     assert r.status_code == 200
-    assert r.text.rstrip().endswith('{"error": "kaboom", "seq": 2}')
+    last = json.loads(r.text.rstrip().rsplit('data: ', 1)[1])
+    assert last['seq'] == 2 and last['error'].startswith('Something went wrong') and '(kaboom)' in last['error']
     mock_system.llm_chat.end_stream.assert_called_once()
 
 
@@ -403,6 +442,77 @@ def test_attach_route_replays_since_text_only(client, mock_system):
     assert 'tts_chunk' not in r.text and 'tts_stream_start' not in r.text
 
 
+def test_attach_by_ticket_finds_this_tabs_turn_whatever_runs_on_the_chat(client, mock_system):
+    """Krem codes from his phone through her; the screen lock drops the socket.
+    By chat the tab rejoined whatever turn was live on the chat - another one's
+    once the inbox ran turns back to back (race scout, 2026-10-07). By TICKET it
+    rejoins its own: live → attach since; finished → 204; unknown → 404."""
+    from core.routes import chat as route
+    import concurrent.futures as cf
+    c, csrf = client
+    sm = mock_system.llm_chat.session_manager
+    sm.is_chat_hidden.return_value = False
+    sm.read_chat_settings.return_value = {}
+    mine, _ = _finished_turn()
+    other = MagicMock()                                   # the chat's current live turn: NOT ours
+    mock_system.llm_chat.live_turn.return_value = other
+    route._ticket_note('tk-live', chat='trinity', turn=mine)
+    r = c.post('/api/chat/attach', json={'chat': 'trinity', 'since': 4, 'ticket': 'tk-live'}, headers={'X-CSRF-Token': csrf})
+    assert r.status_code == 200
+    lines = [l for l in r.text.split('\n') if l.startswith('data: ')]
+    # the first line says whether this viewer hears her (owner follow, 2026-10-08); then the ring
+    assert lines[0] == 'data: {"type": "attached", "audio": false, "seq": 8}'
+    assert '"text": "world"' in lines[1] and lines[-1] == 'data: {"done": true, "ephemeral": false, "seq": 8}'
+    other.attach.assert_not_called()
+    # finished while the tab was away: the ring still replays the tail it missed
+    route._ticket_note('tk-done', chat='trinity', turn=mine, ended=time.monotonic())
+    r = c.post('/api/chat/attach', json={'ticket': 'tk-done', 'since': 7}, headers={'X-CSRF-Token': csrf})
+    assert r.status_code == 200 and r.text.strip().endswith('data: {"done": true, "ephemeral": false, "seq": 8}')
+    # ran and was forgotten (ticket kept, turn gone)
+    route._ticket_note('tk-gone', chat='trinity', ended=time.monotonic())
+    assert c.post('/api/chat/attach', json={'ticket': 'tk-gone'}, headers={'X-CSRF-Token': csrf}).status_code == 204
+    # never heard of it (a restart)
+    assert c.post('/api/chat/attach', json={'ticket': 'tk-nope'}, headers={'X-CSRF-Token': csrf}).status_code == 404
+    # still queued: 202 + position, and the body CLOSES - no socket is held for a
+    # waiting turn; the tab follows the bus (2026-10-08)
+    from core.chat import inbox
+    item = inbox.Item(run=lambda: None, source='web', lane='now')
+    route._ticket_note('tk-queued', chat='trinity', item=item, started=cf.Future())
+    r = c.post('/api/chat/attach', json={'ticket': 'tk-queued'}, headers={'X-CSRF-Token': csrf})
+    assert r.status_code == 202 and r.json()['state'] == 'queued'
+    # dropped before the tab came back: nothing to attach to
+    gone = inbox.Item(run=lambda: None, source='web', lane='now')
+    gone.reply.set_exception(RuntimeError('dropped'))
+    route._ticket_note('tk-dropped', chat='trinity', item=gone, started=cf.Future())
+    assert c.post('/api/chat/attach', json={'ticket': 'tk-dropped'}, headers={'X-CSRF-Token': csrf}).status_code == 204
+
+
+def test_owner_follow_hears_her_only_before_her_voice_started(client, mock_system):
+    """The owner tab asks to HEAR the turn it follows (audio=true). Granted while
+    nothing has been spoken; once the pump started, the tab gets text only and
+    speaks the finished reply once - a tail with no head is worse than a whole."""
+    from core.routes import chat as route
+    c, csrf = client
+    sm = mock_system.llm_chat.session_manager
+    sm.is_chat_hidden.return_value = False
+    sm.read_chat_settings.return_value = {}
+    live = Turn(_mock_stream([]), iter([]), label='t')      # not started: still "live" for attach
+    live.stream.tts_pump = MagicMock(_stream_started=False)
+    route._ticket_note('tk-hear', chat='trinity', turn=live)
+    v_calls = []
+    real_attach = live.attach
+    live.attach = lambda since=None, audio=False: (v_calls.append(audio), real_attach(since=since, audio=audio))[1]
+    threading.Timer(0.2, live.start).start()
+    r = c.post('/api/chat/attach', json={'ticket': 'tk-hear', 'since': 0, 'audio': True}, headers={'X-CSRF-Token': csrf})
+    assert r.status_code == 200 and '"type": "attached", "audio": true' in r.text and v_calls == [True]
+    spoken = Turn(_mock_stream([]), iter([]), label='t2')
+    spoken.stream.tts_pump = MagicMock(_stream_started=True)
+    route._ticket_note('tk-late', chat='trinity', turn=spoken)
+    threading.Timer(0.2, spoken.start).start()
+    r = c.post('/api/chat/attach', json={'ticket': 'tk-late', 'since': 0, 'audio': True}, headers={'X-CSRF-Token': csrf})
+    assert r.status_code == 200 and '"type": "attached", "audio": false' in r.text
+
+
 # ─── client contracts (source tripwires) ────────────────────────────────────
 
 def _src(rel):
@@ -415,9 +525,23 @@ def test_client_treats_a_dead_feed_as_lost_not_finished():
     assert 'gotContent ? finishTurn()' not in api           # H6: EOF-before-done is not success
     assert '_feedLost(' in api and 'export const attachTurn' in api
     assert "handlers.lastSeq = data.seq" in api
+    # a silent wire is a dead wire: the reader cancels itself past STALL_MS (iOS
+    # half-dead fetch, 2026-10-08) and the server heartbeats every live viewer
+    assert 'const STALL_MS = 45000' in api and 'stall = setTimeout(() => { try { reader.cancel(); }' in api
+    from pathlib import Path
+    route = (Path(__file__).resolve().parents[1] / 'core' / 'routes' / 'chat.py').read_text(encoding='utf-8')
+    assert route.count('for event in viewer.events(KEEPALIVE_S):') == 2
     sh = _src('handlers/send-handlers.js')
-    assert "from '../features/viewer.js'" in sh and 'e.feedLost && !viewer' in sh
-    assert 'if (!viewer) setProc(false)' in sh
+    # the OWNER follows its own ticket (2026-10-08) - no viewer hand-off, no
+    # dead send arming the live slot: the stream's first line names the ticket,
+    # a lost feed calls ctl.follow(), and release() is the one place anything
+    # is given back, gated on still owning the slot
+    assert 'features/viewer.js' not in sh and 'becomeViewer' not in sh
+    assert "onTicket: (ticket, chat) =>" in sh and 'pending.set(ticket, ctl)' in sh
+    assert "if (ctl.state !== 'done') { ctl.state = 'lost'; ctl.follow(); }" in sh
+    assert "api.attachTurn(ctl.chat, ctl.lastSeq ?? 0, h, ctl.ticket," in sh
+    assert 'if (ctl.armed && ownsLive())' in sh and "await gone('unknown')" in sh
+    assert "if (data.type === 'ticket')" in api and 'ticket: ticket || null' in api
     chat = _src('chat.js')
     assert "document.getElementById('streaming-message')" in chat   # refresh hold
     assert chat.count('e.feedLost') == 2                             # regen + continue lanes

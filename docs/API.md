@@ -1,15 +1,15 @@
 # API Reference
 
-Sapphire runs a single FastAPI server on port 8073 (HTTPS). Every endpoint below requires authentication — either a browser session or an API key.
+Sapphire runs a single FastAPI server on port 8073 (HTTPS). Almost every endpoint needs a login: a browser session or an API token. The exceptions are listed under [Open routes](#open-routes).
 
-Routes are split across modules under `core/routes/`, plus a few app-level routes in `core/api_fastapi.py` (login/setup pages, avatar files, plugin web assets). This doc covers the full surface.
+Routes are split across modules under `core/routes/`, plus a few app-level routes in `core/api_fastapi.py` (pages, avatar files, plugin web assets, static mounts). Plugins add their own under `/api/plugin/{plugin}/…` and `/ws/plugin/{plugin}/…`.
 
 ## Authentication
 
 ### Browser Session
-Log in at `/login` with your password. Sessions last 30 days.
+Log in at `/login` with your password. Sessions last 30 days. A password change logs out every other session.
 
-### Named API Tokens (Programmatic Access — preferred)
+### Named API Tokens (Programmatic Access)
 For scripts, external tools, and integrations, mint a named token at **Settings > System > API Keys** (or `POST /api/system/api-tokens`) and send it as a Bearer header:
 
 ```bash
@@ -17,31 +17,48 @@ curl -k https://localhost:8073/api/status \
   -H "Authorization: Bearer $SAPPHIRE_TOKEN"
 ```
 
-The full token value is shown **once** at creation — copy it then. Listing shows only the last 4 characters; each token is individually revocable (`DELETE /api/system/api-tokens/{token_id}`). Prefer this over X-API-Key: named, revocable per caller, and it never exposes your password hash.
+The full token value is shown **once** at creation — copy it then. Listing shows only the last 4 characters; each token is individually revocable (`DELETE /api/system/api-tokens/{token_id}`).
 
-### X-API-Key (legacy)
-Older scripts and internal tools may still send the bcrypt password hash as a header:
+**Persona keys.** A token made with a `persona` works at `/mcp` only. Anywhere else it counts as no key (401 on an `/api/*` route), so a persona key can never act as a full admin key. See [MCP.md](MCP.md).
 
-```bash
-curl -k https://localhost:8073/api/status \
-  -H "X-API-Key: $(cat ~/.config/sapphire/secret_key)"
-```
+### Open routes
+No login needed:
 
-The key is the bcrypt hash stored in your config directory:
-
-| OS | Path |
-|----|------|
-| Linux | `~/.config/sapphire/secret_key` |
-| macOS | `~/Library/Application Support/Sapphire/secret_key` |
-| Windows | `%APPDATA%\Sapphire\secret_key` |
-
-This file is created during initial setup. To reset, delete it and restart Sapphire.
+| Route | Guard |
+|-------|-------|
+| `GET /api/health` | none; says only status, instance name, MCP on |
+| `GET/POST/PUT /api/events/webhook/{path}` | the webhook task's own secret (`X-Webhook-Secret` or GitHub-style `X-Hub-Signature-256`) when it has one; a task whose secret was cleared answers anyone who knows the path. 1 MB cap |
+| `GET /login`, `POST /login`, `GET /setup`, `POST /setup` | form CSRF field, 5 attempts per 60 s per IP |
+| `GET /favicon.ico`, `/static/*`, `/user-assets/*` (`user/public/`), `/user-fonts/*`, `/core-widgets/*` | static files |
+| The 12 device doors under `/api/devices/{id}/…` | the device's own key as Bearer (see [Devices](#devices)) |
 
 ### CSRF
-CSRF tokens are required for browser sessions on POST/PUT/DELETE requests. Bearer-token and X-API-Key auth **bypass CSRF** — no extra headers needed. The `/ws/conversation` WebSocket accepts session cookies only (same-origin enforced).
+A browser session sends `X-CSRF-Token` on every POST/PUT/PATCH/DELETE. It must equal the session's token, which the server stamps into the page it serves (there is no API to fetch it). A missing or wrong token is **403** "This page is out of date. Reload it and try again." `/login` and `/setup` carry it as the form field `csrf_token`. Bearer-token callers have no cookie and need no CSRF header.
+
+### WebSockets
+`/ws/conversation` and `/ws/plugin/{plugin}/{path}` accept the session cookie only (no Bearer), and the `Origin` must match `Host`. A refused handshake is accepted and closed with **4401**. `/ws/conversation` also closes 4409 (local conversation mode is on) and 4500 (the session could not start). Plugin sockets also close 4404 (no such socket), 4429 (that plugin already holds 8), 4410 (the plugin unloaded), 1011 (its handler crashed).
+
+### Status codes
+- **401**: no login on an `/api/*` route, or a persona key used on one.
+- **307**: no login on a page route, **or on `/mcp`**, redirects to `/login` (an MCP client with a missing or wrong token gets this redirect, not a 401). Before setup is done every route, `/api/*` included, redirects to `/setup`.
+- **403**: CSRF failure, a wrong vault passphrase, a wrong webhook secret. Never "not logged in".
 
 ### Rate Limiting
-5 attempts per 60 seconds per IP on auth endpoints.
+`/login` and `/setup`: 5 attempts per 60 s per IP. Other buckets count per session (its CSRF token), else per IP, and answer **429**:
+
+| Bucket | Limit per minute |
+|--------|------------------|
+| `/api/chat` + `/api/chat/stream` | 30 |
+| `/api/tts`, `/api/tts/stream`, `/api/tts/preview` (shared) | 30 |
+| `/api/transcribe` | 20 |
+| `/api/stt/vad-test` | 10 |
+| `/api/system/password` | 5 |
+| Devices (login routes) | 240 reads, 60 writes, 1200 glass frames |
+| IR codes, wake word library | 60 writes |
+| Device doors | 30 per door per caller address; `text` reads and `history` 600 |
+| Plugin routes `/api/plugin/*` | 60 GET, 30 other, per plugin per verb (`media: true` and `live: true` GETs unmetered) |
+| `/api/setup/easy/hello` | 10 |
+| `/api/setup/easy/say`, `listen`, `wake` (shared) | 30 |
 
 ---
 
@@ -51,20 +68,82 @@ CSRF tokens are required for browser sessions on POST/PUT/DELETE requests. Beare
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| GET | `/api/health` | Health check |
+| GET | `/api/health` | Health check, open. `name` when the instance has one, `mcp: true` when the MCP door is on |
 | GET | `/api/status` | Unified UI state (prompt, context, spice, TTS/STT readiness) |
 | GET | `/api/init` | Mega initialization (all toolsets, prompts, personas, spices, settings) |
+
+### MCP (Model Context Protocol)
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| POST | `/mcp` | Streamable HTTP MCP server, tools only, JSON answers, no session. Off until Settings > MCP Server turns it on (404). Bearer API token (a persona key works here and only here) or the browser session |
+| GET | `/mcp` | 405: the door opens no stream of its own |
+| DELETE | `/mcp` | 200: there is no session to end |
+| GET | `/api/mcp/tools` | Every tool with its state for the settings page: `{enabled, tools: [{name, description, module, plugin, emoji, scoped, exposed, own}]}` |
+
+The door speaks `initialize`, `ping`, `tools/list` and `tools/call`; notifications get 202. It always offers two tools of its own: `ask` (`text`, `chat`, `from`: a turn in that chat, made if missing, her answer as the result) and `tell` (the same without waiting). While Settings > MCP Server takes room invitations (`MCP_ROOM_INVITES`) it adds `room_invite`, `room_reset` and `room_update`. The rest are the tools ticked in settings; tools of plugins that declare scopes are not offered yet. Clients: another Sapphire added as a device, or `claude mcp add --transport http sapphire https://host:8073/mcp --header "Authorization: Bearer <token>"`. Full guide: [MCP.md](MCP.md).
+
+**Persona keys.** An API token made with a persona (`POST /api/system/api-tokens` with `persona`, or the picker under Settings > System > API Keys) is that persona at this door. The client never names a voice or a scope; both come from the persona. These tools are for the client outside and are not in her own toolkit:
+
+| Tool | What it does |
+|------|--------------|
+| `speak` (`text`) | Says the words on this machine's speakers in the persona's voice, pitch and speed. Returns when said. Waits for her own voice to end, holds the wake word off, and never changes her voice |
+| `ding` | Plays a short chime on this machine's speakers |
+| `listen` (`seconds`, 3 to 60) | Offered only when `MCP_SERVER_MIC` is on. A chime, then this machine's microphone records until the speaker stops; returns `Heard: "..."`. The wake word's stream is closed for the length of it and brought back after. Refused during a voice turn of her own, a live conversation, or a private chat with a cloud transcriber |
+| `memory_save`, `memory_search`, `memory_recent`, `memory_delete` | The persona's own memory scope and no other. Not offered when the persona's memory scope is `default`, `global` or unset: no key holds her scope |
+| `room_read`, `room_wait`, `room_post` | A seat at a chat room's door here (a seat added with `door: true`): read the room, wait up to 120 s for the turn, post the line. See [CHAT-ROOM.md](CHAT-ROOM.md) |
+
+`tools/mcp-bridge.py` is a stdio bridge to this door for clients that will not take a self-signed cert (Claude Code). It reads the token from `user/mcp-persona.token` (or `SAPPHIRE_MCP_TOKEN`, or the file named by `SAPPHIRE_MCP_TOKEN_FILE`, so two clients can each hold their own key), answers the handshake itself while she restarts, and serves the last tool list it saw.
 
 ### Chat
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| POST | `/api/chat` | Send message, get response |
-| POST | `/api/chat/stream` | Streaming SSE response — one turn per chat: a second stream while a turn is live on that chat returns **409**. Optional `chat` in the body addresses a chat BY NAME (a room's rail bound to its session): the active chat runs as before; any other chat runs pinned to its own stored settings, never the active pointer. Sealed → 409, missing → 404. `continue_from` (an assistant turn's timestamp) resumes the chat's last reply in place: no user row is sent or saved, the row is edited on success and untouched on Stop |
-| POST | `/api/chat/attach` | Rejoin the live turn on a chat after losing the feed (`{chat?, since?}`). Turns are server-owned: the engine runs on its own thread and a viewer leaving never ends it. Replays the turn's ring exact-once after `since` (every SSE line carries `seq`), then follows live in the same wire format — text only, audio is never replayed. **204** = no live turn on that chat; 404 unknown chat; 409 sealed chat |
+| POST | `/api/chat` | Send `{text}`, get `{response, notices?}`. Always the active chat: `chat` in the body is ignored (use the stream for a named chat) |
+| POST | `/api/chat/stream` | Streaming SSE response. The first line is `{type:"ticket", ticket, chat}`. A send while a turn is live on that chat is **queued** in the chat's inbox, not refused: the body says `{type:"queued", ticket, chat, position}` and closes; the tab rejoins by ticket (`/api/chat/attach`) when the bus says `inbox_ticket`. Typed sends waiting together fold into one turn (`merged`); a dropped one hears `queued_dropped`. Optional `chat` addresses a chat BY NAME (a room's rail bound to its session): the active chat runs as before; any other chat runs pinned to its own stored settings, never the active pointer. Sealed or an inbox refusal → 409, missing → 404. `continue_from` (an assistant turn's timestamp) resumes the chat's last reply in place: no user row is sent or saved, the row is edited on success and untouched on Stop |
+| POST | `/api/chat/attach` | Rejoin a turn after losing the feed (`{ticket?, chat?, since?, audio?}`). Turns are server-owned: the engine runs on its own thread and a viewer leaving never ends it. By **ticket** (the stream's first line names it): still queued → **202** `{state:"queued", position}`; live or just finished → replays the ring exact-once after `since` (every SSE line carries `seq`, first line `{type:"attached", audio}`), then follows live; **204** = it ran and is gone; 404 unknown ticket (a restart); 409 sealed chat. `audio: true` asks to hear her — granted only while nothing has been spoken yet. By chat alone: **204** = no live turn; 404 unknown chat; 409 sealed |
 | POST | `/api/cancel` | Cancel active stream (`?chat=` scopes to one chat) |
 | GET | `/api/events` | SSE event stream (real-time UI updates) |
 | GET | `/api/history` | Get chat message history (`?chat=` reads a chat by name; absent = active) |
+| GET | `/api/chat/queue` | What waits in a chat's inbox (`?chat=`, else active): ids, sources, lanes, ages, never text |
+| POST | `/api/chat/queue/drop` | `{ticket, chat?}`: take a waiting typed turn out of the inbox (the live turn is Stop's job) |
+
+### Perception & cadence
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| POST | `/api/perception/{chat}` | `{frames: [{data, media_type}], text, source}`: what she should see next for `chat` (a game board, an mpv watcher). Latest wins; frames are model-only for the next unprompted turn, never persisted. 404 for an unknown or sealed chat |
+| GET | `/api/cadence/{chat}` | The cadence record for `chat`: `armed, mode (event\|timer), paused, next_in, last_at, skips, pending, fired, every, pokes, ttl_in` (event mode fires on every Nth poke). Arming is the room host plugin's business (`/api/plugin/game-room/room/cadence/*`) |
+
+### Slash Commands
+
+See [SLASH-COMMANDS.md](SLASH-COMMANDS.md).
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/commands` | The composer's command menu `{commands}` |
+| POST | `/api/commands/run` | `{line}`: run one slash command on `?chat=` (else the active chat). Never enters the turn engine |
+
+### Chat Rooms
+
+A room is a chat with several speakers. Not a room → 404 (except `stop` and `state`, which do not check); a bad request → 400. See [CHAT-ROOM.md](CHAT-ROOM.md).
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/rooms` | List rooms `{rooms}` |
+| POST | `/api/rooms` | `{name, purpose?}`: make one; answers its description |
+| GET | `/api/rooms/{chat}` | Purpose, rules, seats |
+| PUT | `/api/rooms/{chat}` | Purpose and rules (`human_every`, `pause_s`, `max_rounds`, `bots_enabled`, `shuffle`) |
+| POST | `/api/rooms/{chat}/seats` | `{persona, name?, door?}` seats a persona (`door: true` = answered at the MCP door by a key that speaks as her); `{device, name?, instructions?}` invites another Sapphire and waits for her decision (minutes) → `{joined, said, seat?}` |
+| PUT | `/api/rooms/{chat}/seats/{seat_id}` | Change a seat |
+| DELETE | `/api/rooms/{chat}/seats/{seat_id}` | Remove a seat |
+| POST | `/api/rooms/{chat}/say` | `{text, images?}` (up to 8 `{data, media_type}`): the person's line, lands between seat turns → `{ticket, state}`; 409 when the inbox refuses |
+| POST | `/api/rooms/{chat}/clear` | Wipe the transcript; seats, rules and purpose stay |
+| POST | `/api/rooms/{chat}/import` | `{messages?, room?}` from a chat export |
+| POST | `/api/rooms/{chat}/start` | Run one more round; `{rounds}` = N rounds before the human rule asks again |
+| POST | `/api/rooms/{chat}/stop` | Stop the rounds |
+| GET | `/api/rooms/{chat}/state` | The runner's state |
+| POST | `/api/rooms/{chat}/voice` | The open room tab's heartbeat (about every 20 s): renews the voice landing lease → `{ok}`. The body is ignored; rounds never wait on the reading |
 
 ### Chat Sessions
 
@@ -75,11 +154,12 @@ CSRF tokens are required for browser sessions on POST/PUT/DELETE requests. Beare
 | GET | `/api/chats/search` | Search chat content (private chats excluded while the vault is sealed) |
 | DELETE | `/api/chats/{name}` | Delete chat (also deletes its plugin/playthrough data) |
 | POST | `/api/chats/{name}/activate` | Switch active chat |
-| GET | `/api/chats/active` | Get active chat name |
+| GET | `/api/chats/active` | `{active_chat, landing}`: the active chat, and where voice lands right now |
+| POST | `/api/chats/{name}/landing` | `{on}`: where voice (wake word, satellites, browser conversation) lands while a room is open; `on: false` clears it. Typed turns stay on the active chat → `{landing, active_chat}`; 404 unknown chat. A landing is a 90 s lease: renew it with `POST /api/rooms/{chat}/voice` about every 20 s, or voice goes back to the active chat without a word |
 | GET | `/api/chats/{name}/settings` | Get chat settings |
 | PUT | `/api/chats/{name}/settings` | Update chat settings |
 | POST | `/api/chats/{name}/rename` | Rename a chat (carries tool images, message rows, and RAG scope along) |
-| POST | `/api/chats/{name}/archive` | Toggle a chat's archived flag (UI shade — chat stays fully functional) |
+| POST | `/api/chats/{name}/archive` | `{archived: bool}` (default true): set a chat's archived flag; it does not toggle (UI shade — chat stays fully functional) |
 | GET | `/api/chats/{name}/export` | Full raw export of one chat (name, settings, messages) |
 | POST | `/api/chats/bulk-export` | Export many chats as one JSON document |
 | POST | `/api/chats/bulk-export-zip` | Export many chats as a zip, one JSON file per chat |
@@ -89,7 +169,11 @@ CSRF tokens are required for browser sessions on POST/PUT/DELETE requests. Beare
 | POST | `/api/chats/{name}/repair` | Diagnose/repair a chat's unreadable message rows |
 | POST | `/api/chats/{name}/compress` | Start the background compress job (summarize history) |
 | GET | `/api/chats/compress/status` | Status of the one-at-a-time compress job (UI polls this) |
+| GET/PUT | `/api/chats/compress/instructions` | Read or save the compress instructions override; `?kind=daily` reads or saves the `/compact-daily` day wording instead. GET also returns the `default` |
 | GET | `/api/chats/{name}/prompt-preview` | The exact system prompt + ghost envelope the next turn would send |
+| GET | `/api/chats/compress/preview` | `?chat=`: the days of a chat the daily-summary wording can be tried on (still raw turns, today included), newest first → `{days}`. No model call; 400 bad chat |
+| POST | `/api/chats/compress/preview` | `{chat, instructions?, day?}`: what `/compact-daily` would write for one day, nothing saved. One or more real model calls on the chat's own model; 400, 404 unknown chat |
+| GET | `/api/chats/{name}/ghost-last` | The ghost envelope the last turn actually sent (in memory since boot) → `{chat, private, ghost, at}`; ghost null = no turn since boot, "" = none; private chats are never kept; 404 sealed/unknown |
 
 ### Message History
 
@@ -99,18 +183,18 @@ CSRF tokens are required for browser sessions on POST/PUT/DELETE requests. Beare
 | POST | `/api/history/messages/remove-last-assistant` | Remove last assistant message |
 | POST | `/api/history/messages/remove-from-assistant` | Remove from last assistant message onward |
 | DELETE | `/api/history/tool-call/{id}` | Delete specific tool call |
-| POST | `/api/history/messages/edit` | Edit a message (the message-edit routes act on the active chat; a rail bound by name sends `?chat=` and gets **409** if that chat is no longer active) |
+| POST | `/api/history/messages/edit` | Edit a message. The message-edit routes act on `?chat=` by name when given (a room's rail), else the active chat |
 | GET | `/api/history/raw` | Export raw chat history |
-| POST | `/api/history/import` | Import chat history |
+| POST | `/api/history/import` | `{messages}`: REPLACE the active chat's messages with these (not an append); 409 while a reply is streaming |
 
 ### TTS / STT / Audio
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| POST | `/api/tts` | Generate TTS audio |
-| POST | `/api/tts/stream` | Streaming TTS — per-chunk OGG over chunked transfer (v2.7.0) |
+| POST | `/api/tts` | `{text, output_mode: "play"\|"file", voice?, speed?, pitch?, format?}`. `play` (the default) speaks on this machine's speakers and returns JSON; only `file` returns audio bytes (`format`: `mp3` or `wav` to re-encode). 204 nothing to play on purpose, 403 privacy gate, 413 text too long, 503 no audio made; with TTS off, 200 `"TTS disabled"` |
+| POST | `/api/tts/stream` | Streaming TTS for known text, as SSE (`tts_stream_start`, `tts_chunk`, `tts_stream_end`). With streaming off or a provider that can't stream, the text is made whole first, then sent the same way. 503 only with TTS off or no engine: fall back to `/api/tts` |
 | POST | `/api/tts/preview` | Preview voice sample |
-| GET | `/api/tts/status` | TTS server status |
+| GET | `/api/tts/status` | Whether her voice is playing now → `{playing, tts_playing}` |
 | POST | `/api/tts/stop` | Stop TTS playback |
 | POST | `/api/tts/test` | Test TTS provider connectivity |
 | GET | `/api/tts/voices` | List voices for active TTS provider |
@@ -132,7 +216,7 @@ CSRF tokens are required for browser sessions on POST/PUT/DELETE requests. Beare
 | GET | `/api/settings/{key}` | Get a single setting |
 | PUT | `/api/settings/{key}` | Update a single setting |
 | DELETE | `/api/settings/{key}` | Reset a setting to default |
-| PUT | `/api/settings/batch` | Batch update multiple settings |
+| PUT | `/api/settings/batch` | Batch update multiple settings. `wake_providers: true` lets a provider switch first install and turn on what the provider needs (a core engine's package set, or a plugin that is off) |
 | POST | `/api/settings/reload` | Force reload from disk |
 | POST | `/api/settings/reset` | Reset all settings to defaults |
 | GET | `/api/settings/help` | Get setting descriptions |
@@ -143,6 +227,8 @@ CSRF tokens are required for browser sessions on POST/PUT/DELETE requests. Beare
 | PUT | `/api/settings/chat-defaults` | Update chat defaults |
 | DELETE | `/api/settings/chat-defaults` | Reset chat defaults to factory |
 | GET | `/api/settings/wakeword-models` | List available wakeword models |
+
+Provider switches are jobs. `STT_PROVIDER`, `TTS_PROVIDER`, `EMBEDDING_PROVIDER`, `WAKE_WORD_ENABLED`, `WAKEWORD_MODEL` (and the legacy `STT_ENABLED` / `TTS_ENABLED` toggles, which map onto their provider key) come back as `"status": "started"` with a notification row id per key (`job`, and `jobs` on the batch). The switch runs in the background under that row; the key lands in config and on disk only when the provider is really ready; `settings_changed` fires on finish with the live value and `ok: true|false`. A request for a key already switching to a different value is refused with `409`. Save an API key or model size in the same batch as its provider and it is written first.
 
 ### Credentials & SOCKS Proxy
 
@@ -170,12 +256,14 @@ CSRF tokens are required for browser sessions on POST/PUT/DELETE requests. Beare
 | DELETE | `/api/llm/custom-providers/{key}` | Remove a custom LLM provider |
 | GET | `/api/llm/custom-providers/{key}/models` | Fetch models from a custom provider |
 | GET | `/api/llm/presets` | List LLM provider presets |
+| GET | `/api/llm/generation-params` | `?provider=&model=`: the `temperature`, `top_p`, `max_tokens` a blank provider-card field inherits for that model |
+| POST | `/api/llm/launcher/check` | The wizard's Brain step: add the Sapphire Launcher's LLM if it came up after boot (once), then its status + `added_now`; 409 while settings.json is unreadable |
 
 ### Provider Registry (TTS / STT)
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| GET | `/api/tts/providers` | List TTS providers (core + plugin) |
+| GET | `/api/tts/providers` | List TTS providers (core + plugin; a provider of a plugin that is off is listed too, marked `plugin_enabled: false`, with `missing_deps`) |
 | GET | `/api/stt/providers` | List STT providers (core + plugin) |
 
 ### Embeddings
@@ -201,6 +289,7 @@ Vault state (`{exists, unlocked}`) rides the top-level `vault` key on `GET /api/
 | POST | `/api/vault/rekey` | Change the passphrase (needs the current one; lock state preserved) |
 | POST | `/api/vault/move` | Move a prompt or piece in/out of the vault |
 | POST | `/api/vault/move-batch` | Move many at once (`{direction, items:[{kind:'prompt',name}|{kind:'piece',comp_type,key}]}`) — one request, per-item receipts, one change event; 409 if the vault is locked |
+| POST | `/api/vault/delete` | `{confirm: "I UNDERSTAND"}`: delete the vault AND every private chat it encrypts (the forgotten-passphrase exit); 400 without the words, 404 no vault, 409 a private chat still answering; 403 in managed mode |
 
 Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. Membership changes need the vault unlocked (403 otherwise); while sealed, private chats answer as nonexistent on every by-name route.
 
@@ -232,6 +321,7 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | GET | `/api/personas/{name}/export.png` | Export persona as a PNG character card (avatar image + full bundle in a `sapphire_persona` tEXt chunk) |
 | POST | `/api/personas/import-card` | Import persona from an uploaded PNG character card (multipart; `overwrite_prompt`/`overwrite_avatar`/`overwrite_persona` flags; JSON bundles go through `/api/personas/import`) |
 | POST | `/api/personas/import` | Import persona from a portable JSON bundle (legacy format) |
+| POST | `/api/personas/release-phantom-scopes` | `{lists: {scope_key: [values]}}`: one-time migration, account scopes saved as a non-existent `default` become none → `{done, changed}`; idempotent |
 
 ### Prompts
 
@@ -256,6 +346,8 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | POST | `/api/prompts/pieces/trash` | Soft-delete pieces into the trash |
 | POST | `/api/prompts/pieces/trash/restore` | Restore trashed pieces (never overwrites a live key) |
 | POST | `/api/prompts/pieces/trash/purge` | Empty the piece trash (both stores while unlocked) |
+| POST | `/api/prompts/import` | `{name, prompt: {type, content or components, privacy_required}, components?, overwrite?, keep_components?}`: same funnel as persona cards; 409 taken name unless overwrite |
+| POST | `/api/prompts/{name}/rename` | `{new_name}`: moves the prompt in its store and repoints chats, personas and continuity tasks; 409 name taken |
 
 ### Toolsets
 
@@ -296,7 +388,9 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | DELETE | `/api/spice-sets/{name}` | Delete spice set |
 | POST | `/api/spice-sets/{name}/emoji` | Set spice set emoji |
 
-### Memory
+### Memory (legacy engine)
+
+> The Memory, Knowledge, People and Goals tables below belong to the **legacy memory engine** (plugin `memory`) and read its classic databases. The default engine, the Mind Palace, serves its own routes under `/api/plugin/mindpalace/` (see its README in Help → Plugins and [MEMORY.md](MEMORY.md)).
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
@@ -310,7 +404,7 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | POST | `/api/memory/import` | Import memories from JSON |
 | GET | `/api/memory/duplicates` | Find near-duplicate memories via vector similarity |
 
-### Knowledge
+### Knowledge (legacy engine)
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
@@ -332,7 +426,7 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | GET | `/api/knowledge/dedup` | Find near-duplicate knowledge entries |
 | DELETE | `/api/knowledge/dedup/resolve` | Resolve/remove a duplicate entry |
 
-### People
+### People (legacy engine)
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
@@ -346,7 +440,7 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | GET | `/api/knowledge/people/export` | Export people as JSON |
 | POST | `/api/knowledge/people/import` | Import people from JSON |
 
-### Goals
+### Goals (legacy engine)
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
@@ -367,6 +461,8 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | POST | `/api/chats/{name}/documents` | Upload document to chat |
 | GET | `/api/chats/{name}/documents` | List chat documents |
 | DELETE | `/api/chats/{name}/documents/{file}` | Remove document |
+| GET | `/api/chats/{name}/images-in-view` | Pictures she can still see, with turns left |
+| POST | `/api/chats/{name}/images-in-view/{id}/hide` | Stop replaying a picture |
 
 ### Heartbeat (Scheduled Tasks)
 
@@ -390,6 +486,21 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 |--------|----------|---------|
 | GET | `/api/events/sources` | List daemon event sources from loaded plugins |
 | POST | `/api/events/emit/{source}` | Emit a daemon event to trigger matching tasks |
+| GET/POST/PUT | `/api/events/webhook/{path}` | **No login.** Fires the webhook task matching path + method. A task with a secret needs `X-Webhook-Secret` or `X-Hub-Signature-256` (403 otherwise); 1 MB cap (413); 404 no such webhook → `{status:"triggered", task, queued}`. See [DAEMONS-WEBHOOKS.md](DAEMONS-WEBHOOKS.md) |
+
+### Notifications
+
+See [NOTIFICATIONS.md](NOTIFICATIONS.md).
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/notifications` | Rows (active first, newest first) + counts; `?level=error,warning&source=piper&unread=true&limit=200` |
+| POST | `/api/notifications` | A row from the browser `{title, body?, level?, source?, go?, key?}` (that tab painted its toast already) |
+| POST | `/api/notifications/read` | Mark everything read (opening the page does this) |
+| POST | `/api/notifications/{id}/read` | Mark one row read |
+| DELETE | `/api/notifications/{id}` | Remove one row; 409 while it is active |
+| DELETE | `/api/notifications` | Remove every row that is not active |
+| POST | `/api/notifications/{id}/repair` | Run the row's one-click fix (Try again on a failed download, Repair on a toolset fix) → `{ok, message, row, counts}`; 404 no such row or nothing to repair, 409 already running |
 
 ### Backup
 
@@ -405,12 +516,20 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | POST | `/api/backup/restore-upload` | Restore from an uploaded backup file |
 | GET | `/api/backup/restore-result` | Outcome of the last restore, for the post-reboot banner |
 | DELETE | `/api/backup/restore-result` | Dismiss the restore-result banner |
+| POST | `/api/backup/send` | `{filename?}` (newest by default): send one backup, sealed, to every device that holds backups → `{status:"sending", filename, targets}`; 409 already sending. `/api/backup/health` says when it landed |
+| PUT | `/api/backup/password` | `{password}` (`''` clears): THE backup password (encrypted backups, device/path targets, Remembrance). Stored machine-bound, outside `user/` → `{ok, status}` |
 
 ### Agents
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
 | GET | `/api/agents/status` | List agents (?chat=name to filter) |
+| GET | `/api/agents/kinds` | the agent kinds plugins declared (available, cloud, conversational, spawn_schema) |
+| GET | `/api/agents/chats` | chats with agents (live / kept) — hidden chats left out |
+| GET | `/api/agents/list?chat=` | one chat's agents: live (progress, pending question, transcript tail) + rows; chat-local, hidden = 404 |
+| POST | `/api/agents/spawn` | `{chat, kind, mission, options}` — the privacy gate reads the chat's own settings |
+| GET | `/api/agents/{id}/transcript?chat=` | an agent's transcript ring (chat-local) |
+| POST | `/api/agents/{id}/answer` · `/say` · `/stop` | `{chat, value}` — resolve its question · a follow-up turn · end it |
 | GET | `/api/agents/providers` | List available LLM providers for agents |
 | POST | `/api/agents/{id}/dismiss` | Dismiss an agent |
 
@@ -431,7 +550,10 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | POST | `/api/plugins/rescan` | Discover newly added plugins without restart |
 | POST | `/api/plugins/{name}/reload` | Hot-reload a plugin (unload + load) |
 | GET | `/api/plugins/{name}/check-deps` | Check a plugin's pip dependencies |
-| POST | `/api/plugins/{name}/install-deps` | Install a plugin's declared pip dependencies |
+| GET | `/api/system/extras` | The optional package sets core knows (`flash`, …): label, note, installed, the install job in flight |
+| GET | `/api/system/extras/{name}` | One set's install state (`idle`/`running`/`done`/`failed`, pip's last lines) — `plugin:{plugin}` for a plugin's own set |
+| POST | `/api/system/extras/{name}/install` | Install a set in the background (core/extras.py); one at a time; refused on hosted installs |
+| POST | `/api/plugins/{name}/install-deps` | Install a plugin's declared packages (`pip_dependencies` and the optional `extra`) in the background through core's one pip engine; returns the job state, poll `GET /api/system/extras/plugin:{name}`; the plugin reloads when pip is done. conda/venv only; refused on hosted installs |
 | PUT | `/api/plugins/{name}/surfaces` | Set where the plugin's presence injections show up |
 | POST | `/api/plugins/{name}/build-env` | Build (or rebuild) a plugin's dedicated conda env in the background |
 | GET | `/api/plugins/{name}/env-status` | Env build/readiness status + build log tail (UI polls this) |
@@ -445,19 +567,29 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | DELETE | `/api/plugins/{name}/uninstall` | Uninstall user plugin (unload + delete) |
 | GET | `/api/plugins/{name}/check-update` | Check for updates from install source |
 | POST | `/api/plugins/{name}/revert` | Swap a plugin back to the version retained by its last update |
+| POST | `/api/plugins/{name}/purge` | Delete everything the plugin stores about you (its state files + its per-chat data rows); it stays installed and configured. Sealed chats' rows are skipped and counted |
+
+### Plugin Routes & Sockets
+
+What a plugin declares in its manifest. See [plugin-author/routes.md](plugin-author/routes.md).
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET/POST/PUT/DELETE | `/api/plugin/{plugin}/{path}` | The plugin's own HTTP routes. Session login, or a Bearer matching the key the plugin keeps in `user/plugin_state/{plugin}_mcp_key.json`. A non-object JSON body arrives as `{}`; 404 no such route |
+| WS | `/ws/plugin/{plugin}/{path}` | The plugin's own WebSocket (`capabilities.sockets`). Session cookie + same origin; 8 per plugin; close codes under [WebSockets](#websockets) |
 
 ### Store (read-only proxy of sapphireblue.dev catalog)
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| GET | `/api/store/status` | Store reachability + cache info |
+| GET | `/api/store/status` | Whether the store is on, its base URL and cache TTL → `{enabled, base, cache_ttl}` (nothing is probed) |
 | GET | `/api/store/categories` | List plugin categories with counts |
 | GET | `/api/store/plugins/list` | List/search store plugins (`q`, `category`, `featured`, `sort`, `page`, `per_page`) |
 | GET | `/api/store/plugins/{slug}` | Single plugin detail (description, screenshots, version, author) |
 | GET | `/api/store/personas/list` | List/search store personas (same query params as plugins) |
 | GET | `/api/store/personas/categories` | Persona categories with counts |
 | GET | `/api/store/personas/{slug}` | Detail page for one persona |
-| POST | `/api/store/personas/{slug}/install` | Download a persona's PNG card and import it (same overwrite flags as import-card) |
+| POST | `/api/store/personas/{slug}/install` | Download a persona's PNG card and import it (the same overwrite flags as import-card, here as query parameters) |
 
 ### Dashboard
 
@@ -483,6 +615,7 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
 | GET | `/api/apps` | List plugin apps (plugins with an app/ directory) |
+| PUT | `/api/apps/pins` | `{name, pinned}`: pin or unpin an app on the Apps menu; answers like `GET /api/apps`. 400 for an app with a place in the rail, 404 unknown |
 | GET | `/api/games` | List games registered via `capabilities.games` (empty unless game plugins are enabled) |
 | GET | `/api/themes` | List all themes (core + plugin manifest themes) |
 | GET | `/api/motions` | List motion themes (animation layer) |
@@ -532,7 +665,23 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | GET | `/api/email/accounts` | List email accounts (multi-scope) |
 | PUT | `/api/email/accounts/{scope}` | Set email account for scope |
 | DELETE | `/api/email/accounts/{scope}` | Remove email account for scope |
-| POST | `/api/email/accounts/{scope}/test` | Test email account |
+| POST | `/api/email/accounts/{scope}/test` | Test email account (older route; the Email page tests through the plugin route below) |
+
+The four `/api/webui/plugins/email/…` rows above are the older single-account form: they act on the account named `default`. The Email page (Apps > Email) and the account editor use the plugin's own routes, under `/api/plugin/email/`:
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/plugin/email/folder` | `?scope=&folder=&page=&q=&unread=`: one folder's page of mail, newest first, with the folder list and its counts |
+| GET | `/api/plugin/email/counts` | `?scope=`: the folder list with message counts |
+| GET | `/api/plugin/email/message` | `?scope=&id=&read=1`: one mail, for reading (`id` is `folder:uid`) |
+| GET | `/api/plugin/email/attachment` | `?scope=&id=&n=`: one attachment, always as a download |
+| POST | `/api/plugin/email/move` | `{scope, ids, to}`: to a role (archive, spam, trash, inbox…) or a folder name |
+| POST | `/api/plugin/email/mark` | `{scope, ids, mark}`: read, unread, starred, unstarred |
+| POST | `/api/plugin/email/send` | `{scope, mode, id, to, cc, bcc, subject, body, draft}`: send, reply, forward, or save a draft |
+| POST | `/api/plugin/email/test` | Log in for reading and for sending with what is in the form (certificates checked); no mail is sent, each half answers for itself |
+| GET | `/api/plugin/email/certs` | The certificates the person has trusted; with `?scope=`, where that account's two servers stand now |
+| POST | `/api/plugin/email/trust` | `{host, port, which, fingerprint}`: trust that exact certificate for that server |
+| POST | `/api/plugin/email/untrust` | `{host, port}`: check that server the normal way again |
 
 ### GitHub Plugin
 
@@ -546,19 +695,44 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| GET | `/api/bitcoin/wallets` | List bitcoin wallets (multi-scope) |
-| PUT | `/api/bitcoin/wallets/{scope}` | Set wallet for scope |
-| DELETE | `/api/bitcoin/wallets/{scope}` | Remove wallet for scope |
-| POST | `/api/bitcoin/wallets/{scope}/check` | Check wallet balance |
-| GET | `/api/bitcoin/wallets/{scope}/export` | Export wallet details |
-
-### Google Calendar Plugin
+Write a wallet through the plugin's own routes: they ask before a key is replaced and let go of everything that named a deleted wallet. A replaced key is money gone for good.
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| GET | `/api/gcal/accounts` | List Google Calendar accounts (multi-scope) |
-| PUT | `/api/gcal/accounts/{scope}` | Set GCal account for scope |
-| DELETE | `/api/gcal/accounts/{scope}` | Remove GCal account for scope |
+| GET | `/api/bitcoin/wallets` | List bitcoin wallets (scope, label, address; never a key) |
+| PUT | `/api/plugin/bitcoin/wallet/{scope}` | `{wif?, label?, generate?, replace?}`: make a wallet, rename one, or put a new key in one. A key already there is replaced only when `replace` names it (the wallet's current address, or `"unreadable"` for a key this machine cannot decrypt); without it the answer is 409 with `needs_replace`, `old_address` and `new_address`. `generate` never replaces a key (409). No answer ever repeats a key |
+| DELETE | `/api/plugin/bitcoin/wallet/{scope}` | Delete the wallet and release every chat, persona and task that named it; 404 unknown |
+| POST | `/api/plugin/bitcoin/check/{scope}` | Balance → `{scope, address, balance_sat, balance_btc, coins}`; 409 no readable key, 502 the block explorers did not answer |
+| GET | `/api/plugin/bitcoin/sends/{scope}` | The last 20 rows of the send ledger for that wallet, newest first → `{scope, sends: [{ts, to, btc, fee, txid, status, why, chat}]}` |
+| GET | `/api/plugin/bitcoin/qr/{scope}` | `?amount=` optional: a pay-me QR → `{address, uri, png}` (png is base64); 404 no wallet, 503 the QR package is missing |
+| GET | `/api/bitcoin/wallets/{scope}/export` | Export one wallet **including its private key** (for your own backup file) |
+| PUT | `/api/bitcoin/wallets/{scope}` | Older core route, kept for old clients. `{wif?, label?, generate?}`: makes a wallet or renames one. It never replaces a key: 409 when the wallet exists and the key differs, or on `generate` for a wallet that exists |
+| DELETE | `/api/bitcoin/wallets/{scope}` | Older core route: removes the wallet but does NOT release the chats, personas and tasks that named it. Use the plugin route |
+| POST | `/api/bitcoin/wallets/{scope}/check` | Older core route: balance → `{success, address, balance_btc, balance_sat}` |
+
+### Calendar Plugin
+
+The Google account of a calendar is kept by core (one per calendar name); everything else is the plugin's own.
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/gcal/accounts` | List Google accounts, one per calendar name |
+| PUT | `/api/gcal/accounts/{scope}` | Set a calendar's Google account (own client ID, or blank for Easy Connect) |
+| DELETE | `/api/gcal/accounts/{scope}` | Remove a calendar's Google account |
+| GET | `/api/plugin/calendar/calendars` | List calendars (also the chat sidebar's calendar dropdown) |
+| PUT / DELETE | `/api/plugin/calendar/calendars/{name}` | Add / delete a calendar |
+| GET | `/api/plugin/calendar/events?start=&end=&calendar=` | Events in a range, repeats expanded, with links and refresh state |
+| POST | `/api/plugin/calendar/events` | Add an event (`to`: `local` or a link id) |
+| PUT / DELETE | `/api/plugin/calendar/events/{id}` | Change / delete an event (`day`: one occurrence) |
+| GET / POST | `/api/plugin/calendar/links` | List a calendar's links / link an ICS address, a Google calendar, or a calendar of a CalDAV account |
+| PUT / DELETE | `/api/plugin/calendar/links/{id}` | Rename or recolour / unlink |
+| GET / POST | `/api/plugin/calendar/accounts` | `?calendar=`: its CalDAV accounts / add one: `{calendar, preset, server?, username, password? or email_account?, label?}` (iCloud, Fastmail, Nextcloud, Yahoo, any CalDAV server) |
+| PUT / DELETE | `/api/plugin/calendar/accounts/{account_id}` | Change an account (a blank password keeps the stored one) / remove it: its links and their copies go, the server is untouched |
+| GET | `/api/plugin/calendar/config` | The plugin's own settings and their form |
+| POST | `/api/plugin/calendar/target` | Where a calendar's new events go |
+| POST | `/api/plugin/calendar/sync` | Refresh linked calendars now |
+| GET | `/api/plugin/calendar/auth` `callback` `status` | Google sign-in |
+| POST | `/api/plugin/calendar/disconnect` | Forget a calendar's Google tokens |
 
 ### SSH Plugin
 
@@ -577,19 +751,100 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | GET | `/api/avatar/check/{role}` | Check if avatar exists for role |
 | GET | `/api/avatar/{filename}` | Serve avatar file |
 
-### Body (Multi-Body Runtime)
+### Devices
+
+Login required, except the 12 doors a device opens with its own key (marked **Device key**: `Authorization: Bearer <device key>`; 401 says the same for a wrong key and an unknown device). Devices routes answer 404 on a hosted install (all but `GET /api/devices/face-feed`). See [DEVICES.md](DEVICES.md) and [Satellite Protocol](SATELLITE-PROTOCOL.md).
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| POST | `/api/body/wake` | Trigger a wake event on a registered body |
-| GET | `/api/body/health` | Body runtime health/status |
-| GET | `/api/body/events` | SSE stream of body/avatar events |
+| GET | `/api/devices` | Every device with its status, and the device types |
+| POST | `/api/devices` | Add a device |
+| GET | `/api/devices/{id}` | One device: settings, status, what it can do |
+| PUT | `/api/devices/{id}` | Change a device. `locked` is a map `{capability: bool}` and changes only the capabilities it names |
+| GET | `/api/devices/found/{driver}` | What that driver can see right now, for a pick list: `{found: [{id, name, kind}]}`. `?device=<id>` lends a saved device's settings to the look |
+| POST | `/api/devices/found/{driver}/do` | `{id, do, config}`: a button under a pick-list entry (a phone's Pair), before it is a device |
+| POST | `/api/devices/provision` | `{label, driver?, location?, mac?, replace?, sapphire?}`: a board set up from the browser: the device row, two fresh keys, Sapphire's LAN address and cert. The page carries them to the board over USB |
+| GET | `/api/devices/here` | This machine's likely LAN addresses `{sapphire, addresses}` |
+| DELETE | `/api/devices/{id}` | Remove a device and its stored secrets |
+| POST | `/api/devices/{id}/connections` | `{driver, config}`: add a connection (a part) to a device |
+| DELETE | `/api/devices/{id}/connections/{driver}` | Remove one connection |
+| POST | `/api/devices/{id}/test` | Check the device now. Answers `{status, device}`: a device may have just said what it has |
+| POST | `/api/devices/{id}/run` | Run one action. Answers `{text, ok, images?}` |
+| GET | `/api/devices/{id}/screen/stream` | What the board's glass takes, who has claimed it, the stream's status |
+| POST | `/api/devices/{id}/screen/frame` | Body = one JPEG frame for the glass (newest wins, paced to the board) |
+| DELETE | `/api/devices/{id}/screen/stream` | End the cast |
+| POST | `/api/devices/{id}/wake` | Device key. Its wake word fired: may it take this one? → `{yours}` |
+| POST | `/api/devices/{id}/voice` | Device key. A satellite sends what it heard, as the body with an `audio/*` Content-Type or as the form file `audio` |
+| POST | `/api/devices/{id}/room` | Device key. A piece of room audio during a capture; headers `X-Capture`, `X-Chunk`, `X-Fires`, `X-Fire-Count`, `X-Test`, `X-Model`. `accepted: false` tells the board to stop |
+| POST | `/api/devices/{id}/text` | Device key. Typed text (`text/plain` or `{text}`, 16 KB); her reply reaches the screen through `text` events |
+| GET | `/api/devices/{id}/text` | Device key. A piece of her reply: `?msg=&from=&max=` (no `msg` = the latest) |
+| POST | `/api/devices/{id}/press` | Device key. `{button, how: short\|long\|double, job?}`: a button press set to reach her |
+| POST | `/api/devices/{id}/ask` | Device key. `{job: stop\|backup}`: work with no chat turn → `{ok, accepted, job, said}` |
+| GET | `/api/devices/{id}/chats` | Device key. The chats it may pick from `{ok, chat, chats}`; a private chat is never named |
+| POST | `/api/devices/{id}/chat` | Device key. `{name}`: the chat it talks in |
+| GET | `/api/devices/{id}/history` | Device key. That chat read back: `?before=&max=`, newest first, with a cursor |
+| GET | `/api/devices/{id}/events` | Device key. SSE stream of what that satellite's light and screen should show |
+| GET | `/api/devices/face-feed` | Her face as a feed: which avatar, on which boards, what went to each |
+| PUT | `/api/devices/face-feed/source` | `{source: "<avatar>" or "off"}`: which avatar is her face on her screens; 422 unknown avatar |
+| POST | `/api/devices/{id}/face/shown` | Device key. `{shown: bool}`: her tile came up on, or left, the board's lit screen (firmware 1.0.0) → `{ok}` |
+
+### Firmware & Flasher
+
+Login, the Devices limits, 404 on a hosted install.
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/devices/firmware` | `{boards, sources: [{source, official, on, error, boards}], error}` |
+| PUT | `/api/devices/firmware/sources` | `{sources: [...], off: [...]}`: your firmware sources in order, and the ones switched off; 422 bad |
+| POST | `/api/devices/firmware/own` | Multipart `file`: your own firmware, kept as board `own`; 413 too large |
+| GET | `/api/devices/firmware/{board}/{path}` | One part's bytes (fetched and cached on first ask) |
+| GET | `/api/devices/flash/ports` | Serial ports on this machine `{ports}` |
+| POST | `/api/devices/flash/chip` | `{port}`: what chip is there |
+| POST | `/api/devices/flash/start` | `{port, board}`: flash in the background, one at a time |
+| GET | `/api/devices/flash/status` | `{state: idle\|getting\|writing\|done\|failed, percent, text, error}` |
+| POST | `/api/devices/flash/ask` | `{port, line, wait?}` (1-60 s): send a line to the board's console → its answer |
+| POST | `/api/devices/flash/close` | `{port}`: let go of the port |
+
+### IR Codes
+
+Writes 60/min; a library error is 400.
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/ir/library` | `{appliances, brands}`: every appliance and its named codes, plus built-in brands |
+| POST | `/api/ir/appliance` | `{name, brand?}`: a new, empty appliance |
+| POST | `/api/ir/import` | `{brand, appliance?}`: seed an appliance from a brand's built-in codes |
+| POST | `/api/ir/command` | `{appliance, command, protocol: "nec", addr, cmd}` (hex bytes): add or replace a code |
+| DELETE | `/api/ir/library/{appliance}` | Remove an appliance |
+| DELETE | `/api/ir/library/{appliance}/{command}` | Remove one command |
+
+### Wake Word Library
+
+Writes 60/min. See [VOICE.md](VOICE.md).
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/wakeword/library` | `{models, listeners, families}` (no file paths) |
+| POST | `/api/wakeword/library` | Multipart `file` (`.onnx` or `.tflite`), `manifest?`, `name?`, `phrase?`, `overwrite?`; 409 name taken, 413 too large |
+| DELETE | `/api/wakeword/library/{family}/{name}` | Remove; allowed while in use, answers `used_by` |
+| GET | `/api/wakeword/library/{family}/{name}/file` | The model's bytes |
+| POST | `/api/wakeword/switch` | `{listener, model}`: listener `this computer` or a device id; model a name, `''` or `own` |
+
+### Shared Worker Doors
+
+Who may use this computer's shared workers. A door is `kokoro`, or a loaded plugin with a client mode.
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| GET | `/api/worker-door/{door}` | `{clients, seen, address}` |
+| POST | `/api/worker-door/{door}` | `{name, address?}` → `{name, pairing}`: the pairing string to paste on the client, shown once |
+| DELETE | `/api/worker-door/{door}/{name}` | Remove a client |
 
 ### Conversation Mode
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| WS | `/ws/conversation` | Browser conversation-mode WebSocket — connecting starts the mode, disconnecting ends it (session-cookie auth only) |
+| WS | `/ws/conversation` | Browser conversation-mode WebSocket — connecting starts the mode; a deliberate close ends it, while a dropped connection is held for a short grace period so the tab can resume (session-cookie auth only) |
 | GET | `/api/runtime/true-speech` | Current true-speech (conversation) mode state — ephemeral, for UI load-state |
 | PUT | `/api/runtime/true-speech` | Enter/exit true-speech mode (continuous listen, no wakeword) |
 
@@ -597,10 +852,18 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
-| GET | `/api/setup/provider-status` | Check STT/TTS provider readiness |
-| GET | `/api/setup/check-packages` | Check optional package installation status |
-| GET | `/api/setup/wizard-step` | Get current wizard step |
-| PUT | `/api/setup/wizard-step` | Set wizard step |
+| GET | `/api/setup/state` | Where setup stands: `complete`, the `step` to resume at, `consent` time, the `mode` picked (`easy`, `advanced` or empty) and the `modes` offered, the `steps` of that mode that apply here, `managed`, `docker`, and `packages` (tts/stt/wakeword sets installed) |
+| PUT | `/api/setup/state` | `{complete?: bool, mode?: 'easy'\|'advanced', step?: id, consent?: true}`; the server stamps the consent time; a step that is not one of the mode's is a 400 |
+| GET | `/api/setup/easy` | What Easy setup picks for this computer: `rows` (voice, ears, wake word: `text`, `why`, `note`, `was`, and the `settings` Finish saves), `gpu` (`state`, `name`, `usable`, and `free_mib`: what is free on the card now, which decides whether her voice and ears go on it), and `labels` (provider names by key under `tts` and `stt`, and each wake word's phrase by model under `wakeword`). `rerun` is true once setup was finished: then nothing is staged, and a row whose setting differs from the pick carries `current` (what is set, shown with the pick offered). `sound`: this computer has a sound system of its own to test, with `speakers` and `mic` (a real input, not only the sound server's own) saying which test to offer, and `sound_why` saying why not when it should have one and cannot be reached |
+| POST | `/api/setup/easy/say` | The Easy page's speaker test, on this computer's speakers: `{ok, kind, device, why, busy, error}`. `kind` is `voice` (her line reached the speakers: the route waits for playback to start) or `tone` (she cannot yet, or made no sound, `why` says so, a test tone played). One test at a time. Installs nothing |
+| POST | `/api/setup/easy/listen` | The Easy page's microphone test, on this computer's microphone: JSON lines `{warn, spoken}` (she is saying she will listen; `spoken` false = she has no voice yet and only the beeps play), `{count: 3..1}` with each beep, `{mic}`, `{level}`..., `{clear}` (the microphone is closed again; a ping and "Done" play on this computer), `{thinking}`, then one with `done`: `{error}`, `{heard: false, why?}` (`why` = the microphone sent pure silence: muted or blocked), or `{heard: true, text, ears, busy}` (`ears` = why there are no words when her ears are not ready). This computer warns the room before its microphone opens: "I am going to listen to your microphone in 3 seconds" in her voice (skipped when she has none), then a beep a second for three seconds. Up to 6 s, ends after speech and a second of quiet; the wake word is paused for the take. A browser session only: an API token gets 403 |
+| GET | `/api/setup/easy/status` | The light on each Easy row, for what is live now: `{voice, ears, wake}`, each `{state, why, busy}` with state `ok`, `loading` (being set up, or its engine is still starting), `blocked` (it works, and a setting keeps it from this computer, such as Play speech here), `failed` (its last switch failed and nothing is set, or it did not load) or `off`. `busy`: its switch job runs now. The page polls only while something is `loading` |
+| POST | `/api/setup/easy/hello` | The Brain row's test: the LLM Auto would use says hello. `{ok, text, name, why}` |
+| POST | `/api/setup/easy/wake` | The Wake row's test: waits up to 8 s for the wake phrase and says only whether it was heard, `{ok, heard, why, busy}`. Nothing is recorded |
+| GET | `/api/setup/easy/brain` | The Easy page's Brain row `{state, text, hint}`: `running` (the launcher's LLM), `ok` (another provider answers), `loading` (starting, or still downloading: the text carries the percent), `stopped` (installed, not running), `none`. When nothing answers on the launcher's port the launcher itself is asked (`--llm-status`, only when its `llm.json` names it). `?light=true` is the page's poll (the launcher only) Side effect: each call adds the Sapphire Launcher's LLM as a provider if it came up since boot (once) |
+| GET | `/api/setup/featured` | The plugins the wizard offers `{featured: [{name, group, title, blurb, description, icon, enabled, loaded, missing_deps, legacy}]}` |
+
+The wizard itself is the `#setup` view: it hosts the real Settings tabs, so provider readiness and model downloads are the provider switch jobs and their notification rows (above). Provider status and package checks have no routes of their own any more.
 
 ### Metrics (Token Usage)
 
@@ -622,6 +885,8 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | GET | `/api/system/last-update-result` | Result of the most recent deferred update attempt (read-once, then cleared) |
 | GET | `/api/system/integrity` | Verify the core install against the shipped manifest (SHA256) |
 | POST | `/api/system/integrity/repair` | Restore files that don't match the manifest (git installs), per-file status |
+| GET | `/api/system/gpu` | Whether torch can use the NVIDIA card: the boot probe's verdict, the `install` plan, `pending`, `last_install`, `whisper`. `?refresh=1` re-probes in the background |
+| POST | `/api/system/gpu/install` | Queue the GPU torch install and restart (pip runs before Sapphire loads). 400 nothing to install, 503 no restart in this run mode |
 | POST | `/api/system/restart` | Restart Sapphire |
 | POST | `/api/system/shutdown` | Shutdown Sapphire |
 
@@ -630,9 +895,9 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
 | GET | `/api/system/api-tokens` | List programmatic API tokens |
-| POST | `/api/system/api-tokens` | Create a named API token |
+| POST | `/api/system/api-tokens` | Create a named API token. Optional `persona`: the persona it speaks as at the MCP door (400 when there is no such persona) |
 | DELETE | `/api/system/api-tokens/{token_id}` | Revoke an API token |
-| POST | `/api/system/password` | Change the login password (`{current, new}`; verifies the current one, 5/min, 10+ chars and ≤72 bytes). The calling tab stays logged in; **every other session is logged out**. Rotates the legacy X-API-Key hash — named bearer tokens are unaffected |
+| POST | `/api/system/password` | Change the login password (`{current, new}`; verifies the current one, 5/min, 10+ chars and ≤72 bytes). The calling tab stays logged in; **every other session is logged out**. Named bearer tokens are unaffected |
 
 ### Media (Tool-Generated Images)
 
@@ -648,10 +913,16 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 | GET | `/api/docs/search` | Search across all docs (?q=query) |
 | GET | `/api/docs/{path}` | Get raw markdown content of a doc |
 
-### Static Assets & Plugin Web
+### Pages, Static Assets & Plugin Web
 
 | Method | Endpoint | Purpose |
 |--------|----------|---------|
+| GET | `/` | The app (login) |
+| GET/POST | `/login` | Login page and form (**no login**; form CSRF field, 5/60 s per IP) |
+| GET/POST | `/setup` | First-run password page and form (**no login**; same guards) |
+| POST | `/logout` | End this session |
+| GET | `/favicon.ico` | **No login** |
+| GET | `/static/*`, `/user-assets/*`, `/user-fonts/*`, `/core-widgets/*` | **No login.** App files, `user/public/`, downloaded fonts, built-in dashboard widgets |
 | GET | `/plugin-web/{name}/{path}` | Serve plugin web/app assets |
 | GET | `/workspace/{project}/{path}` | Serve Claude Code workspace files |
 | GET | `/cdn-cache/{path}` | Serve locally cached third-party assets |
@@ -660,47 +931,38 @@ Chat privacy is per-chat: `PUT /api/chats/{name}/settings` with `private_chat`. 
 
 ## Reference for AI
 
-Sapphire API reference for programmatic access. Single FastAPI server, `https://localhost:8073`; every endpoint is auth-gated.
+Sapphire API reference for programmatic access. Single FastAPI server, `https://localhost:8073`; login-gated except the open routes below.
 
 AUTH:
-- Browser: session cookie via /login (30-day sessions; CSRF token required on mutations)
-- Programmatic (preferred): `Authorization: Bearer <token>` — named API tokens minted at Settings > System > API Keys or POST /api/system/api-tokens (full value shown ONCE at creation; list shows last-4; revoke via DELETE /api/system/api-tokens/{token_id})
-- Programmatic (legacy): `X-API-Key` header carrying the bcrypt password hash from the secret_key file
-- Bearer and X-API-Key both bypass CSRF
-- /ws/conversation accepts session-cookie auth only (same-origin enforced)
-- Rate limit: 5 attempts/60s per IP on auth endpoints
+- Browser: session cookie via /login (30-day sessions). Mutations (POST/PUT/PATCH/DELETE) need header `X-CSRF-Token` = the session token stamped into the page; wrong/missing = 403
+- Programmatic: `Authorization: Bearer <token>` — named API tokens minted at Settings > System > API Keys or POST /api/system/api-tokens (full value shown ONCE at creation; list shows last-4; revoke via DELETE /api/system/api-tokens/{token_id})
+- Bearer auth needs no CSRF token
+- Persona key (token made with `persona`): works ONLY at /mcp; on any other route it counts as no key (401 on /api/*)
+- Open (no login): GET /api/health; /api/events/webhook/{path} (the task's own secret, when it has one: a webhook with none is open); /login, /setup (form CSRF, 5/60s per IP); /favicon.ico; static mounts /static /user-assets /user-fonts /core-widgets; the 12 device doors /api/devices/{id}/{wake,voice,room,text (POST+GET),press,ask,chats,chat,face/shown,history,events} (device key as Bearer)
+- WebSockets /ws/conversation and /ws/plugin/{plugin}/{path}: session cookie only + Origin == Host; refused = close 4401
+- 429 buckets per session/IP: chat 30/min, TTS 30/min, transcribe 20, plugin routes 60 GET/30 other, devices 240 reads/60 writes
+- 401 = not logged in on /api/* (a persona key there too); 307 = no login on a page route OR on /mcp → /login, and before setup every route → /setup; 403 = a refusal by rule (CSRF, a wrong passphrase / password / webhook secret, managed mode, the privacy gate), never "not logged in"
 
-ROUTE MODULES (core/routes/):
-- chat.py: chat + stream (SSE; one turn per chat — 409 if a turn is already live), cancel, events SSE, health/status/init, history editing, chat sessions + lifecycle (rename, archive, trim, repair, compress + status, bulk delete/clear/export, single export, prompt-preview)
-- content.py: prompts, prompt components, piece trash/rename/usage, toolsets, functions, spices, spice sets, personas (PNG character-card export.png / import-card, legacy JSON import)
-- settings.py: settings CRUD, credentials, SOCKS proxy + /api/socks/status, LLM providers + test + test-thinking, custom providers, presets, TTS/STT/embedding provider registries, system status, system prompt (read-only)
-- system.py: backup suite (list/create/delete/download tar.gz/health/estimate/restore/restore-upload/restore-result), audio devices, continuity tasks, setup wizard, avatars, restart/shutdown, update + cancel + last-update-result, integrity verify + repair, metrics, api-tokens, daemon events, dashboard system-info + component-status, runtime true-speech GET/PUT
-- plugins.py: plugin listing/toggle/rescan/reload/surfaces, install/uninstall/revert/check-update, deps check/install, per-plugin conda envs (build-env, env-status, env DELETE), apps/games/themes/motions, plugin settings, HA/email/bitcoin/gcal/github/ssh routes
-- knowledge.py: embedding test/integrity/reembed, memory, goals, knowledge tabs/entries/dedup, people, per-chat RAG documents, export/import
-- tts.py: TTS generate/stream/preview/status/stop/test, voices, transcribe, mic active, STT VAD status/test, image upload
-- agents.py: agent status/providers/dismiss, workspace run/stop/status
-- vault.py: privacy vault setup/unlock/lock/rekey/move
-- conversation.py: /ws/conversation WebSocket (browser conversation mode — connect starts, disconnect ends)
-- store.py: read-only store proxy — plugins AND personas (status, categories, list/search, detail, persona install)
-- dashboard.py: dashboard widget layout + available widgets
-- backgrounds.py: scene background library (list/serve/upload/delete, webp)
-- fonts.py: font registry, serve, pinned sha256-verified download
-- videos.py: in-app Video Guide feed (cached)
-- media.py: tool-image serving
-- docs.py: doc tree, search, markdown content
-- body.py: multi-body runtime (wake, health, events SSE)
-Plus app-level routes in core/api_fastapi.py: /login, /logout, /setup, /api/avatar/{filename}, /plugin-web/{name}/{path}, /workspace/{project}/{path}, /cdn-cache/{path}.
+MCP DOOR (POST /mcp, off until Settings > MCP Server; see MCP.md):
+- JSON-RPC: initialize, ping, tools/list, tools/call. Own tools: ask, tell; with MCP_ROOM_INVITES: room_invite, room_reset, room_update; plus the tools ticked in settings
+- Persona key adds: speak, ding, listen (MCP_SERVER_MIC), memory_* on the persona's own scope, room_read/room_wait/room_post (a door seat in a room here)
+
+YOU have no HTTP tool: this section is for helping a user script against Sapphire. The full list of routes, by area, is the human half: full=true, or section='<area heading>' (Chat, Chat Sessions, Settings, Backup, Devices, Plugins — Listing & Lifecycle, Privacy Vault …).
+
+EXAMPLE: curl -k -H "Authorization: Bearer $TOKEN" "https://localhost:8073/api/history?chat=default" · curl -k -N -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"text":"hi","chat":"work"}' https://localhost:8073/api/chat/stream (SSE). Token: Settings > System > API Keys (shown once). The certificate is self-signed: -k, or pin it.
+
+MEMORY ROUTES: /api/memory, /api/goals, /api/knowledge and /api/people are the LEGACY engine (plugin `memory`, off by default). Her default memory is Mind Palace, at /api/plugin/mindpalace/….
 
 KEY ENDPOINTS:
 - GET /api/status — unified UI state (prompt, context, spice, streaming, TTS/STT readiness, vault state)
 - GET /api/init — mega endpoint (all toolsets, prompts, personas, spices, settings in one call)
-- POST /api/chat/stream — SSE streaming chat response (409 on a busy chat)
+- POST /api/chat/stream — SSE streaming chat response (a busy chat queues the send; 409 only sealed chat or inbox refusal)
 - GET /api/events — SSE event stream for real-time UI updates
 
 CHAT FLOW:
-1. POST /api/chat or /api/chat/stream with {"text": "message", "chat": "optional chat name"} — `chat` names the target chat; the active chat runs as before, another chat runs pinned to its own stored settings (never the active pointer)
-2. Response streams as SSE events (content, tool_pending, tool_start, tool_end, reload)
-3. POST /api/cancel (?chat= to scope) to abort; a second stream on the same busy chat returns 409. Turns are server-owned: dropping the SSE socket does NOT cancel — POST /api/chat/attach {chat?, since?} rejoins the live turn (every line carries `seq`; 204 = it already finished)
+1. POST /api/chat/stream with {"text": "message", "chat": "optional chat name"} — `chat` names the target chat; the active chat runs as before, another chat runs pinned to its own stored settings (never the active pointer). POST /api/chat ignores `chat` and runs the active chat, answering {response, notices?}
+2. Response streams as SSE lines: first `ticket`, then the turn's lines, each carrying `seq` — stream_started, iteration_start, content, thinking, tool_pending, tool_start, tool_end, tool_result, image, file, notice, llm_done, reload, tts_* (plus attached, resync on a rejoin); the last line is {done}, {cancelled} or {error} (no type)
+3. POST /api/cancel (?chat= to scope) to abort; a send on a busy chat is QUEUED in the chat's inbox — the body says `queued {ticket, chat, position}` and closes, the bus says `inbox_ticket {ticket, state}` when it starts; waiting typed sends fold into one turn (`merged`); a dropped one hears `queued_dropped`. Turns are server-owned: dropping the SSE socket does NOT cancel — POST /api/chat/attach {ticket, since?} rejoins your turn (202 still queued, 204 = it already finished). GET /api/chat/queue?chat= peeks the inbox; POST /api/chat/queue/drop {ticket} removes a waiting turn
 4. GET /api/history?chat=<name> reads any chat by name; GET /api/chats?kind=game&slim=1 lists game/story sessions with trimmed settings; POST /api/chats {"name", "settings"} stamps settings at birth (private_chat refused there — use the vault flip)
 
 PLUGIN MANAGEMENT:
@@ -710,23 +972,31 @@ PLUGIN MANAGEMENT:
 - POST /api/plugins/{name}/reload — hot-reload
 - POST /api/plugins/rescan — discover new plugins
 - PUT /api/webui/plugins/toggle/{name} — live enable/disable
+- POST /api/plugins/{name}/purge — delete the plugin's stored user data, keep it installed
+- Plugin routes: GET/POST/PUT/DELETE /api/plugin/{plugin}/{path} (manifest-declared; session, or Bearer matching user/plugin_state/{plugin}_mcp_key.json); sockets WS /ws/plugin/{plugin}/{path} (8 per plugin; close 4401/4404/4429/4410/1011)
+
+DEVICES (see DEVICES.md, SATELLITE-PROTOCOL.md):
+- Login routes under /api/devices (list, add, provision, connections, test, run, glass screen stream/frame, firmware, flash); 404 on a hosted install
+- Device doors take the DEVICE's key as Bearer, no login: wake, voice, room, text (POST + GET), press, ask, chats, chat, history, events (SSE)
+
+ROOMS (see CHAT-ROOM.md):
+- /api/rooms CRUD, /seats (persona, door seat, or invite another Sapphire by device), /say, /start, /stop, /clear, /import, /state, /voice
+- POST /api/chats/{name}/landing {on} — where voice lands while a room is open
+
+WEBHOOKS (see DAEMONS-WEBHOOKS.md):
+- GET/POST/PUT /api/events/webhook/{path} — no login; fires the matching webhook task; secret via X-Webhook-Secret or X-Hub-Signature-256; 1 MB cap
 
 MULTI-ACCOUNT CREDENTIALS (email/gcal/github):
 - GET /api/{type}/accounts — list all scoped accounts
 - PUT /api/{type}/accounts/{scope} — set account for scope
 - DELETE /api/{type}/accounts/{scope} — remove
-- Bitcoin differs: /api/bitcoin/wallets[/{scope}] (+ /check, /export) — wallets, not accounts
+- Bitcoin differs: wallets, not accounts. List: GET /api/bitcoin/wallets; key export: GET /api/bitcoin/wallets/{scope}/export. WRITES go through the plugin: PUT/DELETE /api/plugin/bitcoin/wallet/{scope} (replace a key only with `replace` naming the old address, else 409 needs_replace), POST …/check/{scope}, GET …/sends/{scope}, GET …/qr/{scope}. The old core PUT /api/bitcoin/wallets/{scope} only makes or renames a wallet and never replaces a key (409)
 
 COMMON PATTERNS:
 - Scoped endpoints use ?scope=name query param
 - File uploads use multipart/form-data
 - Toolsets: /api/toolsets (not /api/abilities — legacy name removed)
 - Most endpoints return JSON
-- 200/201 success, 400 validation, 403 auth/CSRF, 404 not found, 409 conflict (busy chat, existing vault), 503 system not ready
-
-## Perception & cadence (Game Room F3, 2026-09-09)
-
-| Method | Path | Body / Query | Notes |
-|---|---|---|---|
-| POST | `/api/perception/{chat}` | `{frames: [{data, media_type}], text, source}` | Deposit what she should see next for `chat` (a game board, an mpv watcher). Latest wins; frames are model-only for the next unprompted turn, never persisted. 404 for an unknown or sealed chat. |
-| GET | `/api/cadence/{chat}` | — | The cadence organ's record for `chat`: `armed, mode (event\|timer), paused, next_in, last_at, skips, pending, fired, every, pokes, ttl_in` (`every`/`pokes`: event mode fires on every Nth poke; the count since the last one that became her turn). Arming is the room host plugin's business (`/api/plugin/game-room/room/cadence/*`). |
+- 200/201 success, 202 queued/notification, 204 nothing live, 400 validation, 401 not logged in, 403 CSRF/vault passphrase/webhook secret, 404 not found (or hidden/sealed), 409 conflict (sealed chat, inbox refusal, existing vault, switch in flight), 413 too large, 429 rate limited, 503 system not ready
+- Perception: POST /api/perception/{chat} {frames, text, source} deposits what she sees next; GET /api/cadence/{chat} reads the cadence record
+- Slash commands: GET /api/commands, POST /api/commands/run {line} (?chat=); see SLASH-COMMANDS.md

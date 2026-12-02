@@ -48,9 +48,11 @@ def _mock_info(name, enabled=True, loaded=True, verified=True, verify_msg="verif
 def test_toggle_on_reverifies_even_if_already_loaded(
     client, temp_user_dir, monkeypatch
 ):
-    """[REGRESSION_GUARD] When a user disables a plugin, edits its code, and
-    re-enables it, the toggle path must re-invoke verify_plugin. Otherwise a
-    tampered plugin re-activates without re-check.
+    """[REGRESSION_GUARD] When a user disables a plugin, edits it, and
+    re-enables it, the toggle path must bring the loader's record up to date
+    from disk BEFORE loading (plugin_loader.refresh_from_disk: the signature
+    checked again, and the manifest re-read so a route or setting added while
+    it was disabled comes up; it loaded the boot-time copy, 2026-11-04).
     """
     c, csrf = client
 
@@ -61,14 +63,13 @@ def test_toggle_on_reverifies_even_if_already_loaded(
     mock_pl._plugins = {'foo': info}
     mock_pl._lock = threading.RLock()
     mock_pl._get_reload_lock = MagicMock(return_value=threading.RLock())
-    mock_pl._load_plugin = MagicMock(return_value=True)
+    order = []
+    mock_pl.refresh_from_disk = MagicMock(side_effect=lambda n: order.append(('refresh', n)))
+    mock_pl._load_plugin = MagicMock(side_effect=lambda n: order.append(('load', n)) or True)
 
     import core.plugin_loader
-    import core.plugin_verify
     import core.routes.plugins
     monkeypatch.setattr(core.plugin_loader, 'plugin_loader', mock_pl)
-    verify_spy = MagicMock(return_value=(True, "verified", {"tier": "official", "author": None}))
-    monkeypatch.setattr(core.plugin_verify, 'verify_plugin', verify_spy)
     monkeypatch.setattr(core.routes.plugins, '_get_merged_plugins', lambda: {
         "plugins": {"foo": {"name": "foo"}},
         "enabled": [],
@@ -77,10 +78,7 @@ def test_toggle_on_reverifies_even_if_already_loaded(
     r = c.put('/api/webui/plugins/toggle/foo', headers={'X-CSRF-Token': csrf})
     assert r.status_code == 200, f"expected 200, got {r.status_code} {r.text}"
 
-    verify_spy.assert_called_once()
-    # The spy receives a Path argument pointing at the plugin dir
-    call_arg = verify_spy.call_args.args[0]
-    assert str(call_arg).endswith('foo'), f"verify_plugin called with wrong path: {call_arg}"
+    assert order == [('refresh', 'foo'), ('load', 'foo')]
 
 
 # ─── 1.4 Install rejects non-https zip URL ────────────────────────────────────
@@ -126,7 +124,7 @@ def test_install_rejects_localhost_or_private_ip_zip_url(client, temp_user_dir, 
         data={'url': bad_url},
     )
     assert r.status_code == 400, f"expected 400 for {bad_url}, got {r.status_code}"
-    assert 'localhost' in r.text.lower() or 'private' in r.text.lower()
+    assert 'public web address' in r.text
 
 
 # ─── 1.8 List endpoint mirrors loader state, not just plugins.json ───────────
@@ -206,24 +204,19 @@ def test_list_locked_plugin_is_always_enabled(
     import core.plugin_loader
     c, csrf = client
 
-    # Inject a fake locked plugin name for this test
-    monkeypatch.setattr(rp, 'LOCKED_PLUGINS', ['test_locked_core_ui'])
-    monkeypatch.setattr(rp, '_get_merged_plugins', lambda: rp._enforce_locked({
-        "plugins": {"test_locked_core_ui": {"name": "test_locked_core_ui",
-                                             "title": "Locked Thing"}},
-        "enabled": [],
-    }))
+    # Inject a fake locked plugin name for this test; the plugin is the loader's
+    # (every plugin is, since the core-ui class retired 2026-10-25), off on disk.
+    monkeypatch.setattr(rp, 'LOCKED_PLUGINS', ['test_locked'])
+    monkeypatch.setattr(rp, '_get_merged_plugins', lambda: rp._enforce_locked({"plugins": {}, "enabled": []}))
     mock_pl = MagicMock()
-    mock_pl.get_all_plugin_info.return_value = []
+    mock_pl.get_all_plugin_info.return_value = [_mock_info('test_locked', enabled=False, loaded=False)]
+    mock_pl.effective_surfaces = MagicMock(return_value=None)
     monkeypatch.setattr(core.plugin_loader, 'plugin_loader', mock_pl)
 
     r = c.get('/api/webui/plugins')
     assert r.status_code == 200
     body = r.json()
-    locked_entry = next(
-        (p for p in body['plugins'] if p['name'] == 'test_locked_core_ui'),
-        None,
-    )
+    locked_entry = next((p for p in body['plugins'] if p['name'] == 'test_locked'), None)
     assert locked_entry is not None, f"locked plugin missing: {body}"
     assert locked_entry['locked'] is True
     assert locked_entry['enabled'] is True, \

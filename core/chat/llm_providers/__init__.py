@@ -19,6 +19,7 @@ Usage:
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Callable
 
@@ -34,14 +35,36 @@ logger = logging.getLogger(__name__)
 # Default generation params for new instances. Penalties / top_k are NOT
 # here on purpose (Krem 2026-08-23): blank = never sent. A 0.1 presence/
 # frequency penalty used to ride silently into every custom provider.
+# Temperature / top_p neither (Krem, hunt 20): blank = the server's own
+# default. A baked 0.7 loops Gemini 3 (Google: keep its 1.0), overrode a
+# local model's tuned samplers, and 400'd gateways that refuse them.
 DEFAULT_GENERATION_PARAMS = {
-    'temperature': 0.7,
-    'top_p': 0.9,
-    'max_tokens': 4096,
+    'max_tokens': 8192,
 }
+_SAMPLING = ('temperature', 'top_p', 'max_tokens')
 
 
 from core.provider_registry import BaseProviderRegistry as _BaseRegistry
+
+# Held by every read-modify-write of LLM_PROVIDERS / LLM_CUSTOM_PROVIDERS /
+# LLM_FALLBACK_ORDER (core/routes/settings.py, core/launcher_llm.py): the
+# maps are written whole, so two unlocked writers revert each other.
+PROVIDER_MAP_LOCK = threading.Lock()
+
+
+def merge_order(sent, stored, providers):
+    """A page sends the order it DREW. A provider added after that page
+    loaded (the launcher's, another tab's) is not in it, and replacing the
+    stored list dropped it out of Auto (scouts 2026-11-08). Keep each such
+    provider where it stood: right after the nearest earlier key the page
+    did send, else first. Keys of providers that no longer exist go."""
+    out = list(dict.fromkeys(sent))
+    for i, k in enumerate(stored):
+        if k in out or k not in providers:
+            continue
+        prev = next((p for p in reversed(stored[:i]) if p in out), None)
+        out.insert(out.index(prev) + 1 if prev else 0, k)
+    return out
 
 
 # Template keys accepted from UI/config → class key. 'responses' was what the
@@ -77,16 +100,18 @@ class ProviderRegistry(_BaseRegistry):
                 'required_fields': ['api_key', 'model'],
                 'optional_fields': ['timeout'],
                 # Dropdown = current lineup + still-served legacy (vendor pages
-                # verified 2026-09-20; Opus 5.5 added launch day 2026-09-23).
+                # verified 2026-09-30: Sonnet 5.5 shipped 2026-09-28, Opus 5
+                # and Sonnet 5 moved to legacy; no Haiku past 4.5).
                 # A saved id that isn't listed renders as
                 # "Other (custom)" and keeps working — dropping a row never
                 # breaks an install.
                 'model_options': {
                     'claude-fable-5-1': 'Fable 5.1',
                     'claude-opus-5-5': 'Opus 5.5',
-                    'claude-opus-5': 'Opus 5',
-                    'claude-sonnet-5': 'Sonnet 5',
+                    'claude-sonnet-5-5': 'Sonnet 5.5',
                     'claude-haiku-4-5': 'Haiku 4.5',
+                    'claude-opus-5': 'Opus 5 (legacy)',
+                    'claude-sonnet-5': 'Sonnet 5 (legacy)',
                     'claude-fable-5': 'Fable 5 (legacy)',
                     'claude-opus-4-8': 'Opus 4.8 (legacy)',
                     'claude-sonnet-4-6': 'Sonnet 4.6 (legacy)',
@@ -158,7 +183,11 @@ class ProviderRegistry(_BaseRegistry):
             'class': provider_class,
             'display_name': display_name,
             'plugin_name': plugin_name,
-            'required_fields': required_fields or ['base_url', 'api_key', 'model'],
+            # None = unset (use the compat default); an explicit [] means the
+            # provider genuinely needs no inputs (a plugin brain like
+            # claude-in-sapphire) — `or` would wrongly swallow that empty list.
+            'required_fields': (['base_url', 'api_key', 'model']
+                                if required_fields is None else required_fields),
             'model_options': model_options,
         }
         logger.info(f"Plugin provider registered: {type_key} ({display_name}) from {plugin_name}")
@@ -258,9 +287,15 @@ class ProviderRegistry(_BaseRegistry):
         if config.get('is_local'):
             default_timeout = 0.3
 
+        base_url = config.get('base_url', '')
+        if provider_key == 'sapphire_launcher':
+            # the launcher's port can change: follow its llm-run.json (core/launcher_llm.py)
+            from core.launcher_llm import live_url
+            base_url = live_url(base_url)
+
         llm_config = {
             'provider': provider_type,
-            'base_url': config.get('base_url', ''),
+            'base_url': base_url,
             'api_key': api_key,
             'model': model,
             'timeout': config.get('timeout', default_timeout),
@@ -276,7 +311,6 @@ class ProviderRegistry(_BaseRegistry):
             'reasoning_effort': config.get('reasoning_effort', 'high' if provider_type == 'claude' else 'medium'),
             'reasoning_summary': config.get('reasoning_summary', 'auto'),
             # Config hints from presets
-            'session_affinity': config.get('session_affinity', False),
             'strip_penalties': config.get('strip_penalties', False),
             # Universal thinking-disable (per-provider, best-effort family dispatch)
             # + raw extra_body passthrough — read by openai_compat's
@@ -284,6 +318,9 @@ class ProviderRegistry(_BaseRegistry):
             # `disable_thinking_qwen` kept for back-compat migration. Opt-in.
             'disable_thinking': config.get('disable_thinking', False),
             'extra_body': config.get('extra_body'),
+            # Per-request headers — same escape-hatch shape as extra_body; both
+            # take {session} / {version} (BaseProvider.fill). 2026-09-25.
+            'extra_headers': config.get('extra_headers'),
             'disable_thinking_qwen': config.get('disable_thinking_qwen', False),
             # Vision override — config-driven supports_images, read by
             # BaseProvider.supports_images (and openai_compat's heuristic chain).
@@ -345,9 +382,21 @@ class ProviderRegistry(_BaseRegistry):
                 'base_url': config.get('base_url', ''),
                 'supports_reasoning': metadata.get('supports_reasoning', False),
                 'generation_params': config.get('generation_params'),
+                'supports_images': self._sees(key, providers_config),
             })
 
         return result
+
+    def _sees(self, key: str, providers_config: Dict[str, Dict[str, Any]]) -> bool:
+        """The vision verdict the UI shows (Images › describer picker): build the
+        enabled provider and ask it — class default (claude, gemini), the 👁
+        checkbox, or openai_compat's host/model heuristic. Disabled = False."""
+        try:
+            from core.chat.llm_providers.resolve import provider_sees
+            provider = self.get_provider_by_key(key, providers_config)
+            return bool(provider) and provider_sees(provider)
+        except Exception:
+            return False
 
     def get_core_keys(self) -> list:
         """Return list of core provider keys."""
@@ -370,7 +419,8 @@ class ProviderRegistry(_BaseRegistry):
                                       health_cache: Optional[dict] = None,
                                       health_ttl: float = 60.0,
                                       probe: bool = True,
-                                      require_images: bool = False) -> Optional[tuple]:
+                                      require_images: bool = False,
+                                      trail: Optional[list] = None) -> Optional[tuple]:
         """Get first available provider following fallback order.
 
         probe=False returns the first candidate that constructs without a
@@ -382,8 +432,13 @@ class ProviderRegistry(_BaseRegistry):
         health_ttl seconds — the pinned path got this in 2026-07-15, the Auto
         path kept probing every candidate every turn (a BILLED call on Claude /
         anthropic-compat, plus a stall on a slow cloud box) (scout F7,
-        2026-09-20). Fails are never cached: the next turn re-probes."""
+        2026-09-20). Fails are never cached: the next turn re-probes.
+
+        trail: a list the caller hands in gets (key, why) for every candidate
+        passed over, so Auto finding nothing (or picking the third choice)
+        can say why in ONE line instead of a DEBUG trickle (2026-10-23)."""
         exclude = exclude or []
+        trail = trail if trail is not None else []
         import time as _time
 
         for provider_key in fallback_order:
@@ -391,51 +446,61 @@ class ProviderRegistry(_BaseRegistry):
                 continue
 
             if provider_key not in providers_config:
+                trail.append((provider_key, 'not configured'))
                 continue
 
             config = providers_config[provider_key]
             if not isinstance(config, dict):
                 logger.warning(f"Provider '{provider_key}' config is not a dict; skipping in fallback")
+                trail.append((provider_key, 'broken config'))
                 continue
 
             if not config.get('enabled', False):
+                trail.append((provider_key, 'off'))
                 continue
 
             if not config.get('use_as_fallback', True):
-                logger.debug(f"Provider '{provider_key}' excluded from Auto mode (use_as_fallback=False)")
+                trail.append((provider_key, 'left out of Auto'))
                 continue
 
             # Private chat (auto mode passes force_privacy from private_chat)
             if force_privacy:
                 is_local = config.get('is_local', self._core_providers.get(provider_key, {}).get('is_local', False))
                 if not is_local:
-                    logger.debug(f"Provider '{provider_key}' excluded in private chat (not marked local)")
+                    trail.append((provider_key, 'not local (private chat)'))
                     continue
 
             provider = self.get_provider_by_key(provider_key, providers_config, request_timeout)
-            if provider:
-                if require_images:
-                    from core.chat.llm_providers.resolve import provider_sees
-                    if not provider_sees(provider):
-                        logger.debug(f"Provider '{provider_key}' skipped: does not support images")
-                        continue
-                if not probe:
-                    logger.info(f"Selected provider '{provider_key}' (unprobed)")
-                    return (provider_key, provider)
-                now = _time.time()
-                if health_cache is not None and now < health_cache.get(provider_key, 0):
-                    logger.info(f"Selected provider '{provider_key}' (health cached)")
-                    return (provider_key, provider)
+            if not provider:
+                trail.append((provider_key, "couldn't start (check its API key and URL)"))
+                continue
+            if require_images:
+                from core.chat.llm_providers.resolve import provider_sees
+                if not provider_sees(provider):
+                    trail.append((provider_key, 'cannot see images'))
+                    continue
+            now = _time.time()
+            if probe and not (health_cache is not None and now < health_cache.get(provider_key, 0)):
                 try:
-                    if provider.health_check():
-                        if health_cache is not None:
-                            health_cache[provider_key] = now + health_ttl
-                        logger.info(f"Selected provider '{provider_key}' (healthy)")
-                        return (provider_key, provider)
-                    else:
-                        logger.debug(f"Provider '{provider_key}' failed health check")
+                    healthy = provider.health_check()
                 except Exception as e:
-                    logger.debug(f"Provider '{provider_key}' health check error: {e}")
+                    healthy = False
+                    provider.last_health_error = type(e).__name__
+                if not healthy:
+                    why = getattr(provider, 'last_health_error', '') or 'no answer'
+                    trail.append((provider_key, f"not answering ({why}, {getattr(provider, 'health_check_timeout', '?')}s)"))
+                    continue
+                if health_cache is not None:
+                    health_cache[provider_key] = now + health_ttl
+            # Auto works harder than a pin: a provider with no model set asks
+            # its server what it serves (unprobed lanes use only what is known).
+            ensure = getattr(provider, 'ensure_model', None)      # a plugin's provider may not subclass BaseProvider
+            if ensure and not ensure(fetch=probe):
+                why = getattr(provider, 'no_model', '')
+                trail.append((provider_key, why.split('.')[0] if isinstance(why, str) and why
+                              else 'has no model set, and its server named none'))
+                continue
+            return (provider_key, provider)
 
         return None
 
@@ -448,33 +513,34 @@ class ProviderRegistry(_BaseRegistry):
         """
         Get generation parameters for a provider instance.
 
-        Resolution:
-        1. Instance generation_params (if set)
-        2. MODEL_GENERATION_PROFILES lookup by model name
-        3. MODEL_GENERATION_PROFILES __fallback__
-        4. Default params
+        Layers, each over the last, key by key:
+        1. Default params
+        2. MODEL_GENERATION_PROFILES by model name, else its __fallback__
+        3. Instance generation_params — only the keys it sets (a blanked
+           field persists null and inherits). It used to REPLACE the
+           profile whole, so a card's stock 4096 hid a model's tuned values.
+           A custom card owns its penalties: the profile's never ride in
+           under it (blank = never sent, Krem 2026-08-23 + 2026-10-26).
         """
         if providers_config is None:
             providers_config = self._get_all_configs()
 
         config = providers_config.get(provider_key, {})
-
-        # 1. Instance-level override (highest priority)
-        if config.get('generation_params'):
-            return {**DEFAULT_GENERATION_PARAMS, **config['generation_params']}
-
-        # 2. Model-name lookup in profiles (preserves tuned params per model)
+        inst = {k: v for k, v in (config.get('generation_params') or {}).items() if v is not None}
+        profile, named = {}, False
         try:
             import config as app_config
-            profiles = getattr(app_config, 'MODEL_GENERATION_PROFILES', {})
-            if model and model in profiles:
-                return {**DEFAULT_GENERATION_PARAMS, **profiles[model]}
-            if '__fallback__' in profiles:
-                return {**DEFAULT_GENERATION_PARAMS, **profiles['__fallback__']}
+            profiles = getattr(app_config, 'MODEL_GENERATION_PROFILES', {}) or {}
+            named = bool(model and model in profiles)
+            profile = (profiles.get(model) if named else profiles.get('__fallback__')) or {}
         except ImportError:
             pass
-
-        return dict(DEFAULT_GENERATION_PARAMS)
+        if not self.is_core_provider(provider_key):
+            # A custom card takes a profile's sampling only when the profile
+            # names its model; the catch-all's never rides in (hunt 20).
+            profile = {k: v for k, v in profile.items()
+                       if k in (_SAMPLING if named else DEFAULT_GENERATION_PARAMS)}
+        return {**DEFAULT_GENERATION_PARAMS, **profile, **inst}
 
     # =========================================================================
     # API KEYS
@@ -549,15 +615,28 @@ class ProviderRegistry(_BaseRegistry):
         return TEMPLATE_ALIASES.get(key, key)
 
     def get_templates(self) -> list:
-        """Return available template types for '+ Add Provider' UI."""
+        """Return available template types for '+ Add Provider' UI. Plugin
+        templates carry is_plugin + their required_fields so the wizard knows
+        which inputs to ask for (a plugin brain like claude-in-sapphire needs
+        none — it talks to its own backend, not a base_url)."""
         templates = [
             {'key': 'openai', 'name': 'OpenAI Compatible'},
             {'key': 'anthropic', 'name': 'Anthropic Compatible'},
             {'key': 'openai_responses', 'name': 'Responses API'},
         ]
         for key, info in self._plugin_classes.items():
-            templates.append({'key': key, 'name': info['display_name']})
+            templates.append({'key': key, 'name': info['display_name'],
+                              'is_plugin': True,
+                              'required_fields': info.get('required_fields') or []})
         return templates
+
+    def template_required_fields(self, template: str) -> list:
+        """Which inputs a template needs in the Add-Provider form. A plugin
+        template declares its own; a core template implicitly needs a base URL."""
+        info = self._plugin_classes.get(template)
+        if info is not None:
+            return info.get('required_fields') or []
+        return ['base_url']
 
     # =========================================================================
     # MODEL DISCOVERY
@@ -706,12 +785,13 @@ def get_first_available_provider(providers_config: Dict[str, Dict[str, Any]],
                                   health_cache: Optional[dict] = None,
                                   health_ttl: float = 60.0,
                                   probe: bool = True,
-                                  require_images: bool = False) -> Optional[tuple]:
+                                  require_images: bool = False,
+                                  trail: Optional[list] = None) -> Optional[tuple]:
     """Legacy — delegates to registry."""
     return provider_registry.get_first_available_provider(
         providers_config, fallback_order, request_timeout, exclude, force_privacy,
         health_cache=health_cache, health_ttl=health_ttl, probe=probe,
-        require_images=require_images)
+        require_images=require_images, trail=trail)
 
 
 def get_available_providers(providers_config: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:

@@ -9,7 +9,7 @@ tests/test_tts_streaming.py.
 """
 import base64
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -53,14 +53,95 @@ def enable_streaming(monkeypatch):
     monkeypatch.setattr(config, "TTS_STREAMING_ENABLED", True, raising=False)
 
 
-def test_disabled_when_streaming_setting_off(monkeypatch):
+@pytest.fixture
+def streaming_off(monkeypatch):
     import config
     monkeypatch.setattr(config, "TTS_ENABLED", True, raising=False)
     monkeypatch.setattr(config, "TTS_STREAMING_ENABLED", False, raising=False)
-    pump = StreamingTTSPump(system=_make_system(provider=_FakeProvider()))
-    assert pump.enabled is False
-    assert pump.push("Hello. World. ") == []
-    assert list(pump.flush_and_close()) == []
+    monkeypatch.setattr(config, "TTS_STREAMING_SPLIT_MODE", "sentence", raising=False)
+
+
+def test_streaming_off_holds_the_reply_and_sends_it_whole(streaming_off):
+    """2026-11-10: with Stream speech off the pump went inert, the browser fetched
+    one blob and no audio hook fired (FlashHead: she spoke, the face never heard).
+    Now the same pump holds the reply: nothing is asked of the engine while the LLM
+    writes, and the same events come out at the flush."""
+    fp = _FakeProvider()
+    pump = StreamingTTSPump(system=_make_system(provider=fp))
+    assert pump.enabled is True
+    events = pump.push("Hello there friend. ") + pump.push("The sun is out today. ")
+    assert [e["type"] for e in events] == ["tts_stream_start"]
+    assert fp.calls == []                                    # the engine waits for the LLM
+    out = list(pump.flush_and_close())
+    assert [e["type"] for e in out] == ["tts_chunk", "tts_stream_end"]
+    assert out[0]["text"] == "Hello there friend. The sun is out today."   # paragraphs, whatever the split setting
+    assert pump._stream_started is True                      # llm_done's tts_streamed: the browser fetches no blob
+
+
+def test_streaming_off_releases_nothing_until_all_of_it_is_made(streaming_off):
+    """The point for a small GPU: a face renderer gets her voice (tts_chunk_audio)
+    only when the voice engine is done with the whole reply."""
+    order = []
+
+    class Slow(_FakeProvider):
+        def generate(self, text, voice, speed):
+            time.sleep(0.15)
+            order.append("made")
+            return b"OGGS\x00fake"
+    pump = StreamingTTSPump(system=_make_system(provider=Slow()))
+    real = pump._build_chunk_event
+    pump._build_chunk_event = lambda seg, meta: (order.append("released"), real(seg, meta))[1]
+    pump.push("First paragraph here.\n\nSecond paragraph here.\n\nThird one here. ")
+    out = list(pump.flush_and_close())
+    assert order == ["made"] * 3 + ["released"] * 3
+    assert [e.get("index") for e in out if e["type"] == "tts_chunk"] == [0, 1, 2]
+
+
+def test_streaming_off_a_stop_while_it_is_made_releases_nothing(streaming_off):
+    stop = {"now": False}
+    fp = _FakeProvider(delay=0.5)
+    pump = StreamingTTSPump(system=_make_system(provider=fp), cancel_check=lambda: stop["now"])
+    pump.push("One paragraph.\n\nAnother paragraph. ")
+    gen = pump.flush_and_close()
+    import threading
+    threading.Timer(0.15, lambda: stop.update(now=True)).start()
+    t0 = time.monotonic()
+    out = list(gen)
+    assert time.monotonic() - t0 < 0.45                      # did not wait for the engine
+    assert [e["type"] for e in out] == ["tts_stream_end"]
+    assert out[0]["interrupted"] is True
+
+
+def test_streaming_off_a_stalled_engine_still_speaks_what_was_made(streaming_off, monkeypatch):
+    import core.tts.stream_pump as sp
+    monkeypatch.setattr(sp, "_FLUSH_HARD_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(sp, "_STALL_S_PER_CHAR", 0)   # the floor alone
+
+    class Hangs(_FakeProvider):
+        synth_workers = 1
+
+        def generate(self, text, voice, speed):
+            if "Second" in text:
+                time.sleep(1.5)
+                return None
+            return b"OGGS\x00fake"
+    pump = StreamingTTSPump(system=_make_system(provider=Hangs()))
+    pump.push("First paragraph here.\n\nSecond paragraph here.\n\nThird one here. ")
+    out = list(pump.flush_and_close())
+    assert [e.get("index") for e in out if e["type"] == "tts_chunk"] == [0]
+    assert any(e["type"] == "notice" and "fell behind" in e["message"] for e in out)
+    assert out[-1]["type"] == "tts_stream_end"
+
+
+def test_streaming_off_a_phone_calls_sentence_split_still_streams(streaming_off):
+    """A call's driver asks for sentences (split_override): dead air until the
+    reply is finished is worse than the switch. It streams, like a satellite."""
+    fp = _FakeProvider()
+    pump = StreamingTTSPump(system=_make_system(provider=fp), split_override="sentence")
+    pump.push("It is noon here. The sun is out. ")
+    assert fp.calls or pump.pending                          # asked of the engine before the flush
+    out = list(pump.flush_and_close())
+    assert pump._whole is False and out[-1]["type"] == "tts_stream_end"
 
 
 def test_disabled_when_no_provider(enable_streaming):
@@ -68,12 +149,18 @@ def test_disabled_when_no_provider(enable_streaming):
     assert pump.enabled is False
 
 
-def test_disabled_when_provider_no_stream_support(enable_streaming):
-    class NoStream:
+def test_an_engine_with_no_streaming_door_is_voiced_whole(enable_streaming):
+    """It used to leave the pump inert (the browser fetched a blob, no audio hook
+    fired). Now it is held and made at the flush, with generate()."""
+    class NoStream(_FakeProvider):
         supports_streaming = False
-        def generate(self, *a, **kw): return b""
-    pump = StreamingTTSPump(system=_make_system(provider=NoStream()))
-    assert pump.enabled is False
+    fp = NoStream()
+    pump = StreamingTTSPump(system=_make_system(provider=fp))
+    assert pump.enabled is True and pump._whole is True
+    pump.push("Hello there friend. ")
+    assert fp.calls == []
+    out = list(pump.flush_and_close())
+    assert [e["type"] for e in out] == ["tts_chunk", "tts_stream_end"]
 
 
 def test_first_push_emits_stream_start(enable_streaming):
@@ -128,6 +215,33 @@ def test_cancel_no_more_events(enable_streaming):
     assert pump.push("more") == []
     # flush_and_close after cancel is no-op
     assert list(pump.flush_and_close()) == []
+
+
+def test_a_stop_mid_stream_closes_the_engines_stream(enable_streaming):
+    """A Stop used to read the chunk's stream to its end: the engine's server
+    rendered the rest while the next request waited (scouts 2026-11-10)."""
+    import threading
+    started, closed = threading.Event(), threading.Event()
+    made = []
+
+    class Streamer(_FakeProvider):
+        def generate_stream(self, text, voice, speed, **kw):
+            try:
+                for i in range(40):
+                    made.append(i)
+                    started.set()
+                    yield b"OggS seg"
+                    time.sleep(0.05)
+            finally:
+                closed.set()
+
+    pump = StreamingTTSPump(system=_make_system(provider=Streamer()))
+    pump.push("A sentence long enough to be spoken right away. ")
+    pump.push("Then another one.")
+    assert started.wait(3)
+    pump.cancel()
+    assert closed.wait(3)
+    assert len(made) < 40
 
 
 def test_push_with_no_text_no_events(enable_streaming):
@@ -858,3 +972,166 @@ def test_end_of_stream_summary_log_includes_dropped_count(enable_streaming, capl
     assert end_summary, f"missing end-of-stream summary: {msgs}"
     assert "2 dropped" in end_summary[0], \
         f"end summary doesn't include drop count: {end_summary[0]!r}"
+
+
+# --- force: a satellite's turn runs the pump whatever the switch says ----------------
+
+def test_a_forced_pump_runs_with_the_streaming_switch_off_and_a_blob_provider(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "TTS_ENABLED", True, raising=False)
+    monkeypatch.setattr(config, "TTS_STREAMING_ENABLED", False, raising=False)
+
+    class Blob:                                  # a cloud voice: one blob per request, no stream door
+        audio_content_type = "audio/ogg"
+        supports_streaming = False
+
+        def __init__(self):
+            self.calls = []
+
+        def generate(self, text, voice, speed):
+            self.calls.append(text)
+            return b"OGGS-" + text.encode()
+    provider = Blob()
+    with patch("core.voice_privacy.tts_gate_reason", return_value=None):
+        pump = StreamingTTSPump(system=_make_system(provider=provider), force=True,
+                                split_override="sentence", chat_settings={"private_chat": False})
+        assert pump.enabled is True
+        events = pump.push("It is noon here. The sun is out. ")
+        events += list(pump.flush_and_close())
+    chunks = [e for e in events if e["type"] == "tts_chunk"]
+    assert [c["text"] for c in chunks] == ["It is noon here.", "The sun is out."]
+    assert provider.calls == ["It is noon here.", "The sun is out."]      # rendered one sentence at a time
+
+
+def test_a_forced_pump_still_needs_a_voice_engine(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "TTS_STREAMING_ENABLED", False, raising=False)
+    assert StreamingTTSPump(system=_make_system(tts_attr=False), force=True).enabled is False
+
+
+def test_a_chunk_past_the_hard_timeout_abandons_the_stream(enable_streaming, monkeypatch):
+    """Prime 2026-11-04: Kokoro synthesizes one at a time. A chunk past the flush
+    hard timeout was abandoned by the pump but its worker kept going AND queued its
+    retries, and the chunks behind it started too - a backlog no later line got
+    through ("4 chunks couldn't be voiced" on every line). Now a timeout abandons
+    the stream: no retries, no queued chunk asks the engine, and the notice says
+    the engine fell behind, not that the words were odd."""
+    import config
+    import core.tts.stream_pump as sp
+    monkeypatch.setattr(config, "TTS_STREAMING_SPLIT_MODE", "sentence", raising=False)
+    monkeypatch.setattr(sp, "_FLUSH_HARD_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(sp, "_STALL_S_PER_CHAR", 0)   # the floor alone
+    fp = _FakeProvider(audio_bytes=None, delay=1.0)          # busy: slow, then nothing
+    pump = StreamingTTSPump(system=_make_system(provider=fp))
+    for words in ("One here. ", "Two here. ", "Three here. ", "Four here."):
+        pump.push(words)
+    t0 = time.monotonic()
+    out = list(pump.flush_and_close())
+    assert time.monotonic() - t0 < 3.0
+    time.sleep(1.2)                                          # let any straggler worker run
+    assert len(fp.calls) == 2                                # the two in flight; no retry, chunks 2-3 never asked
+    notice = [e for e in out if e.get("type") == "notice"]
+    assert notice and "fell behind" in notice[0]["message"] and "4 TTS chunks" in notice[0]["message"]
+
+
+def _opus(seconds):
+    import io
+    import numpy as np
+    import soundfile as sf
+    buf = io.BytesIO()
+    sf.write(buf, np.zeros(int(48000 * seconds), dtype="float32"), 48000, format="OGG", subtype="OPUS")
+    return buf.getvalue()
+
+
+def test_ogg_seconds_reads_an_opus_files_length():
+    from core.tts.stream_pump import _ogg_seconds
+    assert abs(_ogg_seconds(_opus(1.5)) - 1.5) < 0.03
+    assert _ogg_seconds(b"OGGS\x00fake") is None
+    assert _ogg_seconds(b"ID3\x04 an mp3") is None
+
+
+def test_a_turn_a_plugin_took_starts_the_next_in_whole_paragraphs(enable_streaming, fresh_hooks, monkeypatch):
+    # A plugin that plays the audio itself (FlashHead) starts on the first
+    # chunk with a shallow queue: no ramp for the rest of that turn, and the
+    # next turn starts in whole paragraphs.
+    import core.tts.stream_pump as sp
+    monkeypatch.setitem(sp._TAKEN, "last", False)
+
+    def take(ev):
+        ev.skip_tts = True
+    fresh_hooks.register("tts_chunk_audio", take, plugin_name="face")
+    pump = StreamingTTSPump(system=_make_system(provider=_FakeProvider()))
+    assert pump.chunker.ramp is True
+    pump.push("The lamp is lit tonight. The sea is calm. ")
+    pump.push("The gulls are quiet.")
+    list(pump.flush_and_close())
+    assert pump.chunker.ramp is False and sp._TAKEN["last"] is True
+    nxt = StreamingTTSPump(system=_make_system(provider=_FakeProvider()))
+    assert nxt.chunker.ramp is False
+    nxt.cancel()
+
+
+def test_a_turn_played_here_turns_the_ramp_back_on(enable_streaming, monkeypatch):
+    import core.tts.stream_pump as sp
+    monkeypatch.setitem(sp._TAKEN, "last", True)
+    pump = StreamingTTSPump(system=_make_system(provider=_FakeProvider()))
+    pump.push("The lamp is lit tonight. The sea is calm.")
+    list(pump.flush_and_close())
+    assert sp._TAKEN["last"] is False
+
+
+def test_measured_engine_speed_feeds_the_ramp(enable_streaming, monkeypatch):
+    import core.tts.stream_pump as sp
+    monkeypatch.setattr(sp, "_SPEEDS", {})
+    pump = StreamingTTSPump(system=_make_system(provider=_FakeProvider(audio_bytes=_opus(2.0), delay=0.2)))
+    pump.push("The lamp is lit tonight. The sea is calm.")
+    list(pump.flush_and_close())
+    assert 4 < sp._SPEEDS["_FakeProvider"] < 11          # 2 s of audio in ~0.2 s
+    assert pump.chunker.speed == sp._SPEEDS["_FakeProvider"]
+
+
+# ── split mode: auto (default) / whole_paragraph / sentence (2026-11-14) ──────
+
+def _chunk_texts(mode, monkeypatch, speed=None):
+    import config
+    import core.tts.stream_pump as sp
+    monkeypatch.setitem(sp._TAKEN, "last", False)
+    monkeypatch.setattr(sp, "_SPEEDS", {})
+    monkeypatch.setattr(config, "TTS_STREAMING_SPLIT_MODE", mode, raising=False)
+    fp = _FakeProvider()
+    pump = StreamingTTSPump(system=_make_system(provider=fp))
+    if speed is not None:
+        pump.chunker.speed = speed
+    for word in ("The lamp is lit tonight. The sea is calm and the gulls are quiet. "
+                 "Nobody has come by the pier since noon.\n\nA second paragraph starts here. It ends too.").split(" "):
+        pump.push(word + " ")
+    list(pump.flush_and_close())
+    return pump, [c[0] for c in fp.calls]
+
+
+def test_auto_starts_with_the_first_sentence(enable_streaming, monkeypatch):
+    pump, texts = _chunk_texts("auto", monkeypatch)
+    assert pump.chunker.ramp is True
+    assert texts[0] == "The lamp is lit tonight."
+
+
+def test_a_stored_paragraph_is_auto(enable_streaming, monkeypatch):
+    # Every install that saved the TTS tab holds 'paragraph', and since the ramp
+    # it has meant this: its meaning must never flip to the strict mode.
+    _, auto = _chunk_texts("auto", monkeypatch)
+    pump, legacy = _chunk_texts("paragraph", monkeypatch)
+    assert pump.chunker.ramp is True and legacy == auto
+    pump, unknown = _chunk_texts("a typo", monkeypatch)
+    assert pump.chunker.ramp is True and unknown == auto
+
+
+def test_whole_paragraph_makes_each_paragraph_whole_on_any_engine(enable_streaming, monkeypatch):
+    for speed in (None, 0.8, 5.5):
+        pump, texts = _chunk_texts("whole_paragraph", monkeypatch, speed=speed)
+        assert pump.chunker.ramp is False
+        assert len(texts) == 2 and texts[0].endswith("since noon.") and texts[1].startswith("A second paragraph"), (speed, texts)
+
+
+def test_sentence_mode_cuts_every_sentence(enable_streaming, monkeypatch):
+    _, texts = _chunk_texts("sentence", monkeypatch, speed=5.5)
+    assert len(texts) == 5 and texts[0] == "The lamp is lit tonight."

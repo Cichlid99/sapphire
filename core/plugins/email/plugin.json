@@ -1,0 +1,204 @@
+{
+  "name": "email",
+  "short_display_name": "Email",
+  "version": "2.8.0",
+  "description": "Email: read any folder, search, send, reply, reply-all, forward, drafts, spam, archive & trash via IMAP/SMTP, whitelisted contacts, and an Email page of your own",
+  "author": "sapphire",
+  "icon": "📧",
+  "url": "https://sapphireblue.dev",
+  "priority": 50,
+  "default_enabled": true,
+  "pip_dependencies": [
+    "imapclient>=3.0"
+  ],
+  "capabilities": {
+    "app": {
+      "label": "Email",
+      "icon": "📧",
+      "description": "Your mail: inbox, sent, drafts, archive, spam and trash. Read, reply, move and send.",
+      "nav": "apps"
+    },
+    "tools": [
+      "tools/email_tool.py"
+    ],
+    "routes": [
+      {
+        "method": "GET",
+        "path": "folder",
+        "handler": "routes/mail.py:folder_view",
+        "live": true
+      },
+      {
+        "method": "GET",
+        "path": "counts",
+        "handler": "routes/mail.py:folder_counts",
+        "live": true
+      },
+      {
+        "method": "GET",
+        "path": "message",
+        "handler": "routes/mail.py:get_message",
+        "live": true
+      },
+      {
+        "method": "GET",
+        "path": "attachment",
+        "handler": "routes/mail.py:get_attachment"
+      },
+      {
+        "method": "POST",
+        "path": "move",
+        "handler": "routes/mail.py:move"
+      },
+      {
+        "method": "POST",
+        "path": "mark",
+        "handler": "routes/mail.py:mark"
+      },
+      {
+        "method": "POST",
+        "path": "send",
+        "handler": "routes/mail.py:send"
+      },
+      {
+        "method": "POST",
+        "path": "test",
+        "handler": "routes/mail.py:check_account"
+      },
+      {
+        "method": "GET",
+        "path": "certs",
+        "handler": "routes/mail.py:certs"
+      },
+      {
+        "method": "POST",
+        "path": "trust",
+        "handler": "routes/mail.py:trust_cert"
+      },
+      {
+        "method": "POST",
+        "path": "untrust",
+        "handler": "routes/mail.py:untrust_cert"
+      }
+    ],
+    "scopes": [
+      {
+        "key": "email",
+        "label": "email",
+        "endpoint": "/api/email/accounts",
+        "data_key": "accounts",
+        "value_field": "scope",
+        "name_field": "scope",
+        "label_template": "{scope}"
+      }
+    ],
+    "daemon": {
+      "entry": "daemon.py",
+      "event_sources": [
+        {
+          "name": "email_message",
+          "label": "New Email",
+          "description": "New unread email received on an account",
+          "filter_fields": [
+            {
+              "key": "from_address",
+              "label": "sender email"
+            },
+            {
+              "key": "from_name",
+              "label": "sender name"
+            },
+            {
+              "key": "to_address",
+              "label": "recipient email"
+            },
+            {
+              "key": "subject_contains",
+              "label": "keyword in subject"
+            },
+            {
+              "key": "snippet_contains",
+              "label": "keyword in body"
+            },
+            {
+              "key": "account",
+              "label": "account scope"
+            },
+            {
+              "key": "bulk",
+              "label": "automated/bulk mail (true or false)"
+            }
+          ],
+          "task_fields": [
+            {
+              "key": "account",
+              "type": "select",
+              "label": "Email Account",
+              "required": true,
+              "dynamic": "/api/email/accounts",
+              "help": "Which email account this daemon monitors. Only this account will be polled."
+            },
+            {
+              "key": "auto_reply",
+              "type": "boolean",
+              "label": "Auto-reply to sender",
+              "default": true,
+              "help": "ON (default): the AI's answer is emailed back to the sender, when the sender is in People with 'Allow email' ticked (Settings > Plugins > Email can open that to anyone). The AI can answer <<PASS>> to send nothing for a mail; say so in the task's prompt. OFF: the task still runs on incoming mail and nothing is sent by itself. A reply she sends with her email tools in that run follows the same rules: the sender only, and only people with that tick."
+            }
+          ]
+        }
+      ]
+    },
+    "settings": [
+      {
+        "key": "poll_interval",
+        "type": "number",
+        "label": "Poll Interval (seconds)",
+        "default": 120,
+        "help": "How often to check for new emails. Minimum 30 seconds."
+      },
+      {
+        "key": "allow_all_recipients",
+        "type": "boolean",
+        "label": "Allow sending to any address",
+        "default": false,
+        "help": "WARNING: When enabled, the AI can email anyone — not just whitelisted contacts. It can use recipient IDs from People OR type an email address directly. Use with caution.",
+        "confirm": {
+          "values": [
+            "true"
+          ],
+          "title": "Allow Unrestricted Email",
+          "warnings": [
+            "The AI will be able to email ANY address — not just whitelisted contacts",
+            "This bypasses the People whitelist safety net entirely"
+          ],
+          "buttonLabel": "I understand, enable it"
+        }
+      },
+      {
+        "key": "allow_reply_all",
+        "type": "boolean",
+        "label": "Allow reply-all",
+        "default": true,
+        "help": "ON (default): a reply can go to everyone on the email. Those people are already on the thread, so this does not use the contact whitelist. OFF: replies go to the sender only."
+      },
+      {
+        "key": "keep_mail_index",
+        "type": "boolean",
+        "label": "Remember mail lists on this machine",
+        "default": true,
+        "help": "Lets the Email page open at once. Keeps who each mail is from, its subject, date and flags in a file on this machine, never the mail itself. Turning it off deletes what was kept, at once."
+      },
+      {
+        "key": "auto_reply_anyone",
+        "type": "boolean",
+        "label": "Auto-reply to anyone",
+        "default": false,
+        "help": "Off (default): a reply sent while nobody is watching (a new-email task's automatic reply, or her own send_email in that task's run) only goes to people in People with 'Allow email' ticked. On: it answers anyone who writes in. Either way never automated mail, never the same mail twice, at most 10 a day per sender and 30 an hour per account."
+      }
+    ],
+    "cleanup_paths": [
+      "plugin_state/email_index.db"
+    ]
+  }
+}

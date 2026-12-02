@@ -17,6 +17,7 @@ import re
 import threading
 import time
 import uuid
+import weakref
 from collections import deque
 from typing import Callable, Optional
 
@@ -41,8 +42,58 @@ logger = logging.getLogger(__name__)
 # cancel_check. Short enough to feel snappy on user-stop, long enough
 # to not burn CPU when synth is the normal-case bottleneck.
 _FLUSH_POLL_TIMEOUT_S = 0.1
-# Hard ceiling per future — if synth genuinely stalls (kokoro hung), bail.
+# Stall ceiling per chunk: no progress for this long = the engine hung, bail.
+# Counted from when the worker STARTED synth and reset on every segment, so
+# queue time behind earlier chunks and a slow-but-steady engine never trip it
+# (2026-11-08: a 746-char Audio8 chunk waited 18s for the GPU, synthesized in
+# 22s, and was dropped at 30s with its audio 11s from done).
 _FLUSH_HARD_TIMEOUT_S = 30.0
+# ...or this long per character of the chunk, if longer: an engine that hands
+# a long chunk back in one piece (Audio8 groups, blob providers) reports no
+# progress until it's done, and a slow GPU making 750 chars passed 30 s with
+# nothing wrong (2026-11-10). ~0.1 s/char = two-thirds of real time.
+_STALL_S_PER_CHAR = 0.1
+
+
+def _stall_limit(meta) -> float:
+    return max(_FLUSH_HARD_TIMEOUT_S, len(meta.get("text") or "") * _STALL_S_PER_CHAR)
+
+
+# Every started pump by stream id, whoever owns it (a chat turn, /api/tts/stream,
+# a room seat): /api/tts/stop names the one the browser hears and stop_stream
+# finds it. Weak: a pump nobody holds anymore is gone from here too.
+_LIVE: "weakref.WeakValueDictionary[str, StreamingTTSPump]" = weakref.WeakValueDictionary()
+
+
+def stop_stream(stream_id) -> bool:
+    """Mute one pump by id (no new synth; its drain bails as interrupted)."""
+    pump = _LIVE.get(str(stream_id or ""))
+    if pump is None:
+        return False
+    pump._skip_turn = True
+    return True
+
+# What the chunker's ramp (core.tts.streaming) needs to know, kept across
+# turns: each engine's measured speed (x realtime, smoothed; keyed by the
+# provider class) and whether the last turn's audio went to a plugin that
+# plays it itself (FlashHead): its player starts on the first chunk with a
+# shallow queue while the engine makes the rest on the same GPU, so a turn
+# after one like that starts in whole paragraphs (2026-11-10).
+_SPEEDS: dict = {}
+_TAKEN = {"last": False}
+
+
+def _ogg_seconds(data: bytes) -> Optional[float]:
+    """Length of one Ogg/Opus file from its last page's granule position
+    (48 kHz for Opus, less the pre-skip); None for anything else."""
+    head = data.find(b"OpusHead", 0, 512)
+    last = data.rfind(b"OggS")
+    if not data.startswith(b"OggS") or head < 0 or len(data) < last + 14:
+        return None
+    granule = int.from_bytes(data[last + 6:last + 14], "little")
+    pre = int.from_bytes(data[head + 10:head + 12], "little")
+    sec = (granule - pre) / 48000
+    return sec if 0 < sec < 3600 else None
 
 
 
@@ -67,20 +118,41 @@ class StreamingTTSPump:
             SSE emission. The audio carrier is a dict at
             `event.metadata['audio']` == {'audio_bytes', 'content_type'};
             mutate `metadata['audio']['audio_bytes']` (and optionally
-            'content_type') to transform or replace the audio. metadata
+            'content_type') to transform or replace the audio. Set
+            `skip_tts` to take the chunk (sent elsewhere): not emitted
+            here, counted as voiced, no drop notice. metadata
             also has: `chunk_index`, `chunk_text`, `boundary`,
-            `pause_after_ms`, `stream_id`.
+            `pause_after_ms`, `stream_id`, `plays_here` (False on a
+            device or phone lane: the audio is already going elsewhere).
         tts_stream_end:   once per turn. metadata: `chunk_count`,
             `total_chars`, `interrupted`, `stream_id`. Observational.
     """
 
     def __init__(self, system, cancel_check: Optional[Callable[[], bool]] = None,
                  voice_override: Optional[str] = None,
+                 speed_override: Optional[float] = None,
+                 pitch_override: Optional[float] = None,
                  split_override: Optional[str] = None,
                  disabled: bool = False,
-                 chat_settings: Optional[dict] = None):
+                 chat_settings: Optional[dict] = None,
+                 force: bool = False,
+                 plays_here: bool = True,
+                 device: str = ''):
         self.system = system
         self.tts = getattr(system, "tts", None)
+        # plays_here=True: this pump's chunks play on this computer or in its
+        # browser (a web turn, the Replay button, the local conversation
+        # sink), so Settings > Voice > Play speech here governs them: hooks
+        # still fire, no audio is emitted. False = a satellite's or a phone's
+        # pump, elsewhere, never muted by that switch. 2026-10-17.
+        self._plays_here = bool(plays_here)
+        self._device = str(device or '')   # a satellite's own pump names it: a face stream carries her voice to that board alone (2026-11-03)
+        # force=True: the owner wants speech as it is made whatever the
+        # Settings > TTS streaming switch says (a satellite's turn: the only
+        # way its speaker gets the first sentence early). A provider without
+        # a streaming door still works - _stream_synth renders each chunk
+        # with generate(). Only "no provider at all" stops a forced pump.
+        self._force = bool(force)
         # Settings of the chat that PRODUCED the text, when the owner knows
         # (/api/tts/stream with `chat`). The privacy gate judges these instead
         # of the effective chat (broadsword H3). None = legacy resolution.
@@ -100,13 +172,30 @@ class StreamingTTSPump:
             and hasattr(self.provider, "generate_stream")
             and getattr(self.provider, "supports_streaming", False)
         )
+        # Whole: Settings > TTS "Stream speech" is off, or the engine has no
+        # streaming door. The reply is made after the LLM is done and none of
+        # it is released (hooks, browser) until all of it is made - the same
+        # pump, hooks and events as a streamed reply, so an avatar plugin gets
+        # her voice either way. Before 2026-11-10 this pump went inert and the
+        # browser fetched one blob no audio hook ever saw (FlashHead: she
+        # spoke, the face never heard it). It also keeps a face renderer off
+        # the GPU until the voice engine is done with it. A satellite (force)
+        # or a phone call (split_override) needs its first sentence early and
+        # streams whatever the switch says.
+        self._whole = not self._force and not split_override and not (
+            getattr(config, "TTS_STREAMING_ENABLED", True)
+            and getattr(self.provider, "supports_streaming", False))
+        self._held: list = []           # whole: the chunks cut so far, not yet asked of the engine
         # Voice/speed/pitch SNAPSHOT — bound ONCE at stream start. Chunks used
         # to read live client state at synth time, so a chat switch, a
         # continuity task's set→restore, or a second concurrent stream retuned
         # the remaining chunks of THIS stream mid-speech (2026-08-08).
-        self._speed = getattr(self.tts, "speed", None) or 1.0
-        self._pitch = getattr(self.tts, "pitch_shift", None) or 1.0
+        # ...or the caller's own (a chat-room seat's voice, /api/tts/stream speed/pitch).
+        self._speed = speed_override or getattr(self.tts, "speed", None) or 1.0
+        self._pitch = pitch_override or getattr(self.tts, "pitch_shift", None) or 1.0
         self._default_voice = getattr(self.tts, "voice_name", None) or "af_heart"
+        self._explicit = (bool(speed_override), bool(pitch_override))
+        self._own_bound = False     # _bind_own, at the first chunk
         self._provider_pitch = getattr(self.provider, "supports_pitch", False)
         # Chunker bounds — user-tunable via Settings → TTS. Sensible
         # clamps so a typo in settings can't yield zero-size chunks or
@@ -114,13 +203,26 @@ class StreamingTTSPump:
         min_chars = max(5, int(getattr(config, "TTS_STREAMING_MIN_CHARS", 15) or 15))
         max_chars = max(min_chars + 5, int(getattr(config, "TTS_STREAMING_MAX_CHARS", 750) or 750))
         # Split mode + pause overrides — see Settings → TTS → Streaming.
-        # 'paragraph' (default) preserves prosody across sentences;
-        # 'sentence' lowers latency at the cost of flatter prosody.
+        # 'auto' (default): the first sentence alone, then chunks grow as
+        #   fast as the engine stays ahead (the chunker's ramp); an engine
+        #   slower than speech goes a sentence at a time.
+        # 'whole_paragraph': each paragraph made whole, no ramp: the smoothest
+        #   prosody and the slowest start (what 'paragraph' did on a slow
+        #   engine until 2026-11-14, kept as a choice).
+        # 'sentence': every sentence its own chunk, flatter prosody.
+        # A stored 'paragraph' is 'auto': that is what it has done since the
+        # ramp (2026-11-10), and every install that ever saved the TTS tab
+        # holds it. Its meaning never flips under them; the strict mode got a
+        # name of its own.
         # split_override: per-pump forcing (phone calls force 'sentence' —
         # paragraph mode defers ALL synth to end-of-generation on a typical
         # one-paragraph spoken reply, which is seconds of dead air on a call).
         split_mode = ((split_override or "").strip().lower()
-                      or (getattr(config, "TTS_STREAMING_SPLIT_MODE", "paragraph") or "paragraph").strip().lower())
+                      or (getattr(config, "TTS_STREAMING_SPLIT_MODE", "auto") or "auto").strip().lower())
+        strict = split_mode == "whole_paragraph"
+        split_mode = "sentence" if split_mode == "sentence" else "paragraph"   # the chunker's two cuts; auto = paragraph + ramp
+        if self._whole:
+            split_mode = "paragraph"    # nothing plays early: the best prosody is free
         pause_overrides = {
             "sentence":  int(getattr(config, "TTS_STREAMING_PAUSE_SENTENCE_MS", 0) or 0),
             "paragraph": int(getattr(config, "TTS_STREAMING_PAUSE_PARAGRAPH_MS", 80) or 80),
@@ -136,10 +238,23 @@ class StreamingTTSPump:
             pause_overrides=pause_overrides,
             stage_pause_style=stage_pause_style,
         )
+        self._engine = type(self.provider).__name__ if self.provider is not None else ""
+        self.chunker.speed = _SPEEDS.get(self._engine)
+        # A provider whose engine runs on another computer (`remote`) never shares
+        # the face's GPU: the ramp stays (first words early) whoever plays them.
+        self._remote = bool(getattr(self.provider, "remote", False))
+        self.chunker.ramp = not (_TAKEN["last"] and not self._remote) and not self._whole and not strict
+        self._taken = False             # a plugin took this turn's audio (see _TAKEN)
         self.pending: deque = deque()
         self.executor = None
         self._stream_started = False
         self._closed = False
+        # Set when the pump gives up on the engine (a chunk past the flush hard
+        # timeout) or closes: workers neither start nor retry after it. An
+        # abandoned worker used to keep its place in Kokoro's one-at-a-time queue
+        # AND queue its retries and the queued chunks behind it, so one slow
+        # chunk grew a backlog no later line could get through (Prime, 2026-11-04).
+        self._abandoned = threading.Event()
         # Stable id for this turn — plugins correlate events across hooks.
         self._stream_id = uuid.uuid4().hex
         self._chunk_count = 0
@@ -165,12 +280,17 @@ class StreamingTTSPump:
 
     @property
     def enabled(self) -> bool:
-        return bool(
-            getattr(config, "TTS_ENABLED", False)
-            and getattr(config, "TTS_STREAMING_ENABLED", False)
-            and self.provider is not None
-            and getattr(self.provider, "supports_streaming", False)
-        )
+        if self._force:
+            return self.provider is not None
+        return bool(getattr(config, "TTS_ENABLED", False) and self.provider is not None)
+
+    def _unheard(self) -> bool:
+        """Would this pump's audio reach nobody? It plays here, the switch
+        is off, and no plugin listens for the chunks (their text or audio)."""
+        if not self._plays_here or getattr(config, "TTS_LOCAL_PLAYBACK", True):
+            return False
+        from core.hooks import hook_runner
+        return not (hook_runner.has_handlers("tts_chunk_audio") or hook_runner.has_handlers("tts_chunk_text"))
 
     def push(self, text: str) -> list:
         """Push LLM content text; return SSE event dicts to yield."""
@@ -191,6 +311,18 @@ class StreamingTTSPump:
                 self._skip_turn = True
                 self._closed = True
                 return [{"type": "notice", "severity": "warning", "message": _gate}]
+            # A WHOLE reply nobody would get: it plays here, "Play speech
+            # here" is off, and no plugin takes the chunks. Not asked of the
+            # engine. The blob lane this pump replaced (2026-11-10) answered
+            # before it called the engine; the pump then made every reply
+            # anyway - a cloud voice was billed, and her words left the box,
+            # for speech that was dropped (scout hunt 2026-11-13). A streamed
+            # reply is still made, as Settings > Voice says.
+            if self._whole and self._unheard():
+                logger.info("[TTS-STREAM] whole reply not made: speech is not played here and no plugin takes it")
+                self._skip_turn = True
+                self._closed = True
+                return []
         out: list = []
         if not self._stream_started:
             self._stream_started = True
@@ -201,6 +333,8 @@ class StreamingTTSPump:
                     "voice": getattr(self.tts, "voice_name", None),
                     "speed": getattr(self.tts, "speed", None),
                     "stream_id": self._stream_id,
+                    "plays_here": self._plays_here,
+                    "device": self._device,
                     "system": self.system,
                 },
             )
@@ -224,7 +358,11 @@ class StreamingTTSPump:
                 self._closed = True
                 return []
             out.append({"type": "tts_stream_start", "stream_id": self._stream_id})
+            _LIVE[self._stream_id] = self
             self._executor()  # lazy-create
+        if self._whole:
+            self._held.extend(self.chunker.push(text))
+            return out
         for chunk in self.chunker.push(text):
             self._submit(chunk)
         out.extend(self._drain_ready())
@@ -246,9 +384,16 @@ class StreamingTTSPump:
         if not self._stream_started or self._closed:
             self._close()
             return
-        for chunk in self.chunker.flush():
+        # Stopped already (the ⏹ while the LLM wrote): nothing more is asked of
+        # the engine, and the end says interrupted (a held whole reply was made
+        # anyway, a billed blob provider included).
+        stopped = self._is_cancelled()
+        for chunk in ([] if stopped else self._held + self.chunker.flush()):
             self._submit(chunk)
-        interrupted = False
+        self._held = []
+        if self._whole and not stopped:
+            self._wait_whole()
+        interrupted = stopped
         # Drain pump-chunks in order. For each, fully drain its segment
         # queue (waiting on the worker if needed), polling cancel between
         # checks so a user Stop bails within ~100ms.
@@ -258,7 +403,7 @@ class StreamingTTSPump:
                 break
             seg_queue, done_evt, fut, meta = self.pending[0]
             chunk_idx = meta.get("index")
-            deadline = time.monotonic() + _FLUSH_HARD_TIMEOUT_S
+            waiting_since = time.monotonic()
             # Cumulative counter on meta — picks up any segments already
             # emitted by _drain_ready for this same chunk during prior
             # push() calls. Without this, flush_and_close would log only
@@ -278,10 +423,20 @@ class StreamingTTSPump:
                     # Empty + worker done = we're finished with this chunk.
                     if done_evt.is_set():
                         break
-                    if time.monotonic() > deadline:
+                    # Stalled = nothing for the timeout since the LATEST of:
+                    # reaching the head of the line, the first synth attempt
+                    # starting, the last segment. A chunk queued behind
+                    # another isn't charged for the wait, and retries don't
+                    # restart the clock — a chunk that keeps failing still
+                    # trips (ultrareview 2026-11-08).
+                    last = max(waiting_since, meta.get("started_at") or 0.0,
+                               meta.get("progress_at") or 0.0)
+                    if time.monotonic() - last > _stall_limit(meta):
                         logger.warning(
-                            f"[TTS-STREAM] flush hard-timeout for chunk {chunk_idx}"
+                            f"[TTS-STREAM] flush hard-timeout for chunk {chunk_idx} — "
+                            f"the engine is behind: this stream asks it for nothing more"
                         )
+                        self._abandoned.set()
                         self._dropped_chunks.append(chunk_idx)
                         break
                     continue
@@ -309,7 +464,7 @@ class StreamingTTSPump:
             # If this chunk yielded zero playable segments, count it as
             # dropped (Kokoro 400 / network / decode failure all land here)
             total = meta["segments_emitted"]
-            if total == 0:
+            if total == 0 and chunk_idx not in self._dropped_chunks:   # a hard-timeout already counted it
                 self._dropped_chunks.append(chunk_idx)
                 logger.warning(
                     f"[TTS-STREAM] chunk {chunk_idx} dropped: zero playable segments emitted"
@@ -334,9 +489,12 @@ class StreamingTTSPump:
                 "chunk_count": self._chunk_count,
                 "total_chars": self._total_chars,
                 "interrupted": interrupted,
+                "avatar_tail": list(self.chunker.tail),   # tags after her last words
                 "system": self.system,
             },
         )
+        if self._chunk_count:
+            _TAKEN["last"] = self._taken
         logger.info(
             f"[TTS-STREAM] stream {self._stream_id[:8]} done: "
             f"{self._chunk_count} chunks emitted, "
@@ -358,6 +516,11 @@ class StreamingTTSPump:
                 "type": "notice",
                 "severity": "warning",
                 "message": (
+                    # a timeout is the engine falling behind, never the words: the old
+                    # wording sent a slow GPU hunting for odd characters (2026-11-04)
+                    f"{n} TTS {chunk_word} couldn't be voiced — the voice engine fell behind "
+                    f"(busy GPU or CPU). Text is unaffected."
+                    if self._abandoned.is_set() else
                     f"{n} TTS {chunk_word} couldn't be voiced — likely contains "
                     f"characters or symbols the current voice doesn't support. "
                     f"Text is unaffected."
@@ -372,7 +535,34 @@ class StreamingTTSPump:
         self._was_interrupted = interrupted
         self._close()
 
+    def _wait_whole(self):
+        """Whole (see __init__): wait until every chunk is made before the
+        first is released. A Stop ends the wait (the drain after it sees the
+        same Stop). An engine that stalls drops that chunk and the ones behind
+        it: what was made is still spoken, and the notice says the rest fell."""
+        for at, (_seg_queue, done_evt, _fut, meta) in enumerate(list(self.pending)):
+            since = time.monotonic()
+            while not done_evt.wait(_FLUSH_POLL_TIMEOUT_S):
+                if self._is_cancelled():
+                    return
+                last = max(since, meta.get("started_at") or 0.0, meta.get("progress_at") or 0.0)
+                if time.monotonic() - last > _stall_limit(meta):
+                    logger.warning(f"[TTS-STREAM] chunk {meta.get('index')} stalled while the reply "
+                                   f"was made whole: it and what's unmade after it are not voiced")
+                    self._abandoned.set()
+                    kept = deque(list(self.pending)[:at])
+                    for item in list(self.pending)[at:]:
+                        if item[1].is_set():
+                            kept.append(item)       # made already: still spoken
+                        else:
+                            item[2].cancel()
+                            self._dropped_chunks.append(item[3].get("index"))
+                    self.pending = kept
+                    return
+
     def _is_cancelled(self) -> bool:
+        if self._skip_turn:                 # muted: stop_tts, or stop_stream by id
+            return True
         if self._cancel_check is None:
             return False
         try:
@@ -412,12 +602,44 @@ class StreamingTTSPump:
     def _executor(self) -> concurrent.futures.ThreadPoolExecutor:
         if self.executor is None:
             # 2 workers = enough to pipeline against LLM token rate; more
-            # would just contend on Kokoro's single-process bottleneck.
+            # would just contend on Kokoro's single-process bottleneck. A
+            # provider whose engine runs one synth at a time declares
+            # synth_workers=1: a second worker only races it for the engine,
+            # and an unfair lock let chunk N+1 go first (2026-11-08).
+            try:
+                workers = max(1, int(getattr(self.provider, "synth_workers", 2)))
+            except (TypeError, ValueError):
+                workers = 2
             self.executor = concurrent.futures.ThreadPoolExecutor(
-                max_workers=2,
+                max_workers=workers,
                 thread_name_prefix="tts-stream",
             )
         return self.executor
+
+    def _bind_own(self):
+        """A turn pinned to its own chat (a satellite, a room seat, a turn
+        whose pointer moved) speaks with THAT chat's voice/speed/pitch, bound
+        once at its first chunk, inside the turn (the override is set after
+        this pump is built). The client holds the operator's active chat's,
+        and chats store the voice as `voice`: only the phone and Discord lanes
+        wrote the `tts_voice` read before (hunt 21)."""
+        self._own_bound = True
+        try:
+            from core.chat.stream_brain import get_override
+            own = (get_override() or {}).get("settings") or {}
+        except Exception:
+            return
+
+        def num(v):
+            try:
+                return float(v) if v not in (None, '') else None
+            except (TypeError, ValueError):
+                return None
+        if not self._explicit[0] and num(own.get("speed")):
+            self._speed = num(own.get("speed"))
+        if not self._explicit[1] and num(own.get("pitch")):
+            self._pitch = num(own.get("pitch"))
+        self._default_voice = own.get("tts_voice") or own.get("voice") or self._default_voice
 
     def _submit(self, chunk: dict):
         # Fire tts_chunk_text hook BEFORE synth — plugin can mutate text
@@ -479,7 +701,10 @@ class StreamingTTSPump:
             "boundary": chunk["boundary"],
             "pause_after_ms": chunk["pause_after_ms"],
             "text": text_to_synth,
+            "avatar": chunk.get("avatar"),      # tags this chunk carries (streaming.py)
         }
+        if not self._own_bound:
+            self._bind_own()
         # Per-stream voice: a chat's stored `tts_voice` (e.g. a phone rule's
         # persona voice, patched by the twilio daemon) beats the global voice.
         # Resolved here in _submit — still inside the stream's context, so the
@@ -490,7 +715,8 @@ class StreamingTTSPump:
                 from core.chat.stream_brain import get_override
                 _o = get_override()
                 if _o:
-                    voice = (_o.get("settings") or {}).get("tts_voice") or None
+                    _st = _o.get("settings") or {}
+                    voice = _st.get("tts_voice") or _st.get("voice") or None
             except Exception:
                 pass
         voice = voice or self._default_voice
@@ -509,13 +735,13 @@ class StreamingTTSPump:
         done_evt = threading.Event()
         fut = self._executor().submit(
             self._stream_synth, text_to_synth, voice, speed,
-            seg_queue, done_evt, chunk["index"],
+            seg_queue, done_evt, chunk["index"], meta,
         )
         self.pending.append((seg_queue, done_evt, fut, meta))
 
     def _stream_synth(self, text: str, voice: str, speed: float,
                       seg_queue: "queue.Queue", done_evt: threading.Event,
-                      chunk_index: int):
+                      chunk_index: int, meta: Optional[dict] = None):
         """Worker-thread body: iterate provider.generate_stream() and push
         each segment into the chunk's Queue. On a non-streaming provider,
         fall back to a single generate() call and push one blob.
@@ -525,24 +751,42 @@ class StreamingTTSPump:
         supports_streaming=True but ships the default impl."""
         n_segments = 0
         total_bytes = 0
+        seconds = 0.0                   # audio made, when every segment is Ogg/Opus
+        progress = meta if meta is not None else {}
+
+        def _put(segment):
+            nonlocal n_segments, total_bytes, seconds
+            seg_queue.put(segment)
+            n_segments += 1
+            total_bytes += len(segment)
+            if seconds is not None:
+                sec = _ogg_seconds(segment)
+                seconds = None if sec is None else seconds + sec
+            progress["progress_at"] = time.monotonic()      # alive: resets the stall clock
 
         def _run(v):
-            nonlocal n_segments, total_bytes
+            progress.setdefault("started_at", time.monotonic())   # first attempt only
             kw = {"pitch": self._pitch} if self._provider_pitch else {}
             if self._provider_streams:
-                for segment in self.provider.generate_stream(text, v, speed, **kw):
-                    if segment:
-                        seg_queue.put(segment)
-                        n_segments += 1
-                        total_bytes += len(segment)
+                gen = self.provider.generate_stream(text, v, speed, **kw)
+                try:
+                    for segment in gen:
+                        if self._abandoned.is_set():
+                            break            # a Stop: the close below drops the provider's socket, its server stops
+                        if segment:
+                            _put(segment)
+                finally:
+                    close = getattr(gen, "close", None)
+                    if close:
+                        close()
             else:
                 audio = self.provider.generate(text, v, speed, **kw)
                 if audio:
-                    seg_queue.put(audio)
-                    n_segments += 1
-                    total_bytes += len(audio)
+                    _put(audio)
 
         try:
+            if self._abandoned.is_set():
+                return                       # given up on (or closed): never ask the engine
             try:
                 _run(voice)
             except Exception as e:
@@ -552,7 +796,7 @@ class StreamingTTSPump:
             # Transient failure ≠ bad voice: retry the stream's OWN voice once
             # before degrading, so a hiccup doesn't swap the speaker for one
             # chunk mid-reply (2026-08-08 — "retries being weird").
-            if n_segments == 0:
+            if n_segments == 0 and not self._abandoned.is_set():
                 try:
                     _run(voice)
                 except Exception as e:
@@ -564,15 +808,23 @@ class StreamingTTSPump:
             # call reads as a dead line (2026-07-03: 'Eric' vs 'am_eric').
             # Default from the stream snapshot, not live state.
             default_voice = self._default_voice
-            if n_segments == 0 and voice != default_voice:
+            if n_segments == 0 and voice != default_voice and not self._abandoned.is_set():
                 logger.warning(
                     f"[TTS-STREAM] chunk {chunk_index} produced nothing with "
                     f"'{voice}' — retrying with default '{default_voice}'"
                 )
                 _run(default_voice)
+            rate = ""
+            took = time.monotonic() - progress.get("started_at", time.monotonic())
+            if n_segments and seconds and took > 0.05:
+                r = seconds / took
+                old = _SPEEDS.get(self._engine)
+                _SPEEDS[self._engine] = r if old is None else 0.5 * old + 0.5 * r
+                self.chunker.speed = _SPEEDS[self._engine]
+                rate = f", {seconds:.1f}s audio at {r:.1f}x"
             logger.info(
                 f"[TTS-STREAM] chunk {chunk_index} synth done: voice={voice} "
-                f"streams={self._provider_streams} {n_segments} segments, {total_bytes} bytes"
+                f"streams={self._provider_streams} {n_segments} segments, {total_bytes} bytes{rate}"
             )
         except Exception as e:
             logger.warning(
@@ -616,7 +868,7 @@ class StreamingTTSPump:
                 # 2026-05-20 — mid-stream drops were silently invisible.
                 idx = meta.get("index")
                 total = meta["segments_emitted"]
-                if total == 0:
+                if total == 0 and idx not in self._dropped_chunks:
                     self._dropped_chunks.append(idx)
                     logger.warning(
                         f"[TTS-STREAM] chunk {idx} dropped: zero playable segments emitted"
@@ -637,17 +889,25 @@ class StreamingTTSPump:
         if not audio_bytes or not isinstance(audio_bytes, (bytes, bytearray)):
             return None
         content_type = getattr(self.provider, "audio_content_type", "audio/ogg")
+        # A chunk can arrive as several segments (Kokoro streams long text in
+        # pieces): `seg` tells them apart wherever (stream_id, index) was the key.
+        seg = meta.get("seg_n", 0)
+        meta["seg_n"] = seg + 1
         # Hook event uses a dict carrier so plugins can mutate or replace.
         carrier = {"audio_bytes": audio_bytes, "content_type": content_type}
-        self._fire_hook(
+        ev = self._fire_hook(
             "tts_chunk_audio",
             metadata={
                 "stream_id": self._stream_id,
                 "chunk_index": meta["index"],
+                "segment": seg,
                 "chunk_text": meta["text"],
+                "avatar": meta.get("avatar"),
                 "boundary": meta["boundary"],
                 "pause_after_ms": meta["pause_after_ms"],
                 "audio": carrier,
+                "plays_here": self._plays_here,
+                "device": self._device,
                 "system": self.system,
             },
         )
@@ -657,11 +917,26 @@ class StreamingTTSPump:
             return None
         self._chunk_count += 1
         self._total_chars += len(meta["text"] or "")
+        # Voiced, just not here: a plugin took the chunk (skip_tts in
+        # tts_chunk_audio = "I sent this somewhere else"), or Play speech
+        # here is off and this pump plays here. Counted as spoken, so the
+        # end-of-stream drop notice stays honest. 2026-10-17.
+        consumed = bool(ev is not None and ev.skip_tts)
+        if consumed and not self._taken:
+            self._taken = True
+            if not self._remote:
+                self.chunker.ramp = False   # its player may not start well on a short chunk while the engine shares its GPU
+            logger.info(f"[TTS-STREAM] stream {self._stream_id[:8]}: a plugin plays the audio"
+                        + ("" if self._remote else ", whole paragraphs from here (and next turn)"))
+        if consumed or (self._plays_here and not getattr(config, "TTS_LOCAL_PLAYBACK", True)):
+            meta["segments_emitted"] = meta.get("segments_emitted", 0) + 1
+            return None
         return {
             "type": "tts_chunk",
             "audio_b64": base64.b64encode(final_bytes).decode("ascii"),
             "content_type": final_ct,
             "index": meta["index"],
+            "seg": seg,
             "boundary": meta["boundary"],
             "pause_after_ms": meta["pause_after_ms"],
             "text": meta["text"],
@@ -686,6 +961,8 @@ class StreamingTTSPump:
         return ev
 
     def _close(self):
+        self._abandoned.set()                # its workers retry nothing past this
+        _LIVE.pop(self._stream_id, None)
         if self._closed:
             return
         self._closed = True

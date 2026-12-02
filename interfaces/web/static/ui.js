@@ -4,7 +4,8 @@ import * as Images from './ui-images.js';
 import * as Parsing from './ui-parsing.js';
 import * as Streaming from './ui-streaming.js';
 import * as api from './api.js';
-import { dismissLater } from './shared/toast.js';
+import { lockAnsweredAskCards } from './shared/ask-marker.js';
+import { goTo } from './shared/notify.js';
 
 // DOM references. The chat surface is JS-rendered at boot (surface/surface.js)
 // so #chat-container / #chatbg-overlay don't exist at module-eval time —
@@ -189,6 +190,17 @@ const setAvatarWithFallback = async (img, role) => {
 // Cache: persona name → resolved avatar URL (or null if no custom avatar)
 const _personaAvatarCache = new Map();
 
+// Another Sapphire's rows and live bubble (core/rooms.py, kind 'sapphire'):
+// the gem, never the host chat's own persona face.
+const GEM_AVATAR = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><text x="50%" y="54%" font-size="26" text-anchor="middle" dominant-baseline="middle">\u{1F48E}</text></svg>');
+const setGemAvatar = (img) => {
+    if (!avatarsInChat) { img.style.display = 'none'; return; }
+    img.loading = 'lazy';
+    img.src = GEM_AVATAR;
+    img.onerror = () => { img.style.display = 'none'; };
+};
+
 const setPersonaAvatar = (img, personaName) => {
     if (!avatarsInChat) {
         img.style.display = 'none';
@@ -231,7 +243,7 @@ const setPersonaAvatar = (img, personaName) => {
     };
 };
 
-const createToolbar = (idx, total, role = 'user') => {
+const createToolbar = (idx, total, role = 'user', failed = false) => {
     const tb = createElem('div', { class: 'toolbar' });
     const buttons = [
         ['trash-btn', 'trash', '\u{1F5D1}\uFE0F', 'Delete'],
@@ -242,8 +254,10 @@ const createToolbar = (idx, total, role = 'user') => {
     ];
 
     buttons.forEach(([cls, act, icon, title]) => {
-        // Continue resumes the chat's LAST reply in place — offered only there.
-        if (act === 'continue' && !(role === 'assistant' && idx === total - 1)) return;
+        // Continue resumes the chat's LAST reply in place — offered only there,
+        // never on a failed turn's row (its words aren't hers to go on from),
+        // never on a room seat's line (`failed` carries both).
+        if (act === 'continue' && (failed || !(role === 'assistant' && idx === total - 1))) return;
         const btn = createElem('button', { class: cls, 'data-action': act, 'data-message-index': idx }, icon);
         btn.title = title;
         tb.appendChild(btn);
@@ -258,16 +272,17 @@ const updateToolbars = () => {
         if (!toolbar) return;
         
         const role = msg.classList.contains('assistant') ? 'assistant' : 'user';
+        const failed = msg.classList.contains('llm-error') || msg.classList.contains('seat-line');
         const btns = toolbar.querySelectorAll('button');
         
         if (btns.length === 0) {
-            const newToolbar = createToolbar(i, msgs.length, role);
+            const newToolbar = createToolbar(i, msgs.length, role, failed);
             toolbar.replaceWith(newToolbar);
         } else {
             // The Continue button follows the last reply as messages land.
-            const wantCont = role === 'assistant' && i === msgs.length - 1;
+            const wantCont = role === 'assistant' && i === msgs.length - 1 && !failed;
             if (!!toolbar.querySelector('.continue-btn') !== wantCont) {
-                toolbar.replaceWith(createToolbar(i, msgs.length, role));
+                toolbar.replaceWith(createToolbar(i, msgs.length, role, failed));
                 return;
             }
             btns.forEach(btn => {
@@ -297,8 +312,13 @@ const historyKey = (m) => {
     if (!m || typeof m !== 'object') return '';
     const c = typeof m.content === 'string' ? m.content.length
         : (Array.isArray(m.content) ? m.content.length : 0);
-    const p = Array.isArray(m.parts) ? m.parts.length : 0;
-    return `${m.role || 'user'}|${m.timestamp || ''}|${c}|${p}`;
+    const parts = Array.isArray(m.parts) ? m.parts : [];
+    // An assistant row is ALL parts (no content field): without their text
+    // length a Continue (same row, same timestamp, same part count) kept its
+    // streamed bubble forever - no footer - and another tab never showed an
+    // assistant edit (finisher scout, 2026-11-12).
+    const t = parts.reduce((n, x) => n + String(x?.text ?? x?.content ?? x?.result ?? '').length, 0);
+    return `${m.role || 'user'}|${m.timestamp || ''}|${c}|${parts.length}|${t}`;
 };
 
 const createMessage = (msg, idx = null, total = null, isHistoryRender = false) => {
@@ -311,14 +331,40 @@ const createMessage = (msg, idx = null, total = null, isHistoryRender = false) =
     
     const role = msg.role || 'user';
     msgEl.classList.add(role);
-    if (role === 'assistant' && msg.persona) {
+    if (msg.kind === 'sapphire') {
+        setGemAvatar(avatar);
+    } else if (role === 'assistant' && msg.persona) {
         setPersonaAvatar(avatar, msg.persona);
     } else {
         setAvatarWithFallback(avatar, role);
     }
-    
+    // A chat room's rows (core/rooms.py) carry a speaker + name: a bot's or
+    // a guest's name sits over its bubble; a guest (a door's line, mcp:...)
+    // sits on the left wearing that persona's face if there is one; the
+    // room's own notices are one muted line. The person's rows stay as is.
+    if (msg.speaker && msg.name && msg.speaker !== 'user') {
+        msgEl.classList.add('seat-line');   // a room's line: its brain is a seat's, not this chat's - no Continue
+        if (msg.speaker === 'room') {
+            msgEl.classList.add('notice');
+        } else {
+            wrapper.insertBefore(createElem('div', { class: 'msg-name' }, msg.name), contentDiv);
+            if (role === 'user') {
+                msgEl.classList.add('guest');
+                setPersonaAvatar(avatar, msg.name);
+            }
+        }
+    }
+
+    // The seam of a compress (core/chat/compress.py): this reply is a summary
+    // written later by a model, not words said at the time.
+    if (msg.compressed && role === 'assistant') {
+        wrapper.insertBefore(createElem('div', { class: 'msg-compressed' },
+            '\u{1F5DC}️ Compressed summary'), contentDiv);
+    }
+
     if (idx !== null) {
-        const toolbar = createToolbar(idx, total, role);
+        const toolbar = createToolbar(idx, total, role,
+            !!(role === 'assistant' && msg.metadata?.error) || msgEl.classList.contains('seat-line'));
         tb.replaceWith(toolbar);
     }
     
@@ -332,10 +378,42 @@ const createMessage = (msg, idx = null, total = null, isHistoryRender = false) =
     if (role === 'assistant' && !msg.content && msg.metadata?.degraded_reason) {
         const note = createElem(
             'div',
-            { class: 'message-degraded' },
+            { class: 'message-degraded row-note' },
             `⚠️ ${msg.metadata.degraded_reason}`
         );
         contentDiv.appendChild(note);
+    }
+
+    // Cut off at the reply token ceiling (llm_errors.explain_finish): the words
+    // stay, the why and a Fix it ride under them. Amber, not the error red.
+    const cutoff = role === 'assistant' && msg.metadata?.cutoff;
+    if (cutoff?.text) {
+        const note = createElem('div', { class: 'message-cutoff row-note' }, `\u26A0\uFE0F ${cutoff.text}`);
+        if (cutoff.go) {
+            const fix = createElem('button', { type: 'button', class: 'llm-error-fix cutoff-fix' }, 'Fix it');
+            fix.addEventListener('click', () => goTo(cutoff.go));
+            note.appendChild(fix);
+        }
+        contentDiv.appendChild(note);
+    }
+
+    // A failed turn's row (core/chat/llm_errors.py): its words above, a Fix it
+    // button when there's a place to go, the raw error folded under Details.
+    const failed = role === 'assistant' && msg.metadata?.error;
+    if (failed) {
+        msgEl.classList.add('llm-error');
+        const box = createElem('div', { class: 'llm-error-extra row-note' });
+        if (failed.go) {
+            const fix = createElem('button', { type: 'button', class: 'llm-error-fix' }, 'Fix it');
+            fix.addEventListener('click', () => goTo(failed.go));
+            box.appendChild(fix);
+        }
+        if (failed.detail) {
+            const d = createElem('details', { class: 'llm-error-detail' });
+            d.append(createElem('summary', {}, 'Details'), createElem('pre', {}, failed.detail));
+            box.appendChild(d);
+        }
+        contentDiv.appendChild(box);
     }
 
     // Add metadata footer for assistant messages — compact line + click-to-
@@ -361,6 +439,10 @@ const createMessage = (msg, idx = null, total = null, isHistoryRender = false) =
         if (meta.duration_seconds) {
             parts.push(`${meta.duration_seconds}s`);
         }
+        // the generation hit the model's reply token ceiling: the backend's
+        // verdict (metadata.cutoff, llm_errors.explain_finish) - never a JS copy
+        // of the finish list. An amber chip at the head of the line.
+        const cut = !!meta.cutoff;
         if (meta.tokens_per_second) {
             const label = tok.estimated ? 'tok/s est' : 'tok/s';
             parts.push(`${meta.tokens_per_second} ${label}`);
@@ -397,33 +479,37 @@ const createMessage = (msg, idx = null, total = null, isHistoryRender = false) =
         if (parts.length > 0) {
             const metaDiv = createElem('div', { class: 'message-metadata' });
             const line = createElem('div', { class: 'message-metadata-line' });
-            line.appendChild(createElem('span', { class: 'mm-chev' }, '▸'));
+            // no provider = not a generation (an import, a plugin row): the time alone, no made-up detail
+            const gen = !!meta.provider;
+            if (gen) line.appendChild(createElem('span', { class: 'mm-chev' }, '▸'));
+            if (cut) line.appendChild(createElem('span', { class: 'mm-cutoff', title: 'Cut off at the reply length limit (Max Tokens)' }, '\u26A0 token limit · '));
             line.appendChild(document.createTextNode(parts.join(' · ')));
             metaDiv.appendChild(line);
+            if (gen) {
+                // Detail accordion — raw numbers, full identifiers. Thinking is
+                // always a chars/4 approximation (providers fold it into
+                // completion), hence the tilde.
+                const rows = [];
+                rows.push(`${meta.provider || '?'} · ${meta.model || '?'}`);
+                if (meta.start_time && meta.end_time) {
+                    rows.push(`${String(meta.start_time).slice(0, 10)} ${String(meta.start_time).slice(11, 19)} → ${String(meta.end_time).slice(11, 19)}`);
+                }
+                rows.push(`in: ${totalIn} total (${prompt} prompt + ${cacheRead} cached)`
+                    + (cacheWrite ? ` · ${cacheWrite} cache-written` : ''));
+                rows.push(`out: ${tok.content || 0} content`
+                    + (tok.thinking ? ` · ~${tok.thinking} thinking` : ''));
+                if (cumTok && cumTok.iterations > 1) {
+                    rows.push(`${cumTok.iterations} calls · Σ ${fmt(cumTok.prompt + (cumTok.cache_read || 0))} in / ${fmt(cumTok.completion || 0)} out / ${fmt(cumTok.total || 0)} total`);
+                }
+                if (tok.estimated) {
+                    rows.push('counts estimated — provider sent no usage');
+                }
+                const detail = createElem('div', { class: 'message-metadata-detail' });
+                rows.forEach(r => detail.appendChild(createElem('div', {}, r)));
+                metaDiv.appendChild(detail);
 
-            // Detail accordion — raw numbers, full identifiers. Thinking is
-            // always a chars/4 approximation (providers fold it into
-            // completion), hence the tilde.
-            const rows = [];
-            rows.push(`${meta.provider || '?'} · ${meta.model || '?'}`);
-            if (meta.start_time && meta.end_time) {
-                rows.push(`${String(meta.start_time).slice(0, 10)} ${String(meta.start_time).slice(11, 19)} → ${String(meta.end_time).slice(11, 19)}`);
+                line.addEventListener('click', () => metaDiv.classList.toggle('open'));
             }
-            rows.push(`in: ${totalIn} total (${prompt} prompt + ${cacheRead} cached)`
-                + (cacheWrite ? ` · ${cacheWrite} cache-written` : ''));
-            rows.push(`out: ${tok.content || 0} content`
-                + (tok.thinking ? ` · ~${tok.thinking} thinking` : ''));
-            if (cumTok && cumTok.iterations > 1) {
-                rows.push(`${cumTok.iterations} calls · Σ ${fmt(cumTok.prompt + (cumTok.cache_read || 0))} in / ${fmt(cumTok.completion || 0)} out / ${fmt(cumTok.total || 0)} total`);
-            }
-            if (tok.estimated) {
-                rows.push('counts estimated — provider sent no usage');
-            }
-            const detail = createElem('div', { class: 'message-metadata-detail' });
-            rows.forEach(r => detail.appendChild(createElem('div', {}, r)));
-            metaDiv.appendChild(detail);
-
-            line.addEventListener('click', () => metaDiv.classList.toggle('open'));
             contentDiv.appendChild(metaDiv);
         }
     }
@@ -457,7 +543,40 @@ export const addUserMessage = (txt, images = null, files = null) => {
 
     const { clone } = createMessage(msgData, cnt, cnt + 1, false);
     chat.appendChild(clone);
+    lockAnsweredAskCards(chat);     // the user spoke: any open question card is moot
     scrollToBottomIfSticky(true);
+};
+
+// What the user is IN carries across a rebuild (2026-11-12). The rows from
+// the first key mismatch are rebuilt from the server - the end of every turn
+// rebuilds its streamed bubble - and a rebuilt row is a fresh row: a playing
+// take stopped dead, an ask card lost its picks and typed answer (and, rebuilt
+// before the answer row existed, could be sent twice), an accordion being read
+// snapped shut. Matched by identity: media by src, ask cards by id, open
+// accordions by tool id / step. Not matched → the fresh one stands.
+const collectLive = (rows) => {
+    const q = (sel) => rows.flatMap(r => [...r.querySelectorAll(sel)]);
+    return {
+        media: q('audio, video').filter(m => m.getAttribute('src') && (!m.paused || m.currentTime > 0)),
+        asks: q('.ask-card[data-ask-id]'),
+        tools: new Set(q('details.accordion-tool[open][data-tool-id]').map(d => d.dataset.toolId)),
+        thinks: new Set(q('details.accordion-think[open] > summary').map(s => s.textContent)),
+    };
+};
+
+const graftLive = (live, rows) => {
+    if (!rows.length) return;
+    const q = (sel) => rows.flatMap(r => [...r.querySelectorAll(sel)]);
+    for (const m of live.media) {
+        const twin = q(m.tagName.toLowerCase()).find(n => n !== m && n.getAttribute('src') === m.getAttribute('src'));
+        twin?.replaceWith(m);
+    }
+    for (const card of live.asks) {
+        const twin = q(`.ask-card[data-ask-id="${CSS.escape(card.dataset.askId)}"]`).find(n => n !== card);
+        twin?.replaceWith(card);
+    }
+    if (live.tools.size) q('details.accordion-tool[data-tool-id]').forEach(d => { if (live.tools.has(d.dataset.toolId)) d.open = true; });
+    if (live.thinks.size) q('details.accordion-think > summary').forEach(s => { if (live.thinks.has(s.textContent)) s.parentElement.open = true; });
 };
 
 export const renderHistory = (hist) => {
@@ -487,11 +606,21 @@ export const renderHistory = (hist) => {
         if (!key || key !== historyKey(hist[keep])) break;
         keep++;
     }
+    // The in-flight OVERLAY (2026-10-08): a send still waiting in the chat's
+    // inbox is a pulsing user bubble with a ticket and no key - the server has
+    // no row for it yet (the row is written when its turn runs). "No key means
+    // stale" deleted it, × and all, every time the turn ahead reached llm_done
+    // (race scout, 2026-10-07). Those bubbles are lifted out here and put back
+    // after the server's rows, where they belong: nothing persisted comes
+    // after a turn that has not run.
+    const inflight = existing.slice(keep).filter(el => el.classList.contains('queued') && el.dataset.ticket);
+    const live = collectLive(existing.slice(keep));
     // INVARIANT: no layout reads between this removal and the re-append below.
     // A forced layout here would clamp scrollTop to 0 → the scroll listener
     // reads it as a user scroll-up → sticky reader stranded at the top (D1#11).
     for (let i = keep; i < existing.length; i++) existing[i].remove();
 
+    const added = [];
     for (let i = keep; i < hist.length; i++) {
         const msg = hist[i];
         if (!msg || typeof msg !== 'object') continue;
@@ -504,9 +633,15 @@ export const renderHistory = (hist) => {
         }
         const { clone } = createMessage(msg, i, hist.length, true);
         const el = clone.querySelector('.message');
-        if (el) el.dataset.key = key;
+        if (el) { el.dataset.key = key; added.push(el); }
         chat.appendChild(clone);
     }
+    graftLive(live, added);
+    for (const el of inflight) chat.appendChild(el);   // the queued sends, still in line
+    // the status line ("X is generating...") is NOW: it follows the rows, never sits above them
+    const status = document.getElementById('status-message');
+    if (status) chat.appendChild(status);
+    lockAnsweredAskCards(chat);     // only a card nothing was said after stays live
 
     updateToolbars();   // re-derives index / Continue / trash counts on the kept rows too
 
@@ -543,12 +678,13 @@ export const renderHistory = (hist) => {
 // STATUS MESSAGES
 // =============================================================================
 
-export const showStatus = () => {
+export const showStatus = (persona = null) => {           // persona: a room seat's face, else the chat's
     if (!document.getElementById('status-message')) {
         const clone = statusTpl.content.cloneNode(true);
         const avatar = clone.querySelector('.msg-avatar');
-        if (avatar && currentPersona) {
-            setPersonaAvatar(avatar, currentPersona);
+        const face = persona || currentPersona;
+        if (avatar && face) {
+            setPersonaAvatar(avatar, face);
         }
         chat.appendChild(clone);
         scrollToBottomIfSticky();
@@ -572,9 +708,14 @@ export const updateStatus = (txt) => {
 // STREAMING
 // =============================================================================
 
-export const startStreaming = () => {
+// who (a chat room's seat turn): {speaker, name, persona} - the live bubble
+// wears THAT face and name, not the chat's persona.
+export const startStreaming = (who = null) => {
     const streamMsg = { role: 'assistant', content: '' };
-    if (currentPersona) streamMsg.persona = currentPersona;
+    const persona = (who && who.persona) || currentPersona;
+    if (persona) streamMsg.persona = persona;
+    if (who && who.speaker && who.name) { streamMsg.speaker = who.speaker; streamMsg.name = who.name; }
+    if (who && who.kind) streamMsg.kind = who.kind;
     const { clone, contentDiv, msg } = createMessage(streamMsg, null, null, false);
     msg.id = 'streaming-message';
     msg.dataset.streaming = 'true';
@@ -653,11 +794,28 @@ export const endTool = (toolId, toolName, result, isError) => {
     if (!isError) refreshScopesForTool(toolName);
 };
 
-export const finishStreaming = async (ephemeral = false) => {
+export const finishStreaming = async (ephemeral = false, keep = false) => {
     const streamingMsg = document.getElementById('streaming-message');
 
     Streaming.finishStreaming(updateToolbars);
-    
+    // THIS bubble stops being live, whatever the streamer's state: a leftover
+    // #streaming-message holds every refresh (chat.js fetchAndRender), and when
+    // two live bubbles overlapped (a door line during a seat, typing while a
+    // voice reply finished) the streamer's own cleanup hit the other one and
+    // the transcript stopped reconciling until reload (finisher scout, 2026-11-12).
+    if (streamingMsg) {
+        streamingMsg.removeAttribute('id');
+        delete streamingMsg.dataset.streaming;
+    }
+
+    // keep: a refused turn (the server ran nothing and saved nothing). Its
+    // words stay where they streamed; a swap put the previous reply there as
+    // if it were this turn's. The keyless bubble goes at the next redraw.
+    if (keep) {
+        scrollToBottomIfSticky();
+        return;
+    }
+
     // Ephemeral: just remove the message, no swap with history
     if (ephemeral) {
         if (streamingMsg) {
@@ -667,42 +825,33 @@ export const finishStreaming = async (ephemeral = false) => {
         return;
     }
     
+    // ONE finisher: the keyed reconcile every refresh runs (core/state.refresh
+    // → renderHistory). The streamed bubble has no key, so the server's rows
+    // replace it, whole turns included (a tool step + its error row), avatar
+    // tags stripped and answered question cards locked, as for any refresh.
+    // The bus's own turn-end refresh then finds every key matching and
+    // changes nothing. The row is written before llm_done, so nothing to wait
+    // for; a NEWER live bubble (a room's next seat) holds the refresh and it
+    // replays at that turn's end (chat.js fetchAndRender). Until 2026-11-12 a
+    // 500 ms sleep and a hand-swap of the last row lived here: the bus
+    // refresh beat it every turn, and even when it won, its row had no key,
+    // so the next refresh rebuilt it anyway.
+    // Returned: THIS turn's words, read from its own bubble before the redraw,
+    // for the whole-blob voice (callers used to read "the last assistant row
+    // on the page" after it - silent behind a queued send, and another chat's
+    // line when the view switched during the fetch).
+    let said = '';
     if (streamingMsg) {
-        const chatAtFinish = document.getElementById('chat-select')?.value;
-        await new Promise(resolve => setTimeout(resolve, 500));
-
-        // Bail if chat switched during the delay
-        const chatNow = document.getElementById('chat-select')?.value;
-        if (chatNow !== chatAtFinish || !document.contains(streamingMsg)) {
-            console.log('[SWAP] Chat switched during delay, skipping history swap');
-        } else {
-            try {
-                const hist = await api.fetchHistory();
-                if (hist && hist.length > 0) {
-                    const lastMsg = hist[hist.length - 1];
-                    // Strip avatar tags from history if setting is enabled
-                    if (window._avatarStripTags && lastMsg.content) {
-                        lastMsg.content = lastMsg.content.replace(/<<avatar:\s*[a-zA-Z0-9_]+(?:\s+(?:once|loop|\d+(?:\.\d+)?s))?>>/g, '');
-                    }
-                    if (window._avatarStripTags && lastMsg.parts) {
-                        lastMsg.parts = lastMsg.parts.map(p => p.type === 'content' && p.text
-                            ? { ...p, text: p.text.replace(/<<avatar:\s*[a-zA-Z0-9_]+(?:\s+(?:once|loop|\d+(?:\.\d+)?s))?>>/g, '') }
-                            : p);
-                    }
-                    const { clone } = createMessage(lastMsg, hist.length - 1, hist.length, true);
-
-                    streamingMsg.replaceWith(clone);
-                }
-            } catch (e) {
-                console.error('[SWAP] Failed:', e);
-            }
-        }
+        said = Parsing.extractProseText(streamingMsg.querySelector('.message-content'));
+        const { refresh } = await import('./core/state.js');
+        await refresh(false);
     }
-    
+
     scrollToBottomIfSticky();   // a reader who scrolled up mid-reply stays put
 
     // Update scene state (spice tooltip, etc.) after generation completes
     import('./features/scene.js').then(scene => scene.updateScene());
+    return said;
 };
 
 export const cancelStreaming = () => {
@@ -934,33 +1083,6 @@ export const replaceMessage = (msgEl, msg, idx, total) => {
 // TOAST NOTIFICATIONS
 // =============================================================================
 
-export const showToast = (msg, type = 'error', duration = 4000) => {
-    const container = document.getElementById('toast-container');
-    if (!container) return;
-
-    const toast = document.createElement('div');
-    toast.className = `toast ${type}`;
-    // Full HTML-escape (& first) + length clamp + String() coercion \u2014 toasts are
-    // plain text, and PLUGIN_NOTICE lets any plugin supply the message.
-    const safe = String(msg).slice(0, 500)
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-    toast.innerHTML = `<span class="toast-text">${safe}</span><button class="toast-close">\u00d7</button>`;
-    toast.querySelector('.toast-close').addEventListener('click', () => toast.remove());
-    container.appendChild(toast);
-
-    // Shake chat area on error
-    if (type === 'error') {
-        const chatbg = document.getElementById('chatbg');
-        if (chatbg) {
-            chatbg.classList.add('shake');
-            setTimeout(() => chatbg.classList.remove('shake'), 500);
-        }
-    }
-
-    // duration <= 0 = persistent (close-button only). Previously the timer
-    // ran unconditionally, so duration 0 removed the toast on the next tick —
-    // the privacy-mode-removal notice was never seen by anyone (scout find,
-    // 2026-07-19; same bug killed the 1h env-build-cap message).
-    dismissLater(toast, duration);
-};
+// Toasts live in shared/notify.js (the notification center, 2026-10-20).
+// showToast is the legacy name: warning/error become rows, success/info flash.
+export { showToast } from './shared/notify.js';

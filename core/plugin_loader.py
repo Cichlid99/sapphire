@@ -4,10 +4,12 @@
 # Registers hooks, voice commands, and (later) tools/web/schedule.
 
 import json
+import inspect
 import logging
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import threading
 from pathlib import Path
@@ -15,7 +17,7 @@ from typing import Dict, List, Optional, Any, Callable, Tuple
 
 from core.hooks import hook_runner
 from core.plugin_verify import verify_plugin
-from core.fs_utils import replace_with_retry
+from core.fs_utils import replace_with_retry, ro_uri
 
 logger = logging.getLogger(__name__)
 
@@ -25,10 +27,7 @@ logger = logging.getLogger(__name__)
 from core.fs_utils import rmtree_robust as _rmtree_robust
 
 # Plugin search paths (relative to project root)
-PROJECT_ROOT = Path(__file__).parent.parent
-SYSTEM_PLUGINS_DIR = PROJECT_ROOT / "plugins"
-USER_PLUGINS_DIR = PROJECT_ROOT / "user" / "plugins"
-PLUGIN_STATE_DIR = PROJECT_ROOT / "user" / "plugin_state"
+from core.paths import PROJECT_ROOT, SYSTEM_PLUGINS_DIR, USER_PLUGINS_DIR, PLUGIN_STATE_DIR
 # Previous versions retained by plugin updates (one generation, = Revert).
 # MUST live outside user/plugins — the scanner registers any subdir with a
 # plugin.json under its manifest name, so a retained copy inside the scan
@@ -37,7 +36,31 @@ PLUGIN_PREV_DIR = PROJECT_ROOT / "user" / "plugin_prev"
 
 # Where enabled/disabled state is stored
 USER_PLUGINS_JSON = PROJECT_ROOT / "user" / "webui" / "plugins.json"
-STATIC_PLUGINS_JSON = PROJECT_ROOT / "interfaces" / "web" / "static" / "core-ui" / "plugins.json"
+# Every read-modify-write of plugins.json holds this: the loader's own writers,
+# the toggle route, and the install doors. Two writers on different plugins
+# otherwise both read one snapshot and the second silently drops the first.
+PLUGINS_JSON_LOCK = threading.RLock()
+# Core-ui plugin names from before the class retired (2026-10-25): an old
+# install's plugins.json may still enable them, so no user plugin may take one.
+RETIRED_PLUGIN_NAMES = frozenset({"setup-wizard"})
+
+
+def _exec_as_module(path: Path, name: str) -> dict:
+    """Run a plugin file as a module that IS in sys.modules while it runs;
+    returns its namespace. A bare-dict exec left the name unregistered, and
+    anything that looks its own module up at class-creation time failed:
+    `from __future__ import annotations` with `@dataclass` could not load."""
+    import sys
+    import types
+    mod = types.ModuleType(name)
+    mod.__file__ = str(path)
+    sys.modules[name] = mod
+    try:
+        exec(compile(path.read_text(encoding="utf-8-sig"), str(path), "exec"), mod.__dict__)
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+    return mod.__dict__
 
 
 def _time_to_cron(value, fallback: str) -> str:
@@ -71,6 +94,81 @@ def _version_tuple(text) -> Optional[tuple]:
     return tuple(parts) if parts else None
 
 
+# The classic memory engine's own rows. Per-chat RAG documents (knowledge tabs in
+# `__rag__:<chat>` scopes) are not counted: core keeps those under either engine.
+CLASSIC_MEMORY_COUNTS = (
+    ("memory.db", "SELECT COUNT(*) FROM memories"),
+    ("knowledge.db", "SELECT COUNT(*) FROM knowledge_entries e JOIN knowledge_tabs t ON t.id = e.tab_id "
+                     "WHERE substr(t.scope, 1, 8) != '__rag__:'"),
+    ("knowledge.db", "SELECT COUNT(*) FROM people"),
+    ("goals.db", "SELECT COUNT(*) FROM goals"),
+)
+
+
+def _count_rows(path: Path, sql: str):
+    """One read-only count. A table the schema never had counts 0; a store
+    that will not open (locked, malformed, a share sqlite cannot address)
+    is None: not empty, and nobody may decide anything on it."""
+    try:
+        conn = sqlite3.connect(ro_uri(path), uri=True)
+        try:
+            return conn.execute(sql).fetchone()[0]
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        if "no such table" in str(e):
+            return 0
+        logger.warning(f"[PLUGINS] {path.name} could not be read for the memory engine count: {e}")
+        return None
+
+
+def classic_memory_rows(user_dir: Path):
+    """How many rows the classic memory engine holds for this install
+    (read-only). None: a store exists but could not be read."""
+    n = 0
+    for db, sql in CLASSIC_MEMORY_COUNTS:
+        path = user_dir / db
+        if not path.exists():
+            continue
+        c = _count_rows(path, sql)
+        if c is None:
+            return None
+        n += c
+    return n
+
+
+def palace_memory_rows(user_dir: Path):
+    """How many rows Mind Palace holds (memories and entities), the same way.
+    Two counts: one statement over both tables read a palace without an
+    entities table as empty (hunt of the hunt H13)."""
+    path = user_dir / "memory" / "mind.db"
+    if not path.exists():
+        return 0
+    n = 0
+    for sql in ("SELECT COUNT(*) FROM chunks", "SELECT COUNT(*) FROM entities"):
+        c = _count_rows(path, sql)
+        if c is None:
+            return None
+        n += c
+    return n
+
+
+def core_name_collision(name: str):
+    """Why `name` may not be installed into the user band, or None. ONE rule for
+    every install door — the REST installer, the store tool, Toolmaker. A user
+    plugin that takes a shipped plugin's name shadows it at the next boot: the
+    third-party code runs under the shipped name, scopes and tool names, or,
+    blocked as unsigned, the shipped plugin is simply gone from the registry
+    (for memory, that is the degraded-mode banner)."""
+    if (SYSTEM_PLUGINS_DIR / name).is_dir():
+        return f"'{name}' conflicts with the shipped system plugin at core/plugins/{name} — a user plugin may not take its name"
+    if (PROJECT_ROOT / "functions" / f"{name}.py").exists():
+        return f"'{name}' conflicts with a core function"
+    if name in RETIRED_PLUGIN_NAMES:
+        return f"'{name}' is a retired core name — an old install's plugin list may still enable it"
+    return None
+
+
 class PluginState:
     """Simple JSON key-value store for plugin data.
 
@@ -87,7 +185,7 @@ class PluginState:
     def _load(self) -> dict:
         if self._path.exists():
             try:
-                return json.loads(self._path.read_text(encoding="utf-8"))
+                return json.loads(self._path.read_text(encoding="utf-8-sig"))
             except Exception as e:
                 # Quarantine the corrupted file before returning empty dict —
                 # otherwise the next save() silently overwrites whatever was
@@ -231,6 +329,10 @@ class PluginLoader:
         self._watcher_thread = None
         # Route registry: {plugin_name: [(method, compiled_regex, param_names, handler_func), ...]}
         self._routes: Dict[str, list] = {}
+        # Socket registry: {plugin_name: {path: async handler}}, and the live
+        # handler tasks per plugin as {task: loop} so unload can end them
+        self._sockets: Dict[str, dict] = {}
+        self._live_sockets: Dict[str, dict] = {}
         # Daemon event source registry: {plugin_name: [source_defs]}
         self._event_sources: Dict[str, list] = {}
         # Daemon reply handlers: {plugin_name: callable(task, event_data_dict, response_text)}
@@ -244,6 +346,73 @@ class PluginLoader:
         from core.settings_manager import settings
         return settings.is_managed()
 
+    def _band_move_tripwires(self):
+        """Loud where the band move (plugins/ -> core/plugins/, 2026-10-17) would
+        otherwise fail silently. Every branch only logs (plus one toast entry)."""
+        import sys
+        from core.paths import PROJECT_ROOT as _REAL_ROOT   # the real root, not the patchable module global
+        # 1. Code that counted .parent one level short lands on a REAL folder —
+        #    core/ for a shipped plugin, user/ for a user-band one — and quietly
+        #    builds core/user/... or user/user/...
+        for stray_user in (PROJECT_ROOT / "core" / "user", PROJECT_ROOT / "user" / "user"):
+            if stray_user.exists():
+                logger.error(f"[PLUGINS] {stray_user} exists — something computed the project root "
+                             "one level short. Move its contents into user/ and replace the counted "
+                             ".parent chain with core.paths.PROJECT_ROOT.")
+        # 2. The old root plugins/ is no longer scanned. Old copies of SHIPPED
+        #    plugins (a zip extracted over the old tree) are deleted by name,
+        #    never moved; a hand-dropped plugin belongs in user/plugins/. Named
+        #    apart on purpose: "delete the folder" beside "found yours" would
+        #    cost that user their plugin. Theirs also rides the boot-toast lane
+        #    (_load_errors), because a log line is exactly what they never read.
+        old_root = PROJECT_ROOT / "plugins"
+        if old_root.is_dir():
+            stray = sorted(p.name for p in old_root.iterdir()
+                           if p.is_dir() and (p / "plugin.json").exists())
+            shipped = [n for n in stray if (SYSTEM_PLUGINS_DIR / n).is_dir()]
+            yours = [n for n in stray if n not in shipped]
+            if shipped:
+                logger.warning(f"[PLUGINS] plugins/ at the repo root is no longer scanned (the shipped band "
+                               f"lives in core/plugins/). It holds old copies of {len(shipped)} shipped "
+                               f"plugin(s) {shipped[:8]} — delete those folders; do NOT move them to user/plugins/.")
+            if yours:
+                logger.warning(f"[PLUGINS] plugins/ at the repo root is no longer scanned (the shipped band "
+                               f"lives in core/plugins/). Found {yours} there — your own plugins go in user/plugins/.")
+                for name in yours:
+                    err = {"plugin": name,
+                           "error": f"plugins/{name} sits in the old root plugins/ folder, which is no longer scanned",
+                           "hint": f"move it to user/plugins/{name} and reload"}
+                    self._load_errors.append(err)
+                    try:
+                        from core.event_bus import publish, Events
+                        publish(Events.PLUGIN_LOAD_ERROR, err)
+                    except Exception:
+                        pass
+            # A package at the old root would BEAT the plugins.py shim (a folder
+            # with an __init__ wins over a module file) and hijack every
+            # plugins.* import into the old tree. Checked on disk, because at
+            # scan time nothing has usually imported `plugins` yet.
+            if (old_root / "__init__.py").exists():
+                logger.error(f"[PLUGINS] {old_root / '__init__.py'} exists — it shadows the plugins.py shim "
+                             "and sends every plugins.<name> import into the dead old tree; delete it (and "
+                             "the root plugins/ folder if nothing of yours is in it).")
+        # 3. Imported by disk path? core.plugins.<x> is a SECOND module object
+        #    with its own locks and state; the import name is plugins.<x>.
+        by_disk_path = sorted(k for k in sys.modules
+                              if k == "core.plugins" or k.startswith("core.plugins."))
+        if by_disk_path:
+            logger.error(f"[PLUGINS] imported by disk path (a second module copy): {by_disk_path[:5]} — "
+                         "import shipped plugins as plugins.<name>, never core.plugins.<name>.")
+        # 4. If something did import `plugins` already, it must be the shim.
+        shim = sys.modules.get("plugins")
+        if shim is not None:
+            shim_file = getattr(shim, "__file__", None)
+            expected = _REAL_ROOT / "plugins.py"
+            if not shim_file or Path(shim_file).absolute() != expected:
+                logger.error(f"[PLUGINS] the plugins namespace is {shim_file or 'a bare namespace package'}, "
+                             f"not the shim {expected} — a stray plugins/__init__.py or plugins/ package at "
+                             "the repo root is shadowing it; remove it.")
+
     def scan(self, function_manager=None):
         """Discover all plugins and load enabled ones.
 
@@ -251,9 +420,31 @@ class PluginLoader:
             function_manager: Optional FunctionManager for plugin tool registration.
         """
         self._function_manager = function_manager
+
+        # Tripwires for the band move (plugins/ -> core/plugins/, 2026-10-17).
+        # Advisory only, and wrapped: an unreadable stray folder must never
+        # take the whole scan (and every plugin) down with it.
+        try:
+            self._band_move_tripwires()
+        except Exception as e:
+            logger.debug(f"[PLUGINS] band-move tripwires skipped: {e}")
         self._plugins.clear()
+        add, drop = {}, {}
+        try:
+            add, drop = self._pin_memory_engine_once()
+        except Exception as e:
+            logger.warning(f"[PLUGINS] memory engine pin skipped: {e}")
+        try:
+            self._pin_featured_once()
+        except Exception as e:
+            logger.warning(f"[PLUGINS] featured plugin pin skipped: {e}")
         enabled_list = self._get_enabled_list()
         disabled_list = self._get_disabled_list()
+        # The engine verdict holds for this boot even when plugins.json could
+        # not take it (a no-op when it could): a boot on the wrong engine
+        # strands whatever it saves.
+        for key, names in (("enabled", enabled_list), ("disabled", disabled_list)):
+            names[:] = [n for n in names if n not in drop.get(key, ())] + [n for n in add.get(key, ()) if n not in names]
 
         # System plugins (priority band 0-99)
         self._scan_dir(SYSTEM_PLUGINS_DIR, band="system", enabled_list=enabled_list, disabled_list=disabled_list)
@@ -270,7 +461,20 @@ class PluginLoader:
                          key=lambda kv: bool((kv[1].get("manifest") or {}).get("requires_plugins")))
         for name, info in ordered:
             if info["enabled"]:
-                if self._load_plugin(name):
+                try:
+                    ok = self._load_plugin(name)
+                except Exception as e:
+                    # one plugin's bad manifest must not stop every plugin after
+                    # it (and plugins_ready) - integrity scout 2026-10-27
+                    logger.error(f"[PLUGINS] {name} failed to load: {e!r}", exc_info=True)
+                    try:
+                        self.unload_plugin(name)           # whatever it registered before the raise
+                    except Exception as ue:
+                        logger.warning(f"[PLUGINS] {name}: cleanup after the failed load: {ue!r}")
+                    self.report_load_error({"plugin": name, "error": f"Failed to load: {e}",
+                                            "hint": "Check the plugin's plugin.json"})
+                    ok = False
+                if ok:
                     loaded += 1
                 else:
                     # Plugin failed verification/load. Mark in-memory enabled=False
@@ -283,15 +487,18 @@ class PluginLoader:
                     blocked.append(name)
                     # Surface it: the reload path publishes on a block, the boot path
                     # only logged — the user saw a toggle that was simply off
-                    # (Discord hunt 2.13.0, row 84).
-                    err_data = {"plugin": name,
-                                "error": f"Blocked at boot: {info.get('verify_msg') or 'load failure'}"}
-                    self._load_errors.append(err_data)
-                    try:
-                        from core.event_bus import publish, Events
-                        publish(Events.PLUGIN_LOAD_ERROR, err_data)
-                    except Exception:
-                        pass
+                    # (Discord hunt 2.13.0, row 84). When _load_plugin already said
+                    # why (a tool-name refusal, a failed load), that row stands: the
+                    # generic one read "Blocked at boot: verified" beside it.
+                    if not any(e.get("plugin") == name for e in self._load_errors):
+                        err_data = {"plugin": name,
+                                    "error": f"Blocked at boot: {info.get('verify_msg') or 'load failure'}"}
+                        self._load_errors.append(err_data)
+                        try:
+                            from core.event_bus import publish, Events
+                            publish(Events.PLUGIN_LOAD_ERROR, err_data)
+                        except Exception:
+                            pass
 
         if blocked:
             logger.warning(f"[PLUGINS] Enabled but blocked (intent preserved, retry next restart): {blocked}")
@@ -306,7 +513,7 @@ class PluginLoader:
         # (Sapph-not-Rose reboot bug, 2026-08-05.)
         self._fire_plugins_ready("scan", loaded)
 
-    def _fire_plugins_ready(self, reason: str, loaded: int = 1):
+    def _fire_plugins_ready(self, reason: str, loaded: int = 1, plugin: str = None):
         """The "registration finished, re-assert anything runtime-owned" moment.
         Fires after the boot scan AND after every out-of-scan (re)load — reload,
         enable-toggle, dep-install, dev-watcher, rescan. Manifest-only
@@ -318,9 +525,19 @@ class PluginLoader:
             if hook_runner.has_handlers("plugins_ready"):
                 from core.hooks import HookEvent
                 hook_runner.fire("plugins_ready",
-                                 HookEvent(metadata={"loaded": loaded, "reason": reason}))
+                                 HookEvent(metadata={"loaded": loaded, "reason": reason, "plugin": plugin}))
         except Exception as e:
             logger.warning(f"[PLUGINS] plugins_ready ({reason}) dispatch failed: {e}")
+        # Toolsets that still name the other memory engine's tools: a row with
+        # a Repair button (core/toolsets/engine_drift.py). Boot here; the engine
+        # switch checks after it records the new engine (routes/plugins.py).
+        if reason == "scan":
+            try:
+                from core.toolsets import engine_drift
+                engine_drift.register()
+                engine_drift.check()
+            except Exception as e:
+                logger.warning(f"[PLUGINS] toolset engine check failed: {e}")
         # Re-derive the NO_PROXY belt now that this (re)load wave changed the
         # set of registered direct hosts: unmigrated raw-requests plugins and
         # daemon subprocesses (which inherit env at spawn) need late-added LAN
@@ -332,6 +549,9 @@ class PluginLoader:
             apply_proxy_env()
         except Exception as e:
             logger.debug(f"[PLUGINS] belt re-derive after plugins_ready failed: {e}")
+        # A (re)load re-registered provider classes: bind the live TTS/STT
+        # provider to the new class (no-op when it already matches).
+        self._reactivate_plugin_providers()
 
     def _scan_dir(self, directory: Path, band: str, enabled_list: list, disabled_list: list = None):
         """Scan a directory for plugin.json manifests."""
@@ -462,40 +682,51 @@ class PluginLoader:
                 f"pages or missing features until the core is updated (git pull)."
             )
 
+    def switched_on(self, name: str) -> bool:
+        """Is `name`'s switch on, as far as this loader knows? True when it
+        knows nothing (tests, scripts). A plugin module imported while its
+        switch is off must do nothing at import: the palace registered its
+        contacts provider and audit sink that way, from a doc:N picture or
+        a layer plugin's mirror, with no unload to follow (migration hunt
+        2026-11-01, D1). ONE door for every such check."""
+        info = self.get_plugin_info(name)
+        return info is None or bool(info.get("enabled"))
+
     def _read_plugins_json(self, key: str) -> list:
-        """Read a list from user/webui/plugins.json, falling back to the
-        shipped static file. A corrupt USER file is quarantined at ERROR —
-        silently falling through to the static list (enabled: setup-wizard
-        only) would turn every explicitly-enabled plugin dark on next boot
-        with two WARNING lines as the only trace."""
-        for path in (USER_PLUGINS_JSON, STATIC_PLUGINS_JSON):
-            if path.exists():
-                try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                    return data.get(key, [])
-                except Exception as e:
-                    if path == USER_PLUGINS_JSON:
-                        from datetime import datetime
-                        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-                        quarantine = path.with_name(path.name + f".bad-{stamp}")
-                        try:
-                            path.rename(quarantine)
-                            logger.error(f"[PLUGINS] CORRUPT {path.name} quarantined to "
-                                         f"{quarantine.name} — plugin enable state LOST, "
-                                         f"reverting to defaults: {e}")
-                        except OSError:
-                            logger.error(f"[PLUGINS] CORRUPT {path.name} (quarantine "
-                                         f"failed) — plugin enable state ignored: {e}")
-                        try:
-                            from core.event_bus import publish, Events
-                            publish(Events.PLUGIN_LOAD_ERROR, {
-                                "plugin": "plugins.json",
-                                "error": "Corrupt plugin enable-state file — reverted to defaults",
-                            })
-                        except Exception:
-                            pass
-                    else:
-                        logger.warning(f"[PLUGINS] Failed to read {path}: {e}")
+        """Read a list from user/webui/plugins.json; no file = the defaults. A
+        corrupt file is quarantined at ERROR — silently reverting to defaults
+        would turn every explicitly-enabled plugin dark on next boot with two
+        WARNING lines as the only trace."""
+        path = USER_PLUGINS_JSON
+        if not path.exists():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            value = data.get(key, [])
+            if not isinstance(value, list):
+                logger.warning(f"[PLUGINS] {path.name}: '{key}' is not a list, ignored")
+                return []
+            return [n for n in value if isinstance(n, str)]
+        except Exception as e:
+            from datetime import datetime
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            quarantine = path.with_name(path.name + f".bad-{stamp}")
+            try:
+                path.rename(quarantine)
+                logger.error(f"[PLUGINS] CORRUPT {path.name} quarantined to "
+                             f"{quarantine.name} — plugin enable state LOST, "
+                             f"reverting to defaults: {e}")
+            except OSError:
+                logger.error(f"[PLUGINS] CORRUPT {path.name} (quarantine "
+                             f"failed) — plugin enable state ignored: {e}")
+            try:
+                from core.event_bus import publish, Events
+                publish(Events.PLUGIN_LOAD_ERROR, {
+                    "plugin": "plugins.json",
+                    "error": "Corrupt plugin enable-state file — reverted to defaults",
+                })
+            except Exception:
+                pass
         return []
 
     def _get_enabled_list(self) -> list:
@@ -505,6 +736,221 @@ class PluginLoader:
     def _get_disabled_list(self) -> list:
         """Read explicitly-disabled plugins (overrides default_enabled)."""
         return self._read_plugins_json("disabled")
+
+    def _append_plugins_json(self, pins: dict, drop: dict = None):
+        """Add names to the lists of user/webui/plugins.json (created if
+        absent); `drop` takes names out of lists first (an engine moved
+        from one list to the other)."""
+        with PLUGINS_JSON_LOCK:
+            data = {}
+            if USER_PLUGINS_JSON.exists():
+                data = json.loads(USER_PLUGINS_JSON.read_text(encoding="utf-8-sig"))
+            lst = lambda key: [n for n in data[key] if isinstance(n, str)] if isinstance(data.get(key), list) else []
+            for key in ("enabled", "disabled", "pinned"):
+                data[key] = lst(key)                 # a hand-edited null or string heals on the next write
+            for key, names in (drop or {}).items():
+                data[key] = [n for n in lst(key) if n not in names]
+            for key, names in pins.items():
+                cur = lst(key)
+                data[key] = cur + [n for n in names if n not in cur]
+            USER_PLUGINS_JSON.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = USER_PLUGINS_JSON.with_suffix('.tmp')
+            # fsync like the toggle route (2026-05-07): a power cut between
+            # rename and flush zeroed the file, and the engine pin rode in it.
+            from core.settings_manager import _fsync_file, _fsync_dir
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                _fsync_file(f)
+            replace_with_retry(tmp_path, USER_PLUGINS_JSON)
+            _fsync_dir(USER_PLUGINS_JSON.parent)
+
+    # Flipped to default_enabled for the new setup wizard (2026-10-24), which
+    # shows them ticked so a new user chooses. An install that never saw that
+    # step must not wake up with a shell, a camera and a screen grabber on.
+    FEATURED_2026_10 = ("discord", "telegram", "email", "homeassistant",
+                        "coding-harness", "webcam", "screenshot")
+
+    def _pin_featured_once(self):
+        """Once per install: an install that finished setup before the new
+        wizard (complete, but no SETUP_CONSENT - only the new wizard stamps
+        it) gets the featured plugins it never chose pinned OFF. Names already
+        in a list were chosen either way and stay. A fresh install, or one that
+        walked the new wizard, keeps the defaults (hunt 20)."""
+        data = json.loads(USER_PLUGINS_JSON.read_text(encoding="utf-8-sig")) if USER_PLUGINS_JSON.exists() else {}
+        if "featured-2026-10" in (data.get("pinned") or []):
+            return
+        from core.settings_manager import settings
+        pins = {"pinned": ["featured-2026-10"]}
+        off = []
+        if settings.get("SETUP_COMPLETE", False) and not settings.get("SETUP_CONSENT", None):
+            enabled, disabled = self._get_enabled_list(), self._get_disabled_list()
+            off = [n for n in self.FEATURED_2026_10 if n not in enabled and n not in disabled]
+            if off:
+                pins["disabled"] = off
+        self._append_plugins_json(pins)
+        if not off:
+            return
+        logger.info(f"[PLUGINS] featured plugins kept off for an existing install: {', '.join(off)}")
+        try:
+            from core import notify
+            notify.notify("Some plugins stay off until you turn them on", level="warning", source="plugins",
+                          key="featured-pin", once=True,
+                          body=f"An update marked these as featured: {', '.join(off)}. This install never "
+                               f"chose them, so they stay off. Settings \u203a Plugins turns any of them on.",
+                          go={'view': 'settings', 'tab': 'plugins'})
+        except Exception as e:
+            logger.debug(f"[PLUGINS] featured pin notice skipped: {e}")
+
+    ENGINES = ("memory", "mindpalace")
+
+    def _place_engine(self, engine, enabled, disabled):
+        """The list edits that make `engine` ('memory' | 'mindpalace' | 'none')
+        the one that runs: the chosen one on, the other off. Returns (add, drop)."""
+        add, drop = {}, {}
+        for name in self.ENGINES:
+            if name == engine:
+                if name == "memory" and name not in enabled:    # classic defaults off now
+                    add.setdefault("enabled", []).append(name)
+                if name in disabled:
+                    drop.setdefault("disabled", []).append(name)
+            else:
+                if name in enabled:
+                    drop.setdefault("enabled", []).append(name)
+                if name not in disabled:
+                    add.setdefault("disabled", []).append(name)
+        return add, drop
+
+    def _engine_file(self):
+        """The engine verdict's durable home: a one-key file beside
+        plugins.json. plugins.json is quarantined on sight and rewritten by
+        other hands; this file is written only here and by the toggle route,
+        with fsync (hunt of the hunt 2026-11-01, H8)."""
+        return USER_PLUGINS_JSON.with_name("memory-engine.json")
+
+    def read_engine(self):
+        """'memory' | 'mindpalace' | 'none', or None when no verdict is recorded."""
+        try:
+            data = json.loads(self._engine_file().read_text(encoding="utf-8-sig"))
+            engine = data.get("engine") if isinstance(data, dict) else None
+            return engine if engine in ("memory", "mindpalace", "none") else None
+        except FileNotFoundError:
+            return None
+        except Exception as e:
+            logger.warning(f"[PLUGINS] memory-engine.json unreadable, ignored: {e}")
+            return None
+
+    def write_engine(self, engine: str, by: str):
+        from datetime import datetime, timezone
+        from core.settings_manager import _fsync_file, _fsync_dir
+        path = self._engine_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"engine": engine, "by": by,
+                       "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}, f, indent=2)
+            _fsync_file(f)
+        replace_with_retry(tmp, path)
+        _fsync_dir(path.parent)
+
+    def _pin_memory_engine_once(self):
+        """2026-10: Mind Palace became the shipped default memory engine and
+        classic memory went legacy (both manifests' default_enabled flipped).
+        The engine this install runs lives in user/webui/memory-engine.json,
+        written here the first time and by the toggle route after:
+        plugins.json is quarantined on sight, and a verdict that lived only
+        there re-ran the data vote and could flip a user off the engine they
+        chose (hunt of the hunt 2026-11-01, H8). Every boot the lists are
+        made to agree with it. With no verdict yet, once per install
+        ("memory-engine" in pinned) the loader settles it:
+          - an engine already placed in a list (an earlier pin, Settings)
+            stays as placed; classic off before the palace existed = no
+            engine, as before; the palace off with classic unplaced = classic
+            ran by the old default, so classic (H7);
+          - both on, the palace on with classic unplaced (the 2026-10 toggle
+            bug's leftover), or nothing placed: the engine that holds the
+            data runs. A tie goes to classic (the palace imports classic,
+            not the reverse); an empty install takes the new default.
+        A store that exists but cannot be read is not empty: nothing is
+        recorded and this boot runs classic unless the palace is known to
+        hold more, so the next boot decides for real.
+        Returns (add, drop) for the lists. scan() applies them to this boot
+        even when plugins.json could not take them: a boot on the wrong
+        engine strands whatever it saves."""
+        enabled, disabled = self._get_enabled_list(), self._get_disabled_list()
+        marked = "memory-engine" in self._read_plugins_json("pinned")
+        chosen = self.read_engine()
+        if chosen:
+            add, drop = self._place_engine(chosen, enabled, disabled)
+            if not marked:
+                add["pinned"] = ["memory-engine"]
+            if add or drop:
+                logger.info(f"[PLUGINS] memory engine '{chosen}' restored to the lists: +{add} -{drop}")
+                try:
+                    self._append_plugins_json(add, drop)
+                except Exception as e:
+                    logger.warning(f"[PLUGINS] memory engine lists not saved ({e}); applied for this boot only")
+            return add, drop
+        if marked:
+            # Pinned before the verdict file existed: derive it from the lists
+            # once, so the durable home is there before any plugins.json loss.
+            derived = ("memory" if "memory" in enabled
+                       else "mindpalace" if "mindpalace" not in disabled else "none")
+            try:
+                self.write_engine(derived, "pin")
+            except Exception as e:
+                logger.warning(f"[PLUGINS] memory engine verdict not saved: {e}")
+            return {}, {}
+        mem_on, mem_off = "memory" in enabled, "memory" in disabled
+        mp_on, mp_off = "mindpalace" in enabled, "mindpalace" in disabled
+        notice, record = None, True
+        if mem_off:
+            engine = "mindpalace" if mp_on else "none"         # classic turned off on purpose
+        elif mp_off:
+            engine = "memory"                                   # placed, or the old default ran classic (H7)
+            if not mem_on:
+                notice = "This install stays on Memory (legacy), the engine it was running."
+        elif mem_on and not mp_on:
+            engine = "memory"
+            notice = "This install stays on Memory (legacy), the engine it was running."
+        else:
+            user_dir = USER_PLUGINS_JSON.parent.parent
+            classic, palace = classic_memory_rows(user_dir), palace_memory_rows(user_dir)
+            record = classic is not None and palace is not None
+            c, p = (1 if classic is None else classic), (1 if palace is None else palace)
+            if p > c or c == 0:
+                engine = "mindpalace"
+                if mem_on:
+                    notice = ("Both engines were switched on; only one runs at a time. Mind Palace "
+                              "holds your data, so it runs and Memory (legacy) is off.")
+            else:
+                engine = "memory"
+                notice = "This install stays on Memory (legacy) because it holds your data."
+        add, drop = self._place_engine(engine, enabled, disabled)
+        if record:
+            add["pinned"] = ["memory-engine"]
+            try:
+                self.write_engine(engine, "pin")
+            except Exception as e:
+                logger.warning(f"[PLUGINS] memory engine verdict not saved: {e}")
+            try:
+                self._append_plugins_json(add, drop)
+            except Exception as e:
+                logger.warning(f"[PLUGINS] memory engine pin not saved ({e}); applied for this boot only")
+        else:
+            notice = None
+            logger.warning("[PLUGINS] a memory store could not be read; the engine is chosen for this boot only")
+        if add.get("enabled") or add.get("disabled") or drop:
+            logger.info(f"[PLUGINS] memory engine '{engine}' pinned for an existing install: +{add} -{drop}")
+        if notice:
+            try:
+                from core import notify
+                notify.notify("Mind Palace is the new default memory", level="warning", source="plugins",
+                              key="memory-engine-pin", once=True,
+                              body=notice + " Settings \u203a Plugins switches engines; Mind Palace imports the old data.",
+                              go={'view': 'settings', 'tab': 'plugins'})
+            except Exception as e:
+                logger.debug(f"[PLUGINS] engine pin notice skipped: {e}")
+        return add, drop
 
     def _install_pkg_alias(self, name: str, plugin_dir: Path, info: dict):
         """Make a user-band plugin importable as `plugins.<name>`.
@@ -557,7 +1003,31 @@ class PluginLoader:
             pass
 
     def _load_plugin(self, name: str) -> bool:
-        """Load an enabled plugin — check cached verification, register hooks, voice commands.
+        """Load an enabled plugin, or leave NOTHING of it behind. True if loaded.
+
+        A load that raised half-way (a bad manifest field, a route that isn't a
+        regex, a plugin calling sys.exit at import) used to leave its hooks,
+        tools, routes, schedules and daemon live on every path but boot's:
+        rescan, reload, toggle. Uninstall then skipped the unload ("not
+        loaded") and a reinstall registered on top - hooks fired twice (hunt
+        21, reproduced). Every path now gets the unwind boot had."""
+        try:
+            return self._load_plugin_inner(name)
+        except (Exception, SystemExit) as e:          # SystemExit: one plugin never ends her
+            logger.error(f"[PLUGINS] {name} failed to load: {e!r}", exc_info=True)
+            try:
+                self.unload_plugin(name)
+            except Exception as ue:
+                logger.warning(f"[PLUGINS] {name}: cleanup after the failed load: {ue!r}")
+            with self._lock:
+                if name in self._plugins:
+                    self._plugins[name]["loaded"] = False
+            self.report_load_error({"plugin": name, "error": f"Failed to load: {e}",
+                                    "hint": "Check the plugin's plugin.json and its code"})
+            return False
+
+    def _load_plugin_inner(self, name: str) -> bool:
+        """_load_plugin's body: check cached verification, register hooks, voice commands.
         Returns True if loaded, False if blocked."""
         info = self._plugins.get(name)
         if not info:
@@ -704,8 +1174,9 @@ class PluginLoader:
         # state `surfaces`, Plugins page) wins. Absent = everywhere.
         hook_runner.set_surfaces(name, self.effective_surfaces(name, manifest))
         hooks = capabilities.get("hooks", {})
+        hook_ns = {}            # one module per file: tts_stream_start's state is tts_chunk_audio's (2026-10-19)
         for hook_name, handler_path in hooks.items():
-            handler_func = self._load_handler(plugin_dir, handler_path, hook_name)
+            handler_func = self._load_handler(plugin_dir, handler_path, hook_name, ns_cache=hook_ns)
             if handler_func:
                 hook_runner.register(
                     hook_name, handler_func,
@@ -717,7 +1188,7 @@ class PluginLoader:
         voice_commands = capabilities.get("voice_commands", [])
         for vc in voice_commands:
             handler_path = vc.get("handler")
-            handler_func = self._load_handler(plugin_dir, handler_path, "pre_chat")
+            handler_func = self._load_handler(plugin_dir, handler_path, "pre_chat", ns_cache=hook_ns)
             if handler_func:
                 voice_match = {
                     "triggers": vc.get("triggers", []),
@@ -735,6 +1206,14 @@ class PluginLoader:
                     voice_match=voice_match
                 )
 
+        # Slash commands (core/commands.py): `command` or `handle` in the handler file
+        for cd in capabilities.get("commands", []):
+            handler_func = self._load_handler(plugin_dir, cd.get("handler"), "command", ns_cache=hook_ns)
+            if handler_func:
+                from core import commands
+                commands.register(cd.get("name"), handler_func, args=cd.get("args", ""),
+                                  description=cd.get("description", ""), plugin=name)
+
         # Register tools with FunctionManager. A refusal dict means a tool-name
         # collision with an already-loaded plugin — mutual exclusivity by design
         # (e.g. memory vs mindpalace share tool names on purpose). Unwind this
@@ -744,10 +1223,13 @@ class PluginLoader:
         # displaced.
         tool_paths = capabilities.get("tools", [])
         if tool_paths and self._function_manager:
-            refusal = self._function_manager.register_plugin_tools(name, plugin_dir, tool_paths)
+            refusal = self._function_manager.register_plugin_tools(name, plugin_dir, tool_paths,
+                                                                   expires=manifest.get("tool_expires"))
             if refusal:
                 self._function_manager.unregister_plugin_tools(name)
                 hook_runner.unregister_plugin(name)
+                from core import commands
+                commands.unregister_plugin(name)
                 # A refused plugin's tool files already EXEC'd — any
                 # module-level side effects (contacts providers, etc.) must
                 # unwind too, or a "not loaded" plugin keeps serving
@@ -822,6 +1304,11 @@ class PluginLoader:
         if routes:
             self._register_routes(name, plugin_dir, routes)
 
+        # Register WebSockets (/ws/plugin/<name>/<path>)
+        sockets = capabilities.get("sockets", [])
+        if sockets:
+            self._register_sockets(name, plugin_dir, sockets)
+
         # Register providers (TTS, STT, Embedding, LLM)
         providers_decl = capabilities.get("providers", {})
         if providers_decl:
@@ -843,8 +1330,7 @@ class PluginLoader:
                     logger.warning(f"[PLUGINS] Provider file not found: {provider_path}")
                     continue
                 try:
-                    ns = {"__file__": str(provider_path), "__name__": f"plugin_provider_{name}_{system_name}"}
-                    exec(compile(provider_path.read_text(encoding='utf-8-sig'), str(provider_path), 'exec'), ns)
+                    ns = _exec_as_module(provider_path, f"plugin_provider_{name}_{system_name}")
                     provider_class = ns.get(class_name)
                     if not provider_class:
                         logger.error(f"[PLUGINS] Class '{class_name}' not found in {provider_path}")
@@ -886,6 +1372,37 @@ class PluginLoader:
             except Exception as e:
                 logger.error(f"[PLUGINS] {name}: game registration failed: {e}")
 
+        # Register device drivers (declarations consumed by the device
+        # engine, core/devices/engine.py)
+        device_defs = capabilities.get("devices", [])
+        if device_defs:
+            try:
+                from core.devices.registry import register_driver
+                accepted = [dd.get("driver") for dd in device_defs
+                            if isinstance(dd, dict) and register_driver(dd.get("driver"), dd, name)]
+                if accepted:
+                    info["registered_device_drivers"] = accepted
+                    from core.devices import presence as _presence, engine as _dev_engine
+                    _presence.poke()           # its devices may have things waiting
+                    _dev_engine.retell()       # the device tools' descriptions name what its devices can do
+            except Exception as e:
+                logger.error(f"[PLUGINS] {name}: device driver registration failed: {e}")
+
+        # Register agent kinds (declarations consumed by the agent engine,
+        # core/agents/engine.py; the kind's code stays in the plugin)
+        agent_defs = capabilities.get("agents", [])
+        if agent_defs:
+            try:
+                from core.agents.registry import register_kind
+                accepted = [kd.get("kind") for kd in agent_defs
+                            if isinstance(kd, dict) and register_kind(kd.get("kind"), kd, name)]
+                if accepted:
+                    info["registered_agent_kinds"] = accepted
+                    from core.agents import engine as _agent_engine
+                    _agent_engine.retell()     # the agent tools' descriptions name the kinds
+            except Exception as e:
+                logger.error(f"[PLUGINS] {name}: agent kind registration failed: {e}")
+
         # Register prompt pack (mirror-only — merged into the prompt system
         # at read time, never written to user/prompts; user wins collisions)
         prompts_decl = capabilities.get("prompts", {})
@@ -913,7 +1430,7 @@ class PluginLoader:
             for sched in schedules:
                 try:
                     task = self._scheduler.create_task(
-                        self._sched_task_def(name, sched, plugin_dir))
+                        self._sched_task_def(name, sched, plugin_dir), trusted=True)
                     task_ids.append(task["id"])
                     logger.debug(f"[PLUGINS] Registered schedule task '{sched.get('name')}' for {name}")
                 except Exception as e:
@@ -944,7 +1461,10 @@ class PluginLoader:
             daemon_entry = daemon_config.get("entry")
             if daemon_entry:
                 try:
-                    pkg_base = f"plugins.{name}" if band == "user" else None
+                    # Both bands register as plugins.<name>.<entry>: the import
+                    # name is band-neutral, and a cwd-derived name (what the
+                    # system band used to get) would be a second module copy.
+                    pkg_base = f"plugins.{name}"
                     daemon_mod = self._load_daemon_module(plugin_dir, daemon_entry, pkg_base)
                     if daemon_mod and hasattr(daemon_mod, "start"):
                         info["daemon_module"] = daemon_mod
@@ -1004,7 +1524,7 @@ class PluginLoader:
         logger.info(f"[PLUGINS] Loaded: {name} (priority {base_priority}, {band})")
         return True
 
-    def _load_daemon_module(self, plugin_dir: Path, entry_path: str, pkg_base: str = None):
+    def _load_daemon_module(self, plugin_dir: Path, entry_path: str, pkg_base: str):
         """Load a daemon module from a plugin. Returns the module namespace."""
         full_path = plugin_dir / entry_path
         try:
@@ -1020,32 +1540,29 @@ class PluginLoader:
             import importlib.util
             import sys
 
-            # Derive the natural package import path so that tools doing
-            # "from plugins.telegram.daemon import X" find this same module
-            # instead of importing a second copy with separate state.
-            if pkg_base:
-                # User-band plugins import themselves as plugins.<name>.* via
-                # the package alias — the daemon must register under that same
-                # path or "from plugins.<name>.daemon import X" execs a second
-                # copy with separate state.
-                entry_dotted = str(Path(entry_path).with_suffix("")).replace("/", ".").replace("\\", ".")
-                pkg_name = f"{pkg_base}.{entry_dotted}"
-            else:
-                try:
-                    rel = full_path.resolve().relative_to(Path.cwd())
-                    pkg_name = str(rel.with_suffix("")).replace("/", ".").replace("\\", ".")
-                except ValueError:
-                    pkg_name = f"plugin_daemon_{plugin_dir.name}"
+            # Register under the plugin's import name (plugins.<name>.<entry>) so
+            # "from plugins.telegram.daemon import X" finds this same module
+            # instead of executing a second copy with separate state.
+            entry_dotted = str(Path(entry_path).with_suffix("")).replace("/", ".").replace("\\", ".")
+            pkg_name = f"{pkg_base}.{entry_dotted}"
 
             spec = importlib.util.spec_from_file_location(pkg_name, str(full_path))
             mod = importlib.util.module_from_spec(spec)
             sys.modules[pkg_name] = mod
-            spec.loader.exec_module(mod)
+            try:
+                spec.loader.exec_module(mod)
+            except BaseException:
+                # A half-run module must not stay importable (a later import
+                # would hide the real cause), and the raise goes to the
+                # caller, whose branches tell the person - swallowed here, the
+                # plugin showed "on" with no bot and no toast (hunt 21).
+                sys.modules.pop(pkg_name, None)
+                raise
             mod._pkg_name = pkg_name  # For sys.modules cleanup on unload
             return mod
         except Exception as e:
             logger.error(f"[PLUGINS] Failed to load daemon module {full_path}: {e}", exc_info=True)
-            return None
+            raise
 
     def _load_dependents(self, host: str):
         """Retry add-ons that failed earlier for want of `host` (toggle-on lane).
@@ -1086,13 +1603,12 @@ class PluginLoader:
             return None
 
         try:
-            source = full_path.read_text(encoding="utf-8-sig")
-            namespace = {"__file__": str(full_path), "__name__": f"plugin_{plugin_dir.name}_{full_path.stem}"}
-            exec(compile(source, str(full_path), "exec"), namespace)
-
-            # Cache namespace so other handlers from the same file share module-level state
-            if ns_cache is not None:
-                ns_cache[handler_path] = namespace
+            # One namespace per file: handlers from the same file share module-level state
+            namespace = ns_cache.get(handler_path) if ns_cache is not None else None
+            if namespace is None:
+                namespace = _exec_as_module(full_path, f"plugin_{plugin_dir.name}_{full_path.stem}")
+                if ns_cache is not None:
+                    ns_cache[handler_path] = namespace
 
             # Look for a function matching the hook name (e.g., pre_chat, prompt_inject)
             handler = namespace.get(hook_name)
@@ -1109,6 +1625,12 @@ class PluginLoader:
 
         except Exception as e:
             logger.error(f"[PLUGINS] Failed to load handler {full_path}: {e}", exc_info=True)
+            # The plugin still shows as loaded: without a row, a hook that
+            # never fires looked like a working plugin.
+            self.report_load_error({"plugin": plugin_dir.name,
+                                    "error": f"{handler_path} failed to load, so its '{hook_name}' "
+                                             f"handler is not running: {e}",
+                                    "hint": "fix the file, then reload the plugin"})
             return None
 
     def _get_provider_registry(self, system_name: str):
@@ -1130,22 +1652,39 @@ class PluginLoader:
             logger.error(f"[PLUGINS] Failed to import {system_name} provider registry: {e}")
         return None
 
-    def unload_plugin(self, name: str):
-        """Unload a plugin — deregister all hooks, tools, routes, providers, schedule tasks, event sources, scopes, and dashboard widgets."""
+    def unload_plugin(self, name: str, forget: bool = False):
+        """Unload a plugin — deregister all hooks, tools, routes, providers, schedule tasks, event sources, scopes, and dashboard widgets.
+
+        forget=True means the user's intent is gone (disable, uninstall, unsigned
+        policy, folder deleted): an active provider it owned resets to 'none' on
+        disk. Default False is every unload that comes back or is merely broken
+        (reload, update, revert, failed-load cleanup): the choice is kept and the
+        live instance only detached, rebound by _reactivate_plugin_providers."""
         # User turned it off / it's going away — its load errors are moot
         # (and would otherwise toast forever now that the list is
         # non-destructive). (wave-3 A1)
         self._load_errors[:] = [e for e in self._load_errors
                                 if e.get("plugin") != name]
+        # Device drivers let go FIRST, while the plugin is still whole: a
+        # driver that started something (a synth) ends it here.
+        if self._plugins.get(name, {}).get("registered_device_drivers"):
+            try:
+                from core.devices import presence as _presence
+                _presence.release(name)
+            except Exception as e:
+                logger.warning(f"[PLUGINS] {name}: device presence release failed: {e}")
         quiet = [n for n, i in self._plugins.items() if i.get("loaded")
                  and name in ((i.get("manifest") or {}).get("requires_plugins") or [])]
         if quiet:
             logger.info(f"[PLUGINS] {name} unloading — {quiet} stay loaded; "
                         f"their {name} hooks go quiet until it is back")
         hook_runner.unregister_plugin(name)
+        from core import commands
+        commands.unregister_plugin(name)
         if self._function_manager:
             self._function_manager.unregister_plugin_tools(name)
         self._unregister_routes(name)
+        self._unregister_sockets(name)
         self._remove_pkg_alias(name, self._plugins.get(name, {}))
 
         # Unregister dashboard widgets contributed by this plugin.
@@ -1203,7 +1742,8 @@ class PluginLoader:
         for system_name, prov_key in info.get("registered_providers", []):
             registry = self._get_provider_registry(system_name)
             if registry:
-                if registry.get_active_key() == prov_key:
+                live = self._LIVE_PROVIDERS.get(system_name)
+                if registry.get_active_key() == prov_key and (forget or not live):
                     # Wrapped like every sibling leg: this used to import a
                     # name that doesn't exist (`settings_manager`) and blow
                     # the whole unload half-way whenever the disabled plugin
@@ -1214,6 +1754,20 @@ class PluginLoader:
                         logger.info(f"[PLUGINS] Reset {registry.setting_key} to 'none' (was '{prov_key}' from disabled plugin)")
                     except Exception as e:
                         logger.warning(f"[PLUGINS] {name}: failed to reset {registry.setting_key}: {e}")
+                elif registry.get_active_key() == prov_key:
+                    # Reload/update/revert/failed load: a reload used to persist
+                    # 'none' here and nothing put it back — every reload, env
+                    # build and dev-watcher tick silently turned her voice off
+                    # (2026-11-08). Keep the choice; detach the live instance so
+                    # nothing calls into unloaded code (silent until it loads).
+                    system = self._live_system()
+                    if system is not None:
+                        try:
+                            getattr(system, live[2])('none')
+                            logger.info(f"[PLUGINS] {name}: detached {system_name.upper()} provider "
+                                        f"'{prov_key}' (choice kept)")
+                        except Exception as e:
+                            logger.warning(f"[PLUGINS] {name}: failed to detach {system_name} provider: {e!r}")
                 registry.unregister_plugin(name)
 
         # Unregister memory layers (registered layers go dark in the memory
@@ -1233,6 +1787,27 @@ class PluginLoader:
                 _unreg_games(name)
             except Exception as e:
                 logger.warning(f"[PLUGINS] {name}: failed to unregister games: {e}")
+
+        # Unregister device drivers (their devices go dark in the engine; the
+        # device rows and secrets survive until re-enable)
+        if info.get("registered_device_drivers"):
+            try:
+                from core.devices.registry import unregister_plugin as _unreg_drivers
+                _unreg_drivers(name)
+            except Exception as e:
+                logger.warning(f"[PLUGINS] {name}: failed to unregister device drivers: {e}")
+
+        # Unregister agent kinds (their agents' rows survive; a running agent
+        # keeps its already-imported class and finishes on its own - Krem's
+        # 2026-10-06 call: coding sessions are not killed by a plugin reload)
+        if info.get("registered_agent_kinds"):
+            try:
+                from core.agents.registry import unregister_plugin as _unreg_kinds
+                _unreg_kinds(name)
+                from core.agents import engine as _agent_engine
+                _agent_engine.retell()
+            except Exception as e:
+                logger.warning(f"[PLUGINS] {name}: failed to unregister agent kinds: {e}")
 
         # Unregister prompt pack (pack prompts go dark; if one was the active
         # prompt and no user entry shadows it, the registry hands off to
@@ -1292,7 +1867,8 @@ class PluginLoader:
         import sys as _sys
         plugin_path = self._plugins.get(name, {}).get("path")
         if plugin_path:
-            plugin_path_str = str(plugin_path)
+            # With the separator: user/plugins/foo must not evict foo-bar's modules (hunt 21)
+            plugin_path_str = str(plugin_path).rstrip("/\\") + os.sep
             evict = [
                 mod_name for mod_name, mod in list(_sys.modules.items())
                 if getattr(mod, "__file__", None)
@@ -1321,7 +1897,7 @@ class PluginLoader:
             ]
         for name, info in candidates:
             if info.get("loaded"):
-                self.unload_plugin(name)
+                self.unload_plugin(name, forget=True)
             with self._lock:
                 info["enabled"] = False
             affected.append(name)
@@ -1338,12 +1914,13 @@ class PluginLoader:
         if not USER_PLUGINS_JSON.exists():
             return
         try:
-            data = json.loads(USER_PLUGINS_JSON.read_text(encoding="utf-8"))
-            enabled = data.get("enabled", [])
-            data["enabled"] = [n for n in enabled if n not in names]
-            tmp_path = USER_PLUGINS_JSON.with_suffix('.tmp')
-            tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            replace_with_retry(tmp_path, USER_PLUGINS_JSON)
+            with PLUGINS_JSON_LOCK:
+                data = json.loads(USER_PLUGINS_JSON.read_text(encoding="utf-8-sig"))
+                enabled = data.get("enabled", [])
+                data["enabled"] = [n for n in enabled if n not in names]
+                tmp_path = USER_PLUGINS_JSON.with_suffix('.tmp')
+                tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                replace_with_retry(tmp_path, USER_PLUGINS_JSON)
         except Exception as e:
             logger.warning(f"[PLUGINS] Failed to update enabled list: {e}")
 
@@ -1352,6 +1929,38 @@ class PluginLoader:
             if name not in self._reload_locks:
                 self._reload_locks[name] = threading.Lock()
             return self._reload_locks[name]
+
+    def refresh_from_disk(self, name: str):
+        """The plugin's record brought up to date with its folder before any load
+        that isn't boot's (a reload, a toggle on): the manifest re-read, so a route,
+        setting or hook added while it was disabled comes up (the toggle loaded the
+        boot-time copy and a new route answered 404, 2026-11-04); its mtime restamped,
+        or rescan() re-queues a reload forever after any manifest edit (negspace N14,
+        2026-08-31); and the signature checked again (files may have changed since
+        the scan). Reading and hashing happen off self._lock: get_route_handler waits
+        on it, and a verify hashes every file of the plugin."""
+        with self._lock:
+            info = self._plugins.get(name)
+            plugin_path = Path(info["path"]) if info else None
+        if plugin_path is None:
+            return
+        manifest = mtime = None
+        manifest_path = plugin_path / "plugin.json"
+        if manifest_path.exists():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                mtime = manifest_path.stat().st_mtime
+            except Exception as e:
+                logger.warning(f"[PLUGINS] Failed to re-read manifest for {name}: {e}")
+        verified, verify_msg, verify_meta = verify_plugin(plugin_path)
+        with self._lock:
+            info = self._plugins.get(name)
+            if not info:
+                return
+            if manifest is not None:
+                info["manifest"], info["_manifest_mtime"] = manifest, mtime
+            info.update(verified=verified, verify_msg=verify_msg,
+                        verify_tier=verify_meta.get("tier", "unsigned"), verified_author=verify_meta.get("author"))
 
     def reload_plugin(self, name: str):
         """Unload and reload a plugin. Safe — if reload fails, plugin stays unloaded.
@@ -1365,25 +1974,7 @@ class PluginLoader:
             self.unload_plugin(name)
             with self._lock:
                 should_load = name in self._plugins and self._plugins[name]["enabled"]
-                if name in self._plugins:
-                    plugin_path = self._plugins[name]["path"]
-                    # Re-read manifest from disk (tool code or settings may have changed)
-                    manifest_path = plugin_path / "plugin.json"
-                    if manifest_path.exists():
-                        try:
-                            self._plugins[name]["manifest"] = json.loads(
-                                manifest_path.read_text(encoding="utf-8-sig")
-                            )
-                            # Restamp, or rescan() re-queues this reload FOREVER
-                            # after any manifest edit (negspace N14, 2026-08-31).
-                            self._plugins[name]["_manifest_mtime"] = manifest_path.stat().st_mtime
-                        except Exception as e:
-                            logger.warning(f"[PLUGINS] Failed to re-read manifest for {name}: {e}")
-                    # Re-verify signature (code may have been tampered with since scan)
-                    verified, verify_msg, verify_meta = verify_plugin(plugin_path)
-                    self._plugins[name]["verified"] = verified
-                    self._plugins[name]["verify_msg"] = verify_msg
-                    self._plugins[name]["verified_author"] = verify_meta.get("author")
+            self.refresh_from_disk(name)
             if should_load:
                 try:
                     if not self._load_plugin(name):
@@ -1435,6 +2026,77 @@ class PluginLoader:
                         if name in self._plugins:
                             self._plugins[name]["loaded"] = False
 
+    def _owned_by_other(self, name: str, fname: str) -> bool:
+        """Whether `fname` (in plugin_state) belongs to a LONGER plugin name that
+        starts with `name`: purging `claude` swept `claude-code.json`, `google`
+        took google-calendar's tokens, `mcp` the MCP client keys (hunt 21)."""
+        others = set(self._plugins)
+        for d in (SYSTEM_PLUGINS_DIR, USER_PLUGINS_DIR):
+            try:
+                others.update(p.name for p in d.iterdir() if p.is_dir())
+            except OSError:
+                pass
+        stem = fname.split('.', 1)[0]
+        for other in others:
+            if other != name and len(other) > len(name) and other.startswith(name):
+                if stem == other or stem.startswith(other + '-') or stem.startswith(other + '_'):
+                    return True
+        return False
+
+    def purge_plugin_data(self, name: str) -> dict:
+        """Delete everything a plugin stores ABOUT THE USER, leaving the
+        plugin itself installed and configured: user/plugin_state/<name>.json,
+        its `{name}-*` / `{name}_*` siblings, and every plugin_chat_data row
+        it holds (sealed chats skipped, counted). The lever behind the card's
+        "Purge data" and the uninstall path (2026-10-02: deleting the state
+        file by hand never reached the chat rows). Returns counts."""
+        out = {"rows": 0, "skipped_sealed": 0, "files": 0}
+        try:
+            from core.api_fastapi import get_system
+            sm = get_system().llm_chat.session_manager
+            r = sm.plugin_data_purge(name)
+            out["rows"], out["skipped_sealed"] = r["deleted"], r["skipped_sealed"]
+        except Exception as e:
+            logger.warning(f"[PLUGINS] purge {name}: chat rows not reached: {e}")
+        # A LIVE plugin holds the loader's PluginState singleton with the
+        # whole file in memory — unlinking the file alone would let its next
+        # save() rewrite everything back (the hand-delete trap). Empty the
+        # instance first; it stays the shared singleton, now blank.
+        with self._plugin_state_cache_lock:
+            inst = self._plugin_state_cache.get(name)
+        if inst is not None:
+            try:
+                inst.clear()
+            except Exception as e:
+                logger.warning(f"[PLUGINS] purge {name}: live state not cleared: {e}")
+        state_file = PLUGIN_STATE_DIR / f"{name}.json"
+        if state_file.exists():
+            state_file.unlink(missing_ok=True)
+            out["files"] += 1
+        # Sweep sibling files/dirs in plugin_state whose name starts with
+        # the plugin name (+ '-' or '_' separator). Catches conventions
+        # like `{name}-logs/`, `{name}_sessions/`, `{name}-sessions.json`.
+        # Without this, e.g. uninstalling telegram leaves
+        # `telegram_sessions/` with live credentials on disk (H5).
+        try:
+            for prefix in (f"{name}-", f"{name}_"):
+                for extra in PLUGIN_STATE_DIR.glob(f"{prefix}*"):
+                    if self._owned_by_other(name, extra.name):
+                        continue
+                    try:
+                        if extra.is_dir():
+                            _rmtree_robust(extra)
+                        else:
+                            extra.unlink()
+                        out["files"] += 1
+                        logger.info(f"[PLUGINS] purge: removed sibling {extra.name}")
+                    except Exception as e:
+                        logger.warning(f"[PLUGINS] Could not remove {extra}: {e}")
+        except Exception as e:
+            logger.warning(f"[PLUGINS] purge sibling sweep failed: {e}")
+        logger.info(f"[PLUGINS] purged data for {name}: {out}")
+        return out
+
     def uninstall_plugin(self, name: str):
         """Fully remove a user plugin — unload, delete files, settings, and state."""
         info = self._plugins.get(name)
@@ -1443,9 +2105,9 @@ class PluginLoader:
         if info["band"] != "user":
             raise ValueError(f"Cannot uninstall system plugin: {name}")
 
-        # Unload if loaded
-        if info.get("loaded"):
-            self.unload_plugin(name)
+        # Unload whatever it registered, "loaded" or not: a half-failed load
+        # left live registrations on a plugin marked unloaded (hunt 21).
+        self.unload_plugin(name, forget=True)
 
         # Best-effort conda env cleanup in the background — multi-GB envs take
         # tens of seconds to remove and nothing else will ever reclaim them
@@ -1462,8 +2124,15 @@ class PluginLoader:
         with self._lock:
             self._plugins.pop(name, None)
 
+        # A user copy SHADOWING a shipped plugin of the same name (a local
+        # fork): its settings, state and chat rows are the shipped plugin's
+        # too, so uninstall removes the copy and keeps all of them; the
+        # shipped one takes its place (hunt 21: it wiped the shipped data).
+        shadowed = (SYSTEM_PLUGINS_DIR / name).is_dir()
+
         # Remove from enabled list on disk
-        self._remove_from_enabled_list([name])
+        if not shadowed:
+            self._remove_from_enabled_list([name])
 
         # Delete plugin directory (use actual path, not name — they may differ)
         plugin_dir = info["path"] if info else USER_PLUGINS_DIR / name
@@ -1476,32 +2145,23 @@ class PluginLoader:
         if prev_dir.exists():
             _rmtree_robust(prev_dir)
 
+        if shadowed:
+            with self._plugin_state_cache_lock:
+                self._plugin_state_cache.pop(name, None)
+            logger.info(f"[PLUGINS] Uninstalled the user copy of {name}; the shipped {name} is back, its data kept")
+            try:
+                self.rescan()
+            except Exception as e:
+                logger.warning(f"[PLUGINS] rescan after removing {name}'s user copy: {e}")
+            return
+
         # Delete settings
         settings_file = PROJECT_ROOT / "user" / "webui" / "plugins" / f"{name}.json"
         settings_file.unlink(missing_ok=True)
 
-        # Delete state
-        state_file = PLUGIN_STATE_DIR / f"{name}.json"
-        state_file.unlink(missing_ok=True)
-
-        # Sweep sibling files/dirs in plugin_state whose name starts with
-        # the plugin name (+ '-' or '_' separator). Catches conventions
-        # like `{name}-logs/`, `{name}_sessions/`, `{name}-sessions.json`.
-        # Without this, e.g. uninstalling telegram leaves
-        # `telegram_sessions/` with live credentials on disk (H5).
-        try:
-            for prefix in (f"{name}-", f"{name}_"):
-                for extra in PLUGIN_STATE_DIR.glob(f"{prefix}*"):
-                    try:
-                        if extra.is_dir():
-                            _rmtree_robust(extra)
-                        else:
-                            extra.unlink()
-                        logger.info(f"[PLUGINS] Uninstall: removed sibling {extra.name}")
-                    except Exception as e:
-                        logger.warning(f"[PLUGINS] Could not remove {extra}: {e}")
-        except Exception as e:
-            logger.warning(f"[PLUGINS] Uninstall sibling sweep failed: {e}")
+        # Delete state — the file, its siblings, AND the plugin's chat rows
+        # (the purge lever; uninstall is its first caller).
+        self.purge_plugin_data(name)
 
         # Manifest-declared extra cleanup paths — for plugins whose state
         # files/dirs DON'T follow the `{name}-*` convention (e.g. Google
@@ -1567,7 +2227,7 @@ class PluginLoader:
                     rel_in_state = candidate.relative_to(plugin_state_root)
                     first_seg = rel_in_state.parts[0] if rel_in_state.parts else ""
                     if not (first_seg == name or first_seg.startswith(f"{name}-")
-                            or first_seg.startswith(f"{name}_")):
+                            or first_seg.startswith(f"{name}_")) or self._owned_by_other(name, first_seg):
                         logger.warning(
                             f"[PLUGINS] Uninstall cleanup REFUSED — state path "
                             f"must start with plugin name '{name}': {rel}"
@@ -1681,7 +2341,7 @@ class PluginLoader:
             for sched in schedules:
                 try:
                     task = self._scheduler.create_task(
-                        self._sched_task_def(name, sched, plugin_dir))
+                        self._sched_task_def(name, sched, plugin_dir), trusted=True)
                     task_ids.append(task["id"])
                     logger.info(f"[PLUGINS] Deferred schedule registration: '{sched.get('name')}' for {name}")
                 except Exception as e:
@@ -1689,57 +2349,59 @@ class PluginLoader:
                     logger.error(f"[PLUGINS] Failed deferred schedule for {name}: {e}")
             info["schedule_task_ids"] = task_ids
 
-    def _reactivate_plugin_providers(self):
-        """Re-trigger provider switches for TTS/STT if they point to a now-available plugin provider.
+    # Systems whose live provider core hot-swaps without touching the saved
+    # setting: (setting key, live-instance getter, runtime switch on system).
+    # Embedding isn't here: its switch carries re-embed interlocks and no
+    # plugin provides one, so it keeps the persisted-'none' reset on unload.
+    _LIVE_PROVIDERS = {
+        "tts": ("TTS_PROVIDER", lambda s: getattr(getattr(s, "tts", None), "provider", None),
+                "switch_tts_provider"),
+        "stt": ("STT_PROVIDER", lambda s: getattr(s, "whisper_client", None),
+                "switch_stt_provider"),
+    }
 
-        At boot, system init runs before plugins load. If TTS_PROVIDER=elevenlabs
-        but the plugin hasn't registered yet, TTS falls back to null. After plugins
-        load and set_scheduler is called (from start_server), we re-check and switch
-        if the provider is now available.
-        """
+    @staticmethod
+    def _live_system():
+        """The running system, or None before it exists (boot scan, tests)."""
         try:
-            import config as cfg
             from core.api_fastapi import get_system
+            return get_system()
+        except Exception:
+            return None
+
+    def _reactivate_plugin_providers(self):
+        """Bind each live TTS/STT provider to the CURRENTLY registered class of
+        the plugin provider its setting names.
+
+        One rule for every leg: boot (system init runs before plugins load, so
+        the live provider starts null) and every out-of-scan (re)load through
+        _fire_plugins_ready — reload, env build, dev watcher, update, revert,
+        toggle-on. A reload re-execs provider.py into a NEW class while the
+        live instance is the old one or null (unload detached it). A provider
+        whose plugin isn't loaded stays unbound: silent, choice kept.
+        """
+        system = self._live_system()
+        if system is None:
+            logger.debug("[PLUGINS] Provider reactivation skipped: system not available yet")
+            return
+        import config as cfg
+        for system_name, (key_name, live_of, switch_name) in self._LIVE_PROVIDERS.items():
             try:
-                system = get_system()
-            except Exception:
-                logger.debug("[PLUGINS] Provider reactivation skipped: system not available yet")
-                return
-
-            # TTS
-            tts_key = getattr(cfg, 'TTS_PROVIDER', 'none')
-            if tts_key and tts_key != 'none':
-                from core.tts.providers import tts_registry
-                if tts_registry.has_key(tts_key):
-                    current = getattr(system.tts, 'provider', None)
-                    from core.tts.providers.null import NullTTSProvider
-                    if isinstance(current, NullTTSProvider) or current is None:
-                        logger.info(f"[PLUGINS] Re-activating TTS provider '{tts_key}' (was null at boot)")
-                        system.switch_tts_provider(tts_key)
-                        # switch_tts_provider now re-applies chat settings
-                        # internally (Wolf-Claude finding 2026-04-21), so the
-                        # persona voice survives plugin-driven late activation
-                        # without a second call here.
-                        # Notify frontend so voice dropdown and speed range refresh
-                        try:
-                            from core.event_bus import publish, Events
-                            publish(Events.SETTINGS_CHANGED, {"key": "TTS_PROVIDER", "value": tts_key})
-                        except Exception:
-                            pass
-
-            # STT
-            stt_key = getattr(cfg, 'STT_PROVIDER', 'none')
-            if stt_key and stt_key != 'none':
-                from core.stt.providers import stt_registry
-                if stt_registry.has_key(stt_key):
-                    from core.stt.stt_null import NullWhisperClient
-                    current = getattr(system, 'whisper_client', None)
-                    if isinstance(current, NullWhisperClient) or current is None:
-                        logger.info(f"[PLUGINS] Re-activating STT provider '{stt_key}' (was null at boot)")
-                        system.switch_stt_provider(stt_key)
-
-        except Exception as e:
-            logger.debug(f"[PLUGINS] Provider reactivation skipped: {e}")
+                key = getattr(cfg, key_name, 'none')
+                registry = self._get_provider_registry(system_name)
+                entry = registry.get_entry(key) if registry and key and key != 'none' else None
+                if not entry or not entry.get('plugin_name'):
+                    continue            # core provider (never unloads) or plugin not loaded
+                if type(live_of(system)) is entry['class']:
+                    continue
+                logger.info(f"[PLUGINS] Binding {system_name.upper()} provider '{key}' to its loaded class")
+                getattr(system, switch_name)(key)
+                # switch_tts_provider re-applies the chat's voice itself; tell
+                # the frontend so the voice dropdown and speed range refresh.
+                from core.event_bus import publish, Events
+                publish(Events.SETTINGS_CHANGED, {"key": key_name, "value": key})
+            except Exception as e:
+                logger.warning(f"[PLUGINS] {system_name} provider rebind failed: {e!r}")
 
     def _start_pending_daemons(self):
         """Start daemon threads for plugins that were loaded before scheduler was ready."""
@@ -1790,16 +2452,30 @@ class PluginLoader:
 
         from core.process_manager import ProcessManager, kill_process_on_port
         python = sys.executable
+        from core import plugin_envs
+        if plugin_envs.platform_refusal(manifest):
+            info["services_blocked"] = "unsupported"
+            logger.info(f"[PLUGINS] {name}: services not started — {plugin_envs.platform_refusal(manifest)}")
+            return
+        if plugin_envs.client_mode(manifest, self.get_plugin_settings(name)):
+            info["services_blocked"] = "client"
+            logger.info(f"[PLUGINS] {name}: client only — its services run on another computer")
+            return
         if env_spec:
-            from core import plugin_envs
             status = plugin_envs.env_status(name, env_spec)
             if status != "ready":
                 info["services_blocked"] = status
                 logger.warning(f"[PLUGINS] {name}: services not started — env {status}")
                 return
             python = str(plugin_envs.env_python(name))
+        # after the environment: a voice that still needs its Build must say so
+        if self._voice_idle(manifest):
+            info["services_blocked"] = "idle"
+            logger.info(f"[PLUGINS] {name}: its voice is not the one in use — services not started")
+            return
 
-        managers = {}
+        from core import service_health
+        managers, watches = {}, {}
         settings = self.get_plugin_settings(name)
         for svc in services:
             svc_name = svc.get("name", "service")
@@ -1833,13 +2509,18 @@ class PluginLoader:
                 # Never kill/claim Sapphire's own ports — a typo'd plugin port
                 # setting must not SIGTERM the web UI, TTS server, or proxy.
                 import config
-                core_ports = {int(getattr(config, k, 0) or 0)
-                              for k in ("WEB_UI_PORT", "TTS_SERVER_PORT", "SOCKS_PORT")} - {0}
+                core_ports = set()
+                for k in ("WEB_UI_PORT", "TTS_SERVER_PORT", "SOCKS_PORT"):
+                    try:
+                        core_ports.add(int(getattr(config, k, 0) or 0))
+                    except (TypeError, ValueError):
+                        pass                       # a junk value (SOCKS fails closed on it) guards no port
+                core_ports -= {0}
                 if port in core_ports:
                     logger.error(f"[PLUGINS] Service port {port} for '{name}' is a Sapphire core port — service NOT started (fix the plugin's port setting)")
                     continue
                 try:
-                    kill_process_on_port(port)
+                    kill_process_on_port(port, owner=str(PROJECT_ROOT))
                 except Exception:
                     pass
 
@@ -1847,6 +2528,7 @@ class PluginLoader:
                 env = dict(os.environ)
                 env["SAPPHIRE_PLUGIN"] = plugin
                 env["SAPPHIRE_ROOT"] = str(PROJECT_ROOT)
+                env.setdefault("PYTHONUTF8", "1")   # Windows: open() and the log file in UTF-8, not cp1252
                 if service_port:
                     env["SAPPHIRE_SERVICE_PORT"] = str(service_port)
                 try:
@@ -1866,11 +2548,16 @@ class PluginLoader:
                 if svc.get("restart", True):
                     pm.monitor_and_restart(check_interval=10)
                 managers[svc_name] = pm
+                url = service_health.health_url(svc, port)
+                if url:
+                    watches[svc_name] = service_health.Watch(
+                        name, svc_name, manifest.get("short_display_name") or name, url, pm.is_running)
                 port_note = f" (port {port})" if port else ""
                 logger.info(f"[PLUGINS] Started service '{svc_name}' for {name}{port_note}")
 
         if managers:
             info["service_managers"] = managers
+            info["service_watches"] = watches
             info.pop("services_blocked", None)
 
     def _stop_services(self, name: str):
@@ -1878,6 +2565,8 @@ class PluginLoader:
         info = self._plugins.get(name)
         if not info:
             return
+        for watch in (info.pop("service_watches", None) or {}).values():
+            watch.stop()
         managers = info.pop("service_managers", None) or {}
         for svc_name, pm in managers.items():
             try:
@@ -1885,6 +2574,71 @@ class PluginLoader:
                 logger.info(f"[PLUGINS] Stopped service '{svc_name}' for {name}")
             except Exception as e:
                 logger.warning(f"[PLUGINS] Failed to stop service '{svc_name}' for {name}: {e}")
+
+    def restart_services(self, name: str):
+        """Stop then start a plugin's subprocess services: the door a plugin
+        uses for its own (a fetch retried, a model changed). Blocks while they
+        stop, so call it off the event loop."""
+        self._stop_services(name)
+        self._start_services(name)
+
+    def sync_client_mode(self, name: str):
+        """A settings save may have flipped client mode: stop the services it
+        turned off, start the ones it turned back on. Blocks while they stop."""
+        info = self._plugins.get(name)
+        if not info or not info.get("loaded") or not self._scheduler:
+            return
+        from core import plugin_envs
+        client = plugin_envs.client_mode(info["manifest"], self.get_plugin_settings(name))
+        if client and info.get("service_managers"):
+            self._stop_services(name)
+            info["services_blocked"] = "client"
+            logger.info(f"[PLUGINS] {name}: client only — services stopped")
+        elif not client and info.get("services_blocked") == "client":
+            info.pop("services_blocked", None)
+            self._start_services(name)
+
+    def _voice_idle(self, manifest) -> bool:
+        """True for a plugin that brings a voice (a `tts` provider) which is
+        not the voice in use: its services are that voice's model server, and
+        one nobody speaks through only holds memory (Audio8 kept 2.9 GB of
+        VRAM under Kokoro, 2026-11-15). The voice in use is what the last
+        switch asked for, else the setting (boot)."""
+        decl = ((manifest.get("capabilities") or {}).get("providers") or {}).get("tts")
+        if not isinstance(decl, dict) or not decl.get("key"):
+            return False
+        active = getattr(self, "_voice_in_use", None)
+        if active is None:
+            import config
+            active = getattr(config, "TTS_PROVIDER", "none")
+        return decl["key"] != active
+
+    def sync_voice_services(self, active):
+        """The voice changed to `active` (a provider key, or 'none'): the
+        services of a plugin whose voice it is start, every other voice
+        plugin's stop. Blocks while they stop: call it off the event loop."""
+        self._voice_in_use = active or "none"
+        with self._lock:
+            names = list(self._plugins.keys())
+        for name in names:
+            info = self._plugins.get(name)
+            if not info or not info.get("loaded") or not self._scheduler:
+                continue
+            manifest = info["manifest"]
+            caps = manifest.get("capabilities") or {}
+            if not caps.get("services") or not isinstance((caps.get("providers") or {}).get("tts"), dict):
+                continue
+            try:
+                if self._voice_idle(manifest):
+                    if info.get("service_managers"):
+                        self._stop_services(name)
+                        info["services_blocked"] = "idle"
+                        logger.info(f"[PLUGINS] {name}: its voice is no longer in use — services stopped")
+                elif not info.get("service_managers") and info.get("services_blocked") in (None, "idle"):
+                    info.pop("services_blocked", None)
+                    self._start_services(name)
+            except Exception as e:
+                logger.error(f"[PLUGINS] {name}: services not synced to the voice: {e}", exc_info=True)
 
     def _start_pending_services(self):
         """Start services for plugins loaded before boot completed (mirrors daemons)."""
@@ -1920,7 +2674,17 @@ class PluginLoader:
         result = {"required": bool(env_spec), "has_services": bool(services)}
         if env_spec:
             from core import plugin_envs
-            result["state"] = plugin_envs.env_status(name, env_spec)
+            why = plugin_envs.platform_refusal(manifest)
+            if why:
+                result["state"] = "unsupported"
+                result["why"] = why
+            elif plugin_envs.client_mode(manifest, self.get_plugin_settings(name)):
+                result["state"] = "client"
+            else:
+                result["state"] = plugin_envs.env_status(name, env_spec)
+            client = env_spec.get("client")
+            if isinstance(client, dict) and client.get("setting"):
+                result["client"] = {k: str(client.get(k) or "") for k in ("setting", "label", "help")}
             result["env_name"] = plugin_envs.env_name(name)
             b = plugin_envs.build_state(name)
             if b:
@@ -1928,10 +2692,13 @@ class PluginLoader:
                                    "error": b.get("error")}
         if services:
             managers = info.get("service_managers") or {}
+            watches = info.get("service_watches") or {}
             result["services"] = [{
                 "name": s.get("name", "service"),
                 "running": bool(managers.get(s.get("name", "service"))
                                 and managers[s.get("name", "service")].is_running()),
+                "health": (watches[s.get("name", "service")].snapshot()
+                           if s.get("name", "service") in watches else None),
             } for s in services]
             if info.get("services_blocked"):
                 result["services_blocked"] = info["services_blocked"]
@@ -2059,7 +2826,7 @@ class PluginLoader:
 
         for name in removed:
             logger.info(f"[PLUGINS] Rescan: plugin '{name}' removed from disk, unloading")
-            self.unload_plugin(name)
+            self.unload_plugin(name, forget=True)
             with self._lock:
                 self._plugins.pop(name, None)
 
@@ -2074,7 +2841,14 @@ class PluginLoader:
         registered = []
         # Cache namespaces per file so multiple handlers from the same file share state
         ns_cache = {}
+        if not isinstance(routes, list):
+            logger.warning(f"[PLUGINS] {name}: capabilities.routes must be a list")
+            return
         for route_def in routes:
+            if not isinstance(route_def, dict) or not all(isinstance(route_def.get(k, ""), str)
+                                                          for k in ("method", "path", "handler")):
+                logger.warning(f"[PLUGINS] {name}: a route entry must be {{\"method\", \"path\", \"handler\"}} strings")
+                continue
             method = route_def.get("method", "GET").upper()
             path = route_def.get("path", "")
             handler_ref = route_def.get("handler", "")
@@ -2112,8 +2886,17 @@ class PluginLoader:
             regex_pattern = re.sub(r'\{(\w+)\}', r'(?P<\1>[^/]+)', path)
             compiled = re.compile(f'^{regex_pattern}$')
 
-            registered.append((method, compiled, param_names, handler_func))
-            logger.debug(f"[PLUGINS] Registered route: {method} /api/plugin/{name}/{path}")
+            # Route options the dispatcher reads (2026-10-10). `media`: a door
+            # that hands file bytes to a <video>, <audio> or <img> — a seeking
+            # player fires Range requests in bursts and a thumbnail grid is one
+            # GET per tile, so a media GET is not metered like an API call.
+            # `live` (2026-11-11): a viewer's feed or the status it polls (a face
+            # stream, a panel's few-second poll): two panels and a Watch burst
+            # past the GET meter and showed "status unavailable".
+            opts = {'media': bool(route_def.get('media')), 'live': bool(route_def.get('live'))}
+            registered.append((method, compiled, param_names, handler_func, opts))
+            logger.debug(f"[PLUGINS] Registered route: {method} /api/plugin/{name}/{path}"
+                         f"{' (media)' if opts['media'] else ''}{' (live)' if opts['live'] else ''}")
 
         if registered:
             with self._lock:
@@ -2126,20 +2909,87 @@ class PluginLoader:
                 del self._routes[name]
                 logger.debug(f"[PLUGINS] Unregistered routes for: {name}")
 
-    def get_route_handler(self, plugin_name: str, method: str, path: str) -> Optional[Tuple[Callable, dict]]:
-        """Find a matching route handler. Returns (handler_func, path_params) or None."""
+    def _register_sockets(self, name: str, plugin_dir: Path, sockets: list):
+        """Register WebSocket handlers declared in the manifest:
+        [{"path": "view", "handler": "routes/view.py:view"}] -> /ws/plugin/<name>/view.
+        A handler is `async def view(websocket, settings)`; core has already
+        checked the login and the Origin and accepted the socket."""
+        found = {}
+        ns_cache = {}
+        if not isinstance(sockets, list):
+            logger.warning(f"[PLUGINS] {name}: capabilities.sockets must be a list")
+            return
+        for sock in sockets:
+            if not isinstance(sock, dict) or not isinstance(sock.get("handler", ""), str):
+                logger.warning(f"[PLUGINS] {name}: a socket entry must be {{\"path\": ..., \"handler\": \"file.py:fn\"}}")
+                continue
+            path = str(sock.get("path", "")).strip("/")
+            ref = sock.get("handler", "")
+            if not path or not ref:
+                logger.warning(f"[PLUGINS] {name}: socket missing path or handler")
+                continue
+            file_path, _, func_name = ref.rpartition(":") if ":" in ref else (ref, "", "handle")
+            handler = self._load_handler(plugin_dir, file_path, func_name, ns_cache=ns_cache)
+            if not handler:
+                logger.warning(f"[PLUGINS] {name}: failed to load socket handler '{ref}'")
+                continue
+            if not inspect.iscoroutinefunction(handler):
+                logger.warning(f"[PLUGINS] {name}: socket handler '{ref}' must be async def")
+                continue
+            found[path] = handler
+            logger.debug(f"[PLUGINS] Registered socket: /ws/plugin/{name}/{path}")
+        if found:
+            with self._lock:
+                self._sockets[name] = found
+
+    def _unregister_sockets(self, name: str):
+        """Drop a plugin's socket handlers and end its live sockets: a
+        disabled or reloading plugin never keeps old code on an open socket."""
+        with self._lock:
+            self._sockets.pop(name, None)
+            live = self._live_sockets.pop(name, {})
+        for task, loop in live.items():
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass                                   # that loop is already gone
+        if live:
+            logger.info(f"[PLUGINS] {name}: closed {len(live)} open socket(s)")
+
+    def get_socket_handler(self, plugin_name: str, path: str) -> Optional[Callable]:
+        with self._lock:
+            return (self._sockets.get(plugin_name) or {}).get(path.strip("/"))
+
+    def socket_opened(self, plugin_name: str, task, loop, cap: int) -> bool:
+        """Count a live socket's handler task in; False when the plugin is at its cap."""
+        with self._lock:
+            if plugin_name not in self._sockets:
+                return False
+            live = self._live_sockets.setdefault(plugin_name, {})
+            if len(live) >= cap:
+                return False
+            live[task] = loop
+            return True
+
+    def socket_closed(self, plugin_name: str, task):
+        with self._lock:
+            (self._live_sockets.get(plugin_name) or {}).pop(task, None)
+
+    def get_route_handler(self, plugin_name: str, method: str, path: str) -> Optional[Tuple[Callable, dict, dict]]:
+        """Find a matching route handler. Returns (handler_func, path_params,
+        opts) or None; opts = the manifest's route options ({'media': bool, 'live': bool})."""
         with self._lock:
             routes = self._routes.get(plugin_name)
         if not routes:
             return None
 
         method = method.upper()
-        for route_method, pattern, param_names, handler in routes:
+        for route_method, pattern, param_names, handler, opts in routes:
             if route_method != method:
                 continue
             match = pattern.match(path)
             if match:
-                return handler, match.groupdict()
+                return handler, match.groupdict(), opts
         return None
 
     # ── Event source helpers ──
@@ -2165,15 +3015,17 @@ class PluginLoader:
         match at all -> None (the daemon should decline the session)."""
         if not self._scheduler:
             return None
+        from core.continuity.scheduler import live_filter, task_in_active_hours
         catch_all = None
         for task in self._scheduler.find_tasks_by_event(source_name):
             tc = task.get("trigger_config", {})
-            if account is not None and tc.get("account") != account:
+            if account is not None and str(tc.get("account") or "") != str(account):
                 continue
+            if not task_in_active_hours(task):
+                continue                                     # outside its hours it doesn't answer (as every event gate)
             if payload is None:
                 return task                                  # legacy: first match
-            raw = tc.get("filter") if isinstance(tc.get("filter"), dict) else {}
-            task_filter = {k: v for k, v in raw.items() if str(v).strip()}
+            task_filter = live_filter(task)
             if not task_filter:
                 catch_all = catch_all or task
             elif self._scheduler.filter_matches(task_filter, payload,
@@ -2228,6 +3080,15 @@ class PluginLoader:
         if not self._scheduler:
             return []
         return self._scheduler.find_tasks_by_event(source_name)
+
+    def tasks_matching(self, source_name: str, event_obj: dict) -> List[dict]:
+        """The enabled tasks on `source_name` that would answer `event_obj`
+        (account, active hours, filter) — what emit_daemon_event is about to
+        fire, as a read-only question. Empty before the scheduler exists."""
+        if not self._scheduler:
+            return []
+        from core.continuity.scheduler import tasks_matching
+        return tasks_matching(self._scheduler.find_tasks_by_event(source_name), event_obj)
 
     def fire_task(self, task_id: str, payload, *, plugin: str = None) -> dict:
         """A daemon fires ONE named task it owns (S0 doors, 2026-09-21).
@@ -2290,6 +3151,15 @@ class PluginLoader:
             # posted nothing (Discord hunt 2.13.0, rows 3 + 52).
             if result.get("success", False):
                 any_accepted = True
+        # The log row in the notification center (core/notify.py): the source
+        # and the count, never the payload (a daemon's payload is a message).
+        try:
+            from core.notify import notify as _notify
+            _notify(f"Daemon event: {source_name}", 'info',
+                    f"{len(tasks)} task(s) listening, {'accepted' if any_accepted else 'not accepted'}",
+                    source=source_name)
+        except Exception:
+            pass
         return any_accepted
 
     def active_daemon_accounts(self, source_name: str) -> set:
@@ -2335,6 +3205,20 @@ class PluginLoader:
     def get_enabled_plugins(self) -> List[str]:
         """Names of enabled plugins."""
         return [n for n, info in self._plugins.items() if info["enabled"]]
+
+    def report_load_error(self, err: dict):
+        """A boot or load failure the person must see: onto the list (once per
+        'plugin' key) AND onto the bus, where core/notify turns it into a row.
+        The list alone has no reader in the UI - an entry appended after
+        notify.init() without the event was shown nowhere."""
+        if not any(e.get('plugin') == err.get('plugin') and e.get('error') == err.get('error')
+                   for e in self._load_errors):
+            self._load_errors.append(err)
+        try:
+            from core.event_bus import publish, Events
+            publish(Events.PLUGIN_LOAD_ERROR, err)
+        except Exception as e:
+            logger.debug(f"[PLUGINS] load error not published: {e}")
 
     def get_load_errors(self) -> list:
         """Get accumulated plugin load errors (for startup toast display).
@@ -2443,6 +3327,14 @@ class PluginLoader:
         )
         self._watcher_thread.start()
         logger.info("[PLUGINS] File watcher started (dev mode)")
+
+    def stop_all_tools(self):
+        """Every plugin tool module with a shutdown() lets go of what it holds
+        (an open port, a thread). Called at shutdown alongside the daemons; a
+        single plugin's runs in unregister_plugin_tools when it is disabled
+        or reloaded."""
+        if self._function_manager:
+            self._function_manager.shutdown_all_plugin_tools()
 
     def stop_all_daemons(self):
         """Stop all loaded plugin daemons. Must be called before audio/system teardown."""

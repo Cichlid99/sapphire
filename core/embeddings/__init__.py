@@ -5,6 +5,7 @@ import logging
 import os
 import sys
 import threading
+import time
 
 import numpy as np
 import requests
@@ -57,9 +58,14 @@ class LocalEmbedder:
     # ("embeddings disabled because onnxruntime is missing" vs "because the
     # model download failed"). Cleared on successful load.
     load_error: str | None = None
+    # A load that failed is not tried again before this (time.monotonic()):
+    # every embed() used to walk into the same dead download, one stalled
+    # memory save after another. A new embedder (a provider re-pick) starts at 0.
+    RETRY_S = 300
+    _retry_at = 0.0
 
     def _load(self):
-        if self.session is not None:
+        if self.session is not None or time.monotonic() < self._retry_at:
             return
         # Import deps first so a missing native lib (e.g. onnxruntime DLL on
         # Windows without VC++ redist) surfaces distinctly from a model fetch
@@ -109,12 +115,23 @@ class LocalEmbedder:
                     f"Downloading embedding model: {EMBEDDING_MODEL}"
                     + (f" @ revision {rev}" if rev else "")
                 )
-                self.tokenizer = AutoTokenizer.from_pretrained(
-                    EMBEDDING_MODEL, trust_remote_code=True, revision=rev,
-                )
-                model_path = hf_hub_download(
-                    EMBEDDING_MODEL, EMBEDDING_ONNX_FILE, revision=rev,
-                )
+                # One progress row in the notification center (core/notify.py);
+                # the tokenizer is small and rides transformers' own fetch. The
+                # model comes through the download door (core/hf_fetch.py): the
+                # same repo, file and revision, so the same file in the same
+                # cache, but a path that stops moving is ended, the other one
+                # tried, and a failure says why.
+                from core import hf_fetch
+                from core.notify import progress
+                with progress(f"Downloading the embedding model ({EMBEDDING_MODEL})", source='core',
+                              go={'view': 'settings', 'tab': 'embedding'}, key='embedding-model',
+                              done_title='Embedding model ready',
+                              failed_title='Embedding model download failed') as p:
+                    self.tokenizer = AutoTokenizer.from_pretrained(
+                        EMBEDDING_MODEL, trust_remote_code=True, revision=rev,
+                    )
+                    model_path = hf_fetch.fetch(EMBEDDING_MODEL, files=[EMBEDDING_ONNX_FILE],
+                                                revision=rev, handle=p)[0]
 
             self.session = ort.InferenceSession(model_path, providers=['CPUExecutionProvider'])
             self.input_names = [i.name for i in self.session.get_inputs()]
@@ -125,6 +142,7 @@ class LocalEmbedder:
             self.load_error = f"Model fetch/load failed: {e}"
             logger.error(f"Embedding load: {self.load_error}")
             self.session = None
+            self._retry_at = time.monotonic() + self.RETRY_S
 
     def embed(self, texts, prefix='search_document'):
         self._load()
@@ -154,6 +172,24 @@ class LocalEmbedder:
     def available(self):
         self._load()
         return self.session is not None
+
+
+def _private_turn_refuses(url) -> bool:
+    """A private chat's words never go to an embedder off this machine or its
+    LAN (Krem, hunt 21): this turn is private and the embedder is not near.
+    The caller gets None - the row saves unembedded, search falls back to
+    keywords - exactly as for an embedder that is down."""
+    try:
+        from core.chat.function_manager import scope_private
+        if not scope_private.get():
+            return False
+        from core.chat.llm_providers.openai_compat import near_host
+        if near_host(url):
+            return False
+    except Exception:
+        return True                     # can't tell: fail closed
+    logger.info("[embedding] private turn: remote embedder skipped")
+    return True
 
 
 class RemoteEmbedder:
@@ -200,7 +236,7 @@ class RemoteEmbedder:
     def embed(self, texts, prefix='search_document'):
         raw_url = getattr(config, 'EMBEDDING_API_URL', '')
         url = self._normalize_url(raw_url)
-        if not url:
+        if not url or _private_turn_refuses(url):
             return None
         try:
             from core.credentials_manager import credentials
@@ -261,7 +297,7 @@ class SapphireRouterEmbedder:
 
     def embed(self, texts, prefix='search_document'):
         url = self._get_url()
-        if not url:
+        if not url or _private_turn_refuses(url):
             return None
         try:
             headers = {'Content-Type': 'application/json'}
@@ -438,13 +474,17 @@ class EmbeddingRegistry(BaseProviderRegistry):
 
     def __init__(self):
         super().__init__('embedding', 'EMBEDDING_PROVIDER')
-        self.register_core('local', LocalEmbedder, 'Local (Nomic)', is_local=True)
-        self.register_core('api', RemoteEmbedder, 'Remote (Nomic API)', is_local=False)
+        self.register_core('local', LocalEmbedder, 'Local (Nomic)', is_local=True,
+                           description='Nomic on your CPU, free. One model download, then memory search works offline.')
+        self.register_core('api', RemoteEmbedder, 'Remote (Nomic API)', is_local=False,
+                           description='A Nomic server you point at. Sends the text of memories there.')
         # sapphire_router is surfaced in the Settings UI — must be registered here
         # too or selecting it silently falls through to NullEmbedder and every
         # save lands with embedding=NULL. Scout finding, active bug pre-fix.
-        self.register_core('sapphire_router', SapphireRouterEmbedder, 'Sapphire Router', is_local=False)
-        self.register_core('none', NullEmbedder, 'None (disabled)', is_local=True)
+        self.register_core('sapphire_router', SapphireRouterEmbedder, 'Sapphire Router', is_local=False,
+                           description='The managed cloud embedder.')
+        self.register_core('none', NullEmbedder, 'None (disabled)', is_local=True,
+                           description='Text search only; memories still save.')
 
     def register_plugin(self, key, provider_class, display_name, plugin_name, **metadata):
         """Plugin registers a custom provider. Runs static contract validation
@@ -724,6 +764,51 @@ def integrity_report():
             'total': 0, 'matching_active': 0, 'legacy_unstamped': 0,
             'other_stamps': 0, 'by_stamp': [],
         }
+
+    # Mind Palace's chunks, read-only on its file: the swap gate, the
+    # integrity box and the re-embed count walked the classic tables only,
+    # so a palace user swapped providers with no warning (hunt 2026-11-01, C3).
+    try:
+        from contextlib import contextmanager
+        from pathlib import Path as _P
+        from core.fs_utils import ro_uri
+        from core.paths import PROJECT_ROOT
+        _mind = _P(PROJECT_ROOT) / 'user' / 'memory' / 'mind.db'
+
+        @contextmanager
+        def _mind_ro():
+            conn = _sql.connect(ro_uri(_mind), uri=True)
+            try:
+                yield conn
+            finally:
+                conn.close()
+        if _mind.exists():
+            try:
+                with _mind_ro() as conn:
+                    rows = conn.execute(
+                        'SELECT embedding_provider, embedding_dim, COUNT(*) FROM chunks '
+                        'WHERE embedding IS NOT NULL GROUP BY embedding_provider, embedding_dim').fetchall()
+            except _sql.Error as e:
+                # Not zeros: a store that will not open is UNCOUNTED, and the
+                # swap gate must not read that as "nothing to lose" (hunt H12).
+                rows = None
+                report['tables']['palace_chunks'] = {
+                    'total': 0, 'matching_active': 0, 'legacy_unstamped': 0,
+                    'other_stamps': 0, 'by_stamp': [], 'error': str(e)}
+            if rows is not None:
+                t = {'total': 0, 'matching_active': 0, 'legacy_unstamped': 0, 'other_stamps': 0, 'by_stamp': []}
+                for pid, dim, count in rows:
+                    t['total'] += count
+                    t['by_stamp'].append({'provider': pid, 'dim': dim, 'count': count})
+                    if pid is None or dim is None:
+                        t['legacy_unstamped'] += count
+                    elif active_pid and active_dim and pid == active_pid and dim == active_dim:
+                        t['matching_active'] += count
+                    else:
+                        t['other_stamps'] += count
+                report['tables']['palace_chunks'] = t
+    except Exception as e:
+        logger.debug(f"integrity_report: palace scan failed: {e}")
 
     try:
         from plugins.memory.tools import knowledge_tools as _kt

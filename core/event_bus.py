@@ -19,6 +19,7 @@ class EventBus:
         self._async_subscribers: Dict[str, tuple] = {}  # sub_id -> (asyncio.Queue, loop)
         self._replay_buffer: deque = deque(maxlen=replay_size)
         self._subscriber_counter = 0
+        self._hooks = {}                 # event type -> (fn, ...): server-side listeners, see on()
         # sub_ids whose asyncio queue overflowed (marked from the loop thread
         # in _async_put; set ops are GIL-atomic). Publish reaps them (N30).
         self._async_overflow = set()
@@ -34,7 +35,7 @@ class EventBus:
     # would hold a private task response past a lock (Phase 3).
     _EPHEMERAL_TYPES = frozenset({
         "plugin_notice", "voice_turn_start", "voice_turn_chunk",
-        "voice_turn_end", "tts_speak",
+        "voice_turn_tool", "voice_turn_end", "tts_speak",
     })
 
     def publish(self, event_type: str, data: Optional[Dict[str, Any]] = None,
@@ -95,8 +96,40 @@ class EventBus:
             # can't accumulate dead ids.
             self._async_overflow &= set(self._async_subscribers.keys())
 
+        # Server-side listeners (on()): called here, outside the lock. They are
+        # not subscribers: subscriber_count() means "a browser tab is listening".
+        for fn in self._hooks.get(event_type, ()):
+            try:
+                fn(event)
+            except Exception as e:
+                logger.error(f"Listener for {event_type} failed: {e}")
+
         logger.debug(f"Published: {event_type}")
-    
+
+    def on(self, event_types, fn):
+        """Call fn(event) whenever one of these event types is published, on
+        the publisher's thread: fn must return at once (set a flag, wake a
+        worker). For code inside the server that follows events; a browser
+        uses subscribe()."""
+        with self._lock:
+            hooks = dict(self._hooks)
+            for t in event_types:
+                hooks[t] = hooks.get(t, ()) + (fn,)
+            self._hooks = hooks
+
+    def off(self, event_types, fn):
+        """Undo on(): a stopped daemon must not leave its listener behind
+        (a plugin reload would otherwise stack a second copy)."""
+        with self._lock:
+            hooks = dict(self._hooks)
+            for t in event_types:
+                left = tuple(f for f in hooks.get(t, ()) if f is not fn)
+                if left:
+                    hooks[t] = left
+                else:
+                    hooks.pop(t, None)
+            self._hooks = hooks
+
     def _async_put(self, sub_id, aq, event):
         """Runs ON the subscriber's event loop. Catches QueueFull where the
         bus can actually react: the mark is read by the next publish, which
@@ -189,6 +222,12 @@ class EventBus:
         try:
             keepalive_count = 0
             while True:
+                # Overflowed or reaped: events were already dropped. End the
+                # stream so the tab reconnects and resyncs; keepalives would
+                # otherwise hold its stall detector off forever.
+                if sub_id in self._async_overflow or sub_id not in self._async_subscribers:
+                    logger.warning(f"Async subscriber {sub_id} overflowed — closing stream so the tab resyncs")
+                    return
                 try:
                     event = await asyncio.wait_for(aq.get(), timeout=15)
                     yield event
@@ -277,6 +316,7 @@ class Events:
     # blobbing). START: {message_id}. CHUNK: {message_id, text}. END: {message_id}.
     VOICE_TURN_START = "voice_turn_start"
     VOICE_TURN_CHUNK = "voice_turn_chunk"
+    VOICE_TURN_TOOL = "voice_turn_tool"      # phase start|end: a tool call inside an unprompted turn, painted live
     VOICE_TURN_END = "voice_turn_end"
     
     # Tool events
@@ -351,5 +391,17 @@ class Events:
     AGENT_SPAWNED = "agent_spawned"
     AGENT_COMPLETED = "agent_completed"
     AGENT_DISMISSED = "agent_dismissed"
-    AGENT_BATCH_COMPLETE = "agent_batch_complete"
+    AGENT_WAITING = "agent_waiting"        # an agent asked the director something (ids only)
+    AGENT_EVENT = "agent_event"            # a transcript line landed (ids and counts only; ephemeral)
     WORKSPACE_READY = "workspace_ready"
+
+    # Notification center (core/notify.py). A row is born or changes state:
+    # NOTIFICATION; a progress tick: NOTIFICATION_PROGRESS; a toast with no
+    # row: NOTIFICATION_FLASH. All ephemeral: tabs fetch the list on connect.
+    NOTIFICATION = "notification"
+    NOTIFICATION_PROGRESS = "notification_progress"
+    NOTIFICATION_FLASH = "notification_flash"
+    NOTIFICATION_READ = "notification_read"
+    NOTIFICATIONS_READ = "notifications_read"
+    NOTIFICATION_GONE = "notification_gone"
+    NOTIFICATIONS_CLEARED = "notifications_cleared"

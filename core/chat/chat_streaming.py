@@ -4,8 +4,14 @@ import re
 import time
 from typing import Generator, Union, Dict, Any
 import config
-from .chat_tool_calling import strip_ui_markers, _extract_tool_images, filter_to_thinking_only, cap_tool_result_text
+from .chat_tool_calling import strip_ui_markers, _extract_tool_images, filter_to_thinking_only, cap_tool_result_text, bad_args_result, cut_call
+from core.ui_markers import stage_cards, for_browser
+from core import think as _think
 from .llm_providers import LLMResponse, get_generation_params
+from .llm_providers.base import LENGTH_FINISH
+from .llm_errors import explain_finish, is_context_error
+from . import budget
+from core import documents
 from core.event_bus import publish, Events
 from core.hooks import hook_runner, HookEvent
 from core.metrics import metrics as token_metrics
@@ -14,54 +20,40 @@ from core.tts.stream_pump import StreamingTTSPump
 logger = logging.getLogger(__name__)
 
 
-def stamp_private_if_unlocked(session_manager):
-    """Vaulted chats — 'messages control the private marker': an operator
-    turn in a chat while the vault is OPEN marks that chat private (one-way;
-    Chat Manager owns the unmark). Skips: no/locked vault (no private mode),
-    managed mode, already-private, and MODE-TAGGED chats (game/story/
-    librarian/limbo belong to plugin surfaces — talking in a game while
-    unlocked must not vault the game). A stamp failure logs and lets the
-    turn run public (systemic-error posture; matches voice_privacy).
-    Module-level (ruling RM3, 2026-08-15) so the non-streaming operator door
-    (REST /api/chat, wake, body) stamps through the same code."""
+PRIVATE_GATE_WORDS = ("🔒 Private mode is on, but this chat isn't private, so nothing "
+                      "was sent. Pick a private chat or make this one private. "
+                      "To talk here, lock the vault.")
+
+
+def private_gate(session_manager):
+    """THE gate (2026-11-07, replaces the talk-stamp): an operator turn in a
+    PUBLIC chat while the vault is OPEN is refused — returns the refusal
+    words, or None to let the turn run. A private expectation never routes
+    public, and nothing decides privacy for the person: they choose in the
+    app (shared/private-picker.js), which flips the chat through the
+    settings PUT (that encrypts it). Voice can't show a picker, so voice
+    hears these words. Skips: no/locked vault (no private mode), managed
+    mode, already-private, MODE-TAGGED chats (game/story/room/limbo are
+    plugin surfaces, public by nature — Krem 2026-11-07). Reads the
+    override-aware settings, so a by-name operator turn is gated on ITS
+    chat. Unreadable state REFUSES (fail closed)."""
     try:
         from core import prompt_vault
         vs = prompt_vault.vault_status()
         if not (vs.get('exists') and vs.get('unlocked')):
-            return
+            return None
         from core.settings_manager import settings as sm_settings
         if sm_settings.is_managed():
-            return
-        sm = session_manager
-        # Name captured BEFORE the write (vault hunt R5 family): if an
-        # eviction retargets the active chat mid-stamp, expected_active
-        # makes the store refuse rather than mark the landing chat.
-        # F1 (2026-09-08): a by-name operator turn stamps ITS chat — the
-        # override-aware name + settings, written by name when the pointer
-        # is elsewhere.
-        active = sm.get_active_chat_name()
-        # Minimal session managers (tests, doubles) may lack the override
-        # resolver — the stamp then means the active chat, as it always did.
-        _eff = getattr(sm, '_effective_chat_name', None)
-        name = _eff() if callable(_eff) else None
-        if not isinstance(name, str) or not name:
-            name = active
-        cur = sm.get_chat_settings()
+            return None
+        cur = session_manager.get_chat_settings() or {}
         if cur.get('private_chat') or cur.get('mode'):
-            return
-        if name and name != active:
-            ok = bool(sm.set_named_chat_settings(name, {'private_chat': True}))
-        else:
-            ok = bool(sm.update_chat_settings({'private_chat': True},
-                                              expected_active=name))
-        if ok:
-            # No name in the log — it just became a secret (ruling F3).
-            logger.info("[VAULT] chat marked private — spoke while vault open")
-            publish(Events.CHAT_SETTINGS_CHANGED,
-                    {"chat": name, "settings": {"private_chat": True},
-                     "origin": None})
+            return None
+        logger.info("[VAULT] turn refused — public chat while the vault is open")
+        return PRIVATE_GATE_WORDS
     except Exception as e:
-        logger.warning(f"[VAULT] talk-stamp failed — turn runs unstamped: {e}")
+        logger.warning(f"[VAULT] private gate couldn't check — turn refused: {e}")
+        return ("🔒 Couldn't check whether this chat is private, so nothing was "
+                "sent. Try again in a moment.")
 
 
 def _stash_pasted(images):
@@ -80,6 +72,55 @@ def _stash_pasted(images):
     return out
 
 
+
+def usage_metadata(provider_key, model, response, content, thinking, start, end):
+    """The metrics block an assistant row carries (the ui.js footer): the
+    provider's usage when it sent one, else chars/4 estimates. ONE builder:
+    the chat turn, the forced final and the game room's seat all stamp it."""
+    usage = getattr(response, 'usage', None) if response else None
+    thinking_tokens = len(thinking) // 4 if thinking else 0
+    if usage:
+        content_tokens = usage.get("completion_tokens", 0)
+        prompt_tokens = usage.get("prompt_tokens", 0)
+        total_tokens = usage.get("total_tokens", 0)
+    else:
+        content_tokens = len(content) // 4 if content else 0
+        prompt_tokens = 0
+        total_tokens = content_tokens + thinking_tokens
+    duration = round(end - start, 2)
+    meta = {
+        "provider": provider_key,
+        "model": model,
+        "start_time": time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(start)),
+        "end_time": time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(end)),
+        "duration_seconds": duration,
+        "tokens": {
+            "content": content_tokens,
+            "thinking": thinking_tokens,
+            "prompt": prompt_tokens,
+            "total": total_tokens,
+            "estimated": not usage
+        },
+        "tokens_per_second": round(content_tokens / duration, 1) if duration > 0 else 0
+    }
+    for k in ("cache_read_tokens", "cache_write_tokens"):
+        if usage and usage.get(k):
+            meta["tokens"][k] = usage[k]
+    return meta
+
+
+def _stamp_finish(metadata, finish, content, provider_key, note=True):
+    """A row's metadata learns how its generation ended: `finish`, plus the
+    cutoff words (llm_errors.explain_finish, ui.js renders them) when that was
+    the reply token ceiling. The one stamp every row builder here calls."""
+    if metadata is None or not finish:
+        return
+    metadata["finish"] = finish
+    cutoff = (explain_finish(finish, bool((_think.split(content)[0] or '').strip()), provider_key,
+                             metadata.get("model")) if note else None)
+    if cutoff:
+        metadata["cutoff"] = cutoff
+
 class StreamingChat:
     def __init__(self, main_chat):
         self.main_chat = main_chat
@@ -97,6 +138,11 @@ class StreamingChat:
         # the streaming-TTS drain may still be running. begin_stream(exclusive)
         # stops counting a stream as live once this is set. See _emit_llm_done.
         self.llm_done = False
+        # Every history write of this turn is behind it (end of chat_stream's
+        # finally). A STOPPED stream holds its chat until then, so a Send right
+        # after Stop can't land inside its open tool cycle (ChatManager._live).
+        self.writes_done = False
+        self._my_tool_ids = set()   # tool_call ids THIS stream wrote: cleanup closes only these
         self._typing_ended = False
         self.ephemeral = False
         self.is_streaming = False
@@ -109,6 +155,11 @@ class StreamingChat:
         # set to a non-active chat (a phone call), the turn runs a per-stream brain
         # override so it reads/writes ITS chat, not the UI's active one.
         self.target_chat = None
+        # A caller-built brain (core/rooms.py, 2026-10-11): a complete stream-brain
+        # carrier the A1 block installs INSTEAD of the target chat's stored
+        # settings. Set alongside target_chat; the engine runs it and, on an
+        # ephemeral carrier, persists nothing.
+        self.brain = None
 
     def _effective_enabled_tools(self):
         """A1: the tool list for THIS turn — a per-stream override's tools when the
@@ -122,6 +173,54 @@ class StreamingChat:
         except Exception:
             pass
         return self.main_chat.function_manager.enabled_tools
+
+    def _add_user(self, content, **kw):
+        """The turn's user row, written: from here an error row follows it."""
+        self._user_row_pending = None
+        return self.main_chat.session_manager.add_user_message(content, **kw)
+
+    def _keep_partial(self, e, provider_key, partial, thinking=None):
+        """A turn that died after some of the reply streamed keeps it: the
+        prose as a real reply (she sees it, Continue can finish it) with the
+        failure as its note (metadata.cutoff, the amber line), not an error
+        row in its place. The person deletes it if they want (Krem, hunt 20).
+        True when it was saved."""
+        partial = (partial or '').strip()
+        if not partial or self.llm_done:        # llm_done: her row is already written
+            return False
+        from core.chat.llm_errors import history_row
+        try:
+            sm = self.main_chat.session_manager
+            if sm._in_tool_cycle:
+                self._close_dangling_tool_calls()
+            words, _meta = history_row(e, provider_key)
+            sm.add_assistant_final(content=partial, thinking=thinking or None,
+                                   metadata={'cutoff': f"{words} What came before it is kept."})
+            return True
+        except Exception as se:
+            logger.warning(f"[STREAMING] partial reply not kept: {se}")
+            return False
+
+    def _save_error_row(self, e, provider_key):
+        """A failed turn's row: plain words that show, the raw text under its
+        Details fold, marked so it never reaches the LLM (a model repeats the
+        errors it reads). Also keeps history from ending on a dangling user
+        row. Returns the words.
+
+        A failure before the user row was written (building the prompt, the
+        ghost, a paste) wrote it first now: the error row followed her
+        previous reply, the person's words were lost, and Regen on it redid
+        the turn before (hunt 20)."""
+        from core.chat.llm_errors import history_row
+        pending = getattr(self, '_user_row_pending', None)
+        if pending:
+            try:
+                self._add_user(pending, source=getattr(self, 'turn_source', None))
+            except Exception as ue:
+                logger.warning(f"[STREAMING] the failed turn's user row was not saved: {ue}")
+        text, meta = history_row(e, provider_key)
+        self.main_chat.session_manager.add_assistant_final(text, metadata=meta)
+        return text
 
     def _cleanup_stream(self):
         """Safely close current stream if it exists."""
@@ -148,7 +247,7 @@ class StreamingChat:
             except Exception as e:
                 logger.warning(f"[STREAMING] stop_tts failed: {e}")
 
-    def _emit_llm_done(self, tts_pump):
+    def _emit_llm_done(self, tts_pump, refused=False):
         """The LLM half of the turn is over — history row written, metrics
         saved. Returns the wire event. The audio tail (flush_and_close) can
         take seconds on a slow CPU and nothing that isn't audio should wait
@@ -167,9 +266,13 @@ class StreamingChat:
         # `ephemeral` rides here, not only on `done`: the browser settles the
         # turn at llm_done, so a flag that only arrived on the later `done`
         # was never read (pre-push hunt 2026-09-08, E1#2).
+        # `refused`: the turn never ran (vault, a Continue the provider can't
+        # do). The browser neither speaks nor swaps in the previous reply
+        # as if it were this turn's (hunt 20: a refused Continue re-read it).
         return {"type": "llm_done",
                 "ephemeral": bool(getattr(self, "ephemeral", False)),
-                "tts_streamed": bool(getattr(tts_pump, "_stream_started", False))}
+                "tts_streamed": bool(getattr(tts_pump, "_stream_started", False)),
+                "refused": bool(refused or getattr(self, "_refused", False))}
 
     def _typing_payload(self):
         """AI_TYPING_* payload. `foreign` = this turn's chat is NOT the one
@@ -185,19 +288,24 @@ class StreamingChat:
             active = None
         return {"foreign": bool(tgt) and tgt != active, "chat": tgt or active}
 
-    def _stamp_private_if_unlocked(self):
-        """Streaming-lane wrapper — see stamp_private_if_unlocked below."""
-        stamp_private_if_unlocked(self.main_chat.session_manager)
+    def _private_gate(self):
+        """Streaming-lane wrapper — see private_gate (module level)."""
+        return private_gate(self.main_chat.session_manager)
 
     def _close_dangling_tool_calls(self):
         """Inject dummy tool_results for tool_calls that never got one, so
         provider history stays valid (tool_use without tool_result -> 400).
         Idempotent; call while the tool cycle is still open. Shared by the
-        cancel partial-save and the finally (S1 #2, hunt 2026-08-30)."""
+        cancel partial-save and the finally (S1 #2, hunt 2026-08-30).
+        Only THIS stream's own cycle: when the open one belongs to a newer
+        turn, stamping "[Cancelled]" on its calls mangled that turn (release
+        hunt 2026-11-06). True when the open cycle was ours."""
         try:
             msgs = self.main_chat.session_manager._effective_chat().messages
             for msg in reversed(msgs):
                 if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    if not any(tc.get("id") in self._my_tool_ids for tc in msg["tool_calls"]):
+                        return False
                     existing = {m.get("tool_call_id") for m in msgs if m.get("role") == "tool"}
                     for tc in msg["tool_calls"]:
                         tc_id = tc.get("id", "")
@@ -206,9 +314,10 @@ class StreamingChat:
                                 tc_id, tc.get("function", {}).get("name", "unknown"),
                                 "[Cancelled by user]"
                             )
-                    break
+                    return True
         except Exception as e:
             logger.warning(f"[CLEANUP] Failed to inject cancel tool results: {e}")
+        return False
 
     def chat_stream(self, user_input: str, prefill: str = None, skip_user_message: bool = False, images: list = None, files: list = None, continue_from: str = None) -> Generator[Union[str, Dict[str, Any]], None, None]:
         """
@@ -238,6 +347,8 @@ class StreamingChat:
             files: Optional list of {"filename": "...", "text": "..."}
         """
         logger.info(f"[START] [STREAMING START] cancel_flag={self.cancel_flag}, prefill={bool(prefill)}, skip_user={skip_user_message}, continue_from={continue_from!r}, images={len(images) if images else 0}, files={len(files) if files else 0}")
+        # the person's words until their row is written (_save_error_row)
+        self._user_row_pending = None if (skip_user_message or continue_from or not user_input) else user_input
 
         # Publish typing start event. D4: tag the surface so the operator's browser
         # ignores a phone call / background conversation's typing (target_chat set =
@@ -250,8 +361,9 @@ class StreamingChat:
         yield {"type": "stream_started"}
 
         # Streaming TTS pump — emits per-chunk audio SSE events alongside
-        # LLM token content. Inert when TTS_STREAMING_ENABLED is off or
-        # provider lacks supports_streaming. Single pump spans the whole
+        # LLM token content. With TTS_STREAMING_ENABLED off (or an engine
+        # with no streaming door) it holds the reply and emits it whole at
+        # the flush: same events, same hooks. Single pump spans the whole
         # turn (across tool iterations); only the final-content iteration
         # actually feeds it text and closes it. Defined here (outside the
         # main try) so the cleanup-finally can always reach it. The
@@ -271,6 +383,16 @@ class StreamingChat:
             # no double-speak. Must gate HERE, not via tts_stopped: the
             # generator resets tts_stopped just below.
             disabled=bool(getattr(self, "suppress_tts", False)),
+            # A device's turn (cadence.run_turn stream_speech): the pump runs
+            # whatever the streaming switch says, gated by THAT chat's settings.
+            force=bool(getattr(self, "tts_force", False)),
+            chat_settings=getattr(self, "tts_chat_settings", None),
+            # Where the chunks play. A web turn plays here (the browser), so
+            # Settings > Voice > Play speech here governs it; a satellite's
+            # turn (cadence) or a phone's (the conversation driver) stamps
+            # False - elsewhere, never muted by that switch.
+            plays_here=bool(getattr(self, "tts_plays_here", True)),
+            device=str(getattr(self, "tts_device", "") or ""),
         )
         self.tts_pump = tts_pump   # expose for stop_tts() (left-button voice mute)
 
@@ -282,6 +404,7 @@ class StreamingChat:
 
         _brain_token = None   # A1: declared before the try so the finally is always safe
         _reg_chat, _reg_pinned = None, False   # F1: what begin_streaming was told; the finally mirrors it
+        provider_key = None   # named in a failed turn's words (llm_errors)
 
         try:
             # H4 counter, moved to the TOP of the try (vault hunt R3 2026-08-15):
@@ -304,6 +427,7 @@ class StreamingChat:
             self.tts_stopped = False
             self.current_stream = None
             self.ephemeral = False
+            self._refused = False      # set when the turn ends having changed nothing (see _emit_llm_done)
             # begin_stream() stamped the route-accept active chat on us; the
             # gap between that and this generator starting is UNCOUNTED — an
             # eviction may have landed in it.
@@ -327,7 +451,7 @@ class StreamingChat:
                                 "in flight and the active chat changed. "
                                 "Please resend.")
                     yield {"type": "content", "text": _refusal}
-                    yield self._emit_llm_done(tts_pump)
+                    yield self._emit_llm_done(tts_pump, refused=True)
                     yield {"type": "final", "text": _refusal,
                            "cancelled": False, "error": True}
                     return
@@ -342,7 +466,7 @@ class StreamingChat:
                                     "private — unlock the vault to continue "
                                     "here.")
                         yield {"type": "content", "text": _refusal}
-                        yield self._emit_llm_done(tts_pump)
+                        yield self._emit_llm_done(tts_pump, refused=True)
                         yield {"type": "final", "text": _refusal,
                                "cancelled": False, "error": True}
                         return
@@ -358,13 +482,18 @@ class StreamingChat:
             # Alfred greeting, Sapphire brain). Reset in the outer finally.
             _brain_token = None
             _tgt = getattr(self, "target_chat", None)
+            _gate_words = None   # phone/background targets never gate
             if _tgt:
                 _installed = False
                 try:
                     from core.chat import stream_brain
                     from core import prompts as _prompts
-                    sess = self.main_chat.session_manager.make_stream_session(_tgt)
-                    if sess:
+                    # A caller-built brain wins over the chat's stored settings
+                    # (core/rooms.py: a seat's settings, prompt, tools and a
+                    # projected history on an ephemeral carrier, 2026-10-11).
+                    _given = getattr(self, "brain", None)
+                    sess = _given or self.main_chat.session_manager.make_stream_session(_tgt)
+                    if sess and not _given:
                         _pn = sess["settings"].get("prompt", "default")
                         _pd = _prompts.get_prompt(_pn)
                         if not isinstance(_pd, dict):
@@ -376,10 +505,12 @@ class StreamingChat:
                         sess["tools"] = self.main_chat._resolve_toolset_tools(
                             sess["settings"].get("toolset", "all"),
                             sess["settings"].get("extra_toolsets"))
+                    if sess:
                         _brain_token = stream_brain.set_override(sess)
                         _installed = True
                         logger.info(f"[A1] stream brain override → chat '{_tgt}' "
-                                    f"(provider={sess['settings'].get('llm_primary')}, "
+                                    f"({'caller-built' if _given else 'stored'}; "
+                                    f"provider={sess['settings'].get('llm_primary')}, "
                                     f"tools={len(sess['tools']) if sess['tools'] else 0})")
                 except Exception as _e:
                     logger.warning(f"[A1] stream brain override failed for '{_tgt}': {_e}")
@@ -394,48 +525,57 @@ class StreamingChat:
                     _refusal = (f"🔒 Chat '{_tgt}' isn't reachable right now "
                                 f"(missing or sealed) — the turn was not run.")
                     yield {"type": "content", "text": _refusal}
-                    yield self._emit_llm_done(tts_pump)
+                    yield self._emit_llm_done(tts_pump, refused=True)
                     yield {"type": "final", "text": _refusal,
                            "cancelled": False, "error": True}
                     return
                 if getattr(self, "operator_lane", False):
                     # A human typed this by name (a room's bound rail while
                     # the pointer is elsewhere): the operator rulings ride —
-                    # vault idle touch + talk-stamp on THIS chat (mode-
-                    # tagged sessions skip the stamp inside). Phone and
-                    # background lanes never reach here.
+                    # vault idle touch + the private gate on THIS chat (mode-
+                    # tagged sessions pass the gate). Phone and background
+                    # lanes never reach here.
                     try:
                         from core import prompt_vault as _pv_touch
                         _pv_touch.touch()
                     except Exception:
                         pass
-                    self._stamp_private_if_unlocked()
+                    _gate_words = self._private_gate()
             else:
-                # Talk-marks-private (Krem's ruling 2026-08-14): SPEAKING in a
-                # chat while the vault is open stamps it private — reading
-                # never does; the only unmark is Chat Manager. Operator lanes
-                # only: web typing and browser voice both ride target_chat=
-                # None, while phone/background streams carry an explicit
-                # target and never stamp. Runs BEFORE provider selection so
-                # THIS turn already enforces local-only (stamping after would
-                # leak the first turn to a cloud provider).
+                # THE private gate (2026-11-07, replaced talk-marks-private):
+                # an operator turn in a public chat while the vault is open
+                # is refused — the person chooses in the app, nothing
+                # decides for them. Operator lanes only: web typing, browser
+                # voice and wake word ride target_chat=None; phone/background
+                # streams carry an explicit target and never gate. Runs
+                # BEFORE the user row is written, so refused words never
+                # land in the public chat.
                 # An operator turn is USER ACTIVITY for the vault idle clock
                 # (Krem's ruling 2026-08-15): chatting in a private chat must
-                # not read as "idle" to the auto-lock. Phone/background
-                # streams ride the target_chat branch and never touch.
+                # not read as "idle" to the auto-lock.
                 try:
                     from core import prompt_vault as _pv_touch
                     _pv_touch.touch()
                 except Exception:
                     pass
-                self._stamp_private_if_unlocked()
+                _gate_words = self._private_gate()
+
+            if _gate_words:
+                # private_gate first: the web tab opens the picker and
+                # restores the draft; voice hears the words.
+                yield {"type": "private_gate"}
+                yield {"type": "content", "text": _gate_words}
+                yield self._emit_llm_done(tts_pump, refused=True)
+                yield {"type": "final", "text": _gate_words,
+                       "cancelled": False, "error": True}
+                return
 
             # NULL ROOM (2026-09-03): a mode:limbo chat ('backrooms') is the
             # vault-eviction holding room — a pointer parking space, not a
             # conversation. It only ever hosts the active pointer when EVERY
             # chat is private and sealed, so anything said in it is by
             # construction the continuation of a private life in a plaintext
-            # row (the talk-stamp skips mode chats). Refuse the turn — same
+            # row (the private gate passes mode chats). Refuse the turn — same
             # yield-refusal shape as the vault gates above; the outer finally
             # handles end_streaming/AI_TYPING_END. After the A1 install so a
             # stream pinned to the room reads its mode through the override.
@@ -446,11 +586,12 @@ class StreamingChat:
                 _mode = None
             if _mode == 'limbo':
                 logger.info("[LIMBO] turn refused — mode:limbo is a null room")
-                _refusal = ("🔒 Everything you have is in the vault right "
-                            "now. This is just a holding room — create a "
-                            "new chat (or unlock the vault) to talk.")
+                _refusal = ("🔒 Your chats are private and the vault is "
+                            "locked, so this is just a holding room. Unlock "
+                            "the vault with the 🔒 button to get them back, "
+                            "or create a new chat to talk.")
                 yield {"type": "content", "text": _refusal}
-                yield self._emit_llm_done(tts_pump)
+                yield self._emit_llm_done(tts_pump, refused=True)
                 yield {"type": "final", "text": _refusal,
                        "cancelled": False, "error": True}
                 return
@@ -458,8 +599,11 @@ class StreamingChat:
             # Spice rail AFTER the A1 override install: before this, a phone
             # turn's spice cadence read the OPERATOR'S chat settings and turn
             # count (the ContextVar wasn't set yet) and could rewrite the
-            # global prompt from a foreign stream.
-            self.main_chat.refresh_spice_if_needed()
+            # global prompt from a foreign stream. Never under a caller-built
+            # brain: the rail rewrites the GLOBAL prompt and spice state, which
+            # a room's seat must not touch (core/rooms.py, 2026-10-11).
+            if getattr(self, "brain", None) is None:
+                self.main_chat.refresh_spice_if_needed()
 
             # In-place Continue (2026-09-10): the reply's row stays in history.
             # Resolve the prose she resumes from; refuse — nothing touched —
@@ -470,7 +614,7 @@ class StreamingChat:
                     logger.info(f"[CONTINUE] refused — turn {continue_from} is not the chat's last prose row")
                     yield {"type": "notice", "severity": "warning",
                            "message": "Continue works on the last reply only, and only when it ended in prose."}
-                    yield self._emit_llm_done(tts_pump)
+                    yield self._emit_llm_done(tts_pump, refused=True)
                     yield {"type": "final", "text": "", "cancelled": False, "error": True}
                     return
                 skip_user_message = True
@@ -485,7 +629,7 @@ class StreamingChat:
                     response = hook_event.response or ""
                     if response:
                         if not hook_event.ephemeral:
-                            self.main_chat.session_manager.add_user_message(user_input)
+                            self._add_user(user_input, source=getattr(self, 'turn_source', None))
                             self.main_chat.session_manager.add_assistant_final(response)
                         else:
                             self.ephemeral = True
@@ -518,6 +662,12 @@ class StreamingChat:
                 messages[-1]["content"] = prefill.rstrip()
                 messages[-1].pop("thinking", None)
                 messages[-1].pop("thinking_raw", None)
+            # This turn's own row: the person's message - for a Continue, the
+            # question whose reply it resumes. It and all after it stay whole
+            # in every fit (budget.py).
+            _live = messages[-1] if messages else None
+            if continue_from:
+                _live = next((m for m in reversed(messages[:-1]) if budget._is_person(m)), _live)
 
             if not skip_user_message:
                 # Build content list if files or images present, otherwise just text
@@ -545,11 +695,11 @@ class StreamingChat:
                                 part["data"] = img.get("data", "")   # store refused → inline, as before
                             user_content.append(part)
                     if len(user_content) == 1 and user_content[0].get("type") == "text":
-                        self.main_chat.session_manager.add_user_message(user_input)
+                        self._add_user(user_input, source=getattr(self, 'turn_source', None))
                     else:
-                        self.main_chat.session_manager.add_user_message(user_content)
+                        self._add_user(user_content, source=getattr(self, 'turn_source', None))
                 else:
-                    self.main_chat.session_manager.add_user_message(user_input)
+                    self._add_user(user_input, source=getattr(self, 'turn_source', None))
             else:
                 logger.info("[CONTINUE] Skipping user message addition (continuing from existing)")
             
@@ -602,7 +752,9 @@ class StreamingChat:
             # story_act is NEVER_FENCED, so essentially every story turn
             # disarmed it (negspace N4, 2026-08-31).
             def _filtered_enabled_tools():
-                tools = self._effective_enabled_tools()
+                tools = documents.fence_tools(self._effective_enabled_tools(), chat_name,
+                                              self.main_chat.function_manager.all_possible_tools,
+                                              chat_settings.get('rag_context'))
                 try:
                     # NO local import here: binding hook_runner OR HookEvent
                     # locally shadows the module-level names for the WHOLE
@@ -637,6 +789,46 @@ class StreamingChat:
 
             provider_key, provider, model_override = self.main_chat._select_provider()
 
+            # Continue only where the provider really resumes a reply: elsewhere
+            # refuse with words, history untouched (resolve.continues_in_place).
+            # A local server is asked once whether it really does (continues_reply):
+            # one that answers fresh would splice a new reply onto the old row.
+            if continue_from:
+                from .llm_providers.resolve import continues_in_place, display_name
+                why = None
+                if not continues_in_place(provider_key):
+                    why = "can't continue a reply in place"
+                else:
+                    probe = getattr(provider, 'continues_reply', None)
+                    if callable(probe) and probe() is False:
+                        why = "starts a new reply when asked to continue one"
+                if why:
+                    logger.info(f"[CONTINUE] refused - {provider_key} {why}")
+                    yield {"type": "notice", "severity": "warning",
+                           "message": f"{display_name(provider_key)} {why}. "
+                                      f"Ask it to go on in a new message instead."}
+                    yield self._emit_llm_done(tts_pump, refused=True)
+                    yield {"type": "final", "text": "", "cancelled": False, "error": True}
+                    return
+
+            # The chat's documents, now the real window is known (core/documents.py).
+            # For a Continue the person's row is the question, so they sit before it.
+            self.main_chat.insert_documents(
+                messages, _live,
+                user_input if not continue_from else (_live.get('content') if isinstance(_live.get('content'), str) else ''),
+                provider, tools=any(t.get('function', {}).get('name') in documents.TOOL_NAMES for t in enabled_tools))
+
+            # A model with no vision reads a description in place of each stored
+            # image on the wire — pasted this turn or replayed by the vision
+            # window (Settings › Images › Image describer). The caption lives on
+            # the image's row: described once. 2026-09-26.
+            try:
+                from core import image_describe
+                image_describe.caption_blind(messages, provider,
+                                             store=self.main_chat.session_manager)
+            except Exception as e:
+                logger.warning(f"[DESCRIBE] caption pass skipped: {e}")
+
             # Determine effective model (per-chat override or provider default)
             effective_model = model_override if model_override else provider.model
 
@@ -645,7 +837,8 @@ class StreamingChat:
             from core.chat.function_manager import set_tool_context
             set_tool_context(_scopes, chat=chat_name,
                              persona=chat_settings.get('prompt'),
-                             model=effective_model)
+                             model=effective_model,
+                             provider=provider_key)   # the key resolve() picked: is_local needs it (Mind Palace private-model rows)
 
             gen_params = get_generation_params(
                 provider_key,
@@ -663,6 +856,29 @@ class StreamingChat:
                 gen_params['disable_thinking'] = True
                 logger.info("[CONTINUE] Disabled thinking for continue (can't replay signatures)")
 
+            # The one budgeter (core/chat/budget.py): every call below sends what
+            # fit() makes of `messages` - the real window, room for the reply,
+            # expired tool results as one line, the oldest turns out of view.
+            # `messages` itself keeps everything, so each round fits afresh.
+            _fm = self.main_chat.function_manager
+
+            def _expiry(name):
+                meta = _fm.tool_meta(name) if hasattr(_fm, 'tool_meta') else None
+                return meta.get('expires') if isinstance(meta, dict) else False   # False: not loaded, never expires
+
+            try:
+                _label = self.main_chat.session_manager.metrics_chat_label()      # '__private__' for a private chat
+            except Exception:
+                _label = None
+
+            def _fitted(tools):
+                f = budget.fit(messages, tools, provider, provider_key, effective_model,
+                               gen_params.get('max_tokens'), chat=chat_name, live=_live, expiry=_expiry,
+                               label=_label if isinstance(_label, str) else None)
+                gp = gen_params if f.max_tokens == gen_params.get('max_tokens') else {**gen_params, 'max_tokens': f.max_tokens}
+                return f, gp
+            _fit, _ctx_retried = None, False
+
             tool_call_count = 0
             loop_counts = {}  # per-turn per-tool call counts (loop guard); turn-local by design
             # Accumulate token usage across all iterations for final summary
@@ -674,6 +890,8 @@ class StreamingChat:
             current_content = ""
             current_thinking = ""
             metadata = None
+            finish = None          # how the last LLM call ended (finish_reason); rides on the row and on `final`
+            cut_streak, cut_stop = 0, False   # tool-call rounds cut at max_tokens, in a row
 
             for iteration in range(config.MAX_TOOL_ITERATIONS):
                 if self.cancel_flag:
@@ -699,11 +917,12 @@ class StreamingChat:
                 chunk_count = 0  # init BEFORE the try — the except reads it, and creation can raise
 
                 try:
+                    _fit, _gp = _fitted(enabled_tools)
                     logger.info(f"[STREAM] Creating provider stream [{provider.provider_name}] (effective_model={effective_model})")
                     self.current_stream = provider.chat_completion_stream(
-                        messages,
+                        _fit.messages,
                         tools=enabled_tools if enabled_tools else None,
-                        generation_params=gen_params
+                        generation_params=_gp
                     )
                     for event in self.current_stream:
                         chunk_count += 1
@@ -723,7 +942,7 @@ class StreamingChat:
                             text = event.get("text", "")
                             # Close thinking tag if transitioning from think to prose
                             if in_thinking:
-                                yield {"type": "content", "text": "</think>\n\n"}
+                                yield {"type": "content", "text": _think.CLOSE + "\n\n"}
                                 in_thinking = False
                             current_content += text
                             yield {"type": "content", "text": text}
@@ -740,14 +959,14 @@ class StreamingChat:
 
                             # Emit thinking wrapped in tags for UI rendering
                             if not in_thinking:
-                                yield {"type": "content", "text": "<think>"}
+                                yield {"type": "content", "text": _think.OPEN}
                                 in_thinking = True
                             yield {"type": "content", "text": text}
 
                         elif event_type == "tool_call":
                             # Close thinking tag if open before tool calls
                             if in_thinking:
-                                yield {"type": "content", "text": "</think>\n\n"}
+                                yield {"type": "content", "text": _think.CLOSE + "\n\n"}
                                 in_thinking = False
                             
                             idx = event.get("index", 0)
@@ -764,6 +983,8 @@ class StreamingChat:
                                 tool_calls[idx]["function"]["name"] = event["name"]
                             if event.get("arguments"):
                                 tool_calls[idx]["function"]["arguments"] = event["arguments"]
+                            if event.get("extra_content"):   # Gemini thought_signature — rides into history
+                                tool_calls[idx]["extra_content"] = event["extra_content"]
 
                             # Early UI hint: show accordion as soon as we know the tool name
                             # Only for indices within MAX_PARALLEL_TOOLS — excess tools won't execute
@@ -775,7 +996,7 @@ class StreamingChat:
                         elif event_type == "done":
                             # Close thinking tag if still open
                             if in_thinking:
-                                yield {"type": "content", "text": "</think>\n\n"}
+                                yield {"type": "content", "text": _think.CLOSE + "\n\n"}
                                 in_thinking = False
                             
                             final_response = event.get("response")
@@ -788,6 +1009,14 @@ class StreamingChat:
                                 metadata = event["metadata"]
                     
                     logger.info(f"[STREAM] Stream iteration complete ({chunk_count} chunks)")
+                    # how the call ended and how much of it was thinking: the line that tells
+                    # a length-death (a reasoning model thinking to max_tokens, no words) from
+                    # a short answer. The blocking lane has had it since 2026-04-24; here a
+                    # silent turn left nothing to read (room field report, 2026-10-12).
+                    finish = getattr(final_response, 'finish_reason', None)
+                    _said, _thought = _think.split(current_content)
+                    logger.info(f"[STREAM] iteration {iteration + 1} ended: finish={finish or '?'}, "
+                                f"{len(_said)} chars said, {len(_thought) + len(current_thinking)} chars thinking")
                     self._cleanup_stream()
                     
                     if self.cancel_flag:
@@ -812,52 +1041,28 @@ class StreamingChat:
                             except Exception:
                                 pass
                         continue    # burns one tool-iteration slot; messages unchanged
+                    # The server says it's too long though we counted it in: count
+                    # this model heavier and fit again, once (budget.tighten).
+                    if (is_context_error(e) and chunk_count == 0 and not _ctx_retried and not self.cancel_flag
+                            and _fit is not None and _fit.window):     # no window = nothing to fit tighter into
+                        _ctx_retried = True
+                        self._cleanup_stream()
+                        budget.tighten(provider_key, effective_model, provider)
+                        continue
                     logger.error(f"[ERR] [STREAMING] Iteration {iteration + 1} failed: {e}", exc_info=True)
                     self._cleanup_stream()
                     raise
                 
                 # Build metadata if not provided by provider
                 if not metadata:
-                    iteration_end_time = time.time()
-                    gen_start = first_chunk_time or iteration_end_time
-                    duration = round(iteration_end_time - gen_start, 2)
-
-                    # Try real usage from provider response first, fall back to estimate
-                    resp_usage = final_response.usage if final_response and hasattr(final_response, 'usage') else None
-                    if resp_usage:
-                        content_tokens = resp_usage.get("completion_tokens", 0)
-                        prompt_tokens = resp_usage.get("prompt_tokens", 0)
-                        total_tokens = resp_usage.get("total_tokens", 0)
-                        estimated = False
-                    else:
-                        content_tokens = len(current_content) // 4 if current_content else 0
-                        prompt_tokens = 0
-                        total_tokens = content_tokens + (len(current_thinking) // 4 if current_thinking else 0)
-                        estimated = True
-
-                    thinking_tokens = len(current_thinking) // 4 if current_thinking else 0
-
-                    metadata = {
-                        "provider": provider_key,
-                        "model": effective_model,
-                        "start_time": time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(gen_start)),
-                        "end_time": time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(iteration_end_time)),
-                        "duration_seconds": duration,
-                        "tokens": {
-                            "content": content_tokens,
-                            "thinking": thinking_tokens,
-                            "prompt": prompt_tokens,
-                            "total": total_tokens,
-                            "estimated": estimated
-                        },
-                        "tokens_per_second": round(content_tokens / duration, 1) if duration > 0 else 0
-                    }
-                    # Forward cache stats from provider
-                    if resp_usage:
-                        for k in ("cache_read_tokens", "cache_write_tokens"):
-                            if resp_usage.get(k):
-                                metadata["tokens"][k] = resp_usage[k]
+                    metadata = usage_metadata(provider_key, effective_model, final_response, current_content,
+                                              current_thinking, first_chunk_time or time.time(), time.time())
+                budget.learn(_fit, (metadata or {}).get("tokens"))
                 
+                # a tool-call row gets no "Press Continue" note: its bad-args result is the signal
+                _stamp_finish(metadata, finish, (prefill or '') + current_content if has_prefill else current_content,
+                              provider_key, note=not tool_calls)
+
                 # Accumulate tokens across iterations
                 if metadata and metadata.get("tokens"):
                     t = metadata["tokens"]
@@ -875,8 +1080,8 @@ class StreamingChat:
                     try:
                         # effective chat: a phone call's tokens attribute to ITS
                         # chat ('__private__' for private chats — plaintext deposit).
-                        chat_name = self.main_chat.session_manager.metrics_chat_label()
-                        token_metrics.record(chat_name, provider_key, effective_model,
+                        _label = self.main_chat.session_manager.metrics_chat_label()   # never chat_name: the turn reads that after
+                        token_metrics.record(_label, provider_key, effective_model,
                                              call_type, metadata, estimated=estimated)
                     except Exception:
                         pass  # Metrics are best-effort
@@ -912,7 +1117,7 @@ class StreamingChat:
                     # so providers whose reasoning lives in thinking_raw (Claude) are
                     # untouched and never get their prose wrapped. Only `content` changes;
                     # thinking_raw/thinking are preserved. 2026-06-14.
-                    if "<think" in (full_content or "").lower():
+                    if _think.has(full_content):
                         stored_content = filter_to_thinking_only(full_content)
                     else:
                         stored_content = full_content
@@ -933,6 +1138,7 @@ class StreamingChat:
                     })
 
                     # Save to history with new schema
+                    self._my_tool_ids.update(tc.get("id") for tc in tool_calls_to_execute if tc.get("id"))
                     self.main_chat.session_manager.add_assistant_with_tool_calls(
                         content=stored_content,
                         tool_calls=tool_calls_to_execute,
@@ -962,45 +1168,48 @@ class StreamingChat:
                         # sends arguments='' (not '{}') when a tool has no params.
                         # json.loads('') would fail. Treat empty as {} explicitly.
                         # 2026-05-15.
-                        if raw_args == "" or raw_args is None:
-                            function_args = {}
-                        else:
+                        # A response cut at max_tokens right after its last call's name
+                        # leaves '' args: a cut-off call, never a no-arg run (cut_call).
+                        function_args = None
+                        if not cut_call(tool_call, tool_calls, finish):
                             try:
-                                function_args = json.loads(raw_args)
+                                function_args = json.loads(raw_args) if raw_args not in ("", None) else {}
                             except json.JSONDecodeError:
-                                # Mirror the non-streaming path (chat_tool_calling.py:372-385):
-                                # surface the parse error back to the LLM as a tool result
-                                # instead of silently calling the tool with empty args.
-                                # Smaller/quantized models occasionally emit malformed JSON;
-                                # without feedback the LLM can't self-correct and the tool
-                                # runs with default args (potentially destructive for tools
-                                # with permissive defaults). 2026-05-14.
-                                logger.error(
-                                    f"[STREAMING] Failed to parse tool arguments for "
-                                    f"{function_name}: {raw_args!r}"
-                                )
-                                error_result = "Error: Invalid JSON arguments."
-                                # Loop-warn to the LLM only; history keeps raw error.
-                                llm_result = error_result + self.main_chat.function_manager.loop_warn_suffix(function_name, loop_counts)
-                                # CRITICAL: also append to messages — without this, the next
-                                # LLM call sees a tool_use with no matching tool_result and
-                                # Anthropic returns a 400 that kills the whole turn.
-                                # 2026-05-15.
-                                wrapped_err = provider.format_tool_result(
-                                    tool_call_id, function_name, llm_result
-                                )
-                                messages.append(wrapped_err)
-                                self.main_chat.session_manager.add_tool_result(
-                                    tool_call_id, function_name, error_result
-                                )
-                                yield {
-                                    "type": "tool_end",
-                                    "id": tool_call_id,
-                                    "name": function_name,
-                                    "result": error_result,
-                                    "error": True,   # was `is_error` — a key with zero consumers, so the failed tool rendered green (broadsword M-C6)
-                                }
-                                continue
+                                pass
+                        if not isinstance(function_args, dict):
+                            # Mirror the non-streaming path (chat_tool_calling.py:372-385):
+                            # surface the parse error back to the LLM as a tool result
+                            # instead of silently calling the tool with empty args.
+                            # Smaller/quantized models occasionally emit malformed JSON;
+                            # without feedback the LLM can't self-correct and the tool
+                            # runs with default args (potentially destructive for tools
+                            # with permissive defaults). 2026-05-14.
+                            logger.error(
+                                f"[STREAMING] Failed to parse tool arguments for "
+                                f"{function_name} (finish={finish}): {raw_args!r}"
+                            )
+                            error_result = bad_args_result(finish)
+                            # Loop-warn to the LLM only; history keeps raw error.
+                            llm_result = error_result + self.main_chat.function_manager.loop_warn_suffix(function_name, loop_counts)
+                            # CRITICAL: also append to messages — without this, the next
+                            # LLM call sees a tool_use with no matching tool_result and
+                            # Anthropic returns a 400 that kills the whole turn.
+                            # 2026-05-15.
+                            wrapped_err = provider.format_tool_result(
+                                tool_call_id, function_name, llm_result
+                            )
+                            messages.append(wrapped_err)
+                            self.main_chat.session_manager.add_tool_result(
+                                tool_call_id, function_name, error_result, error=True
+                            )
+                            yield {
+                                "type": "tool_end",
+                                "id": tool_call_id,
+                                "name": function_name,
+                                "result": error_result,
+                                "error": True,   # was `is_error` — a key with zero consumers, so the failed tool rendered green (broadsword M-C6)
+                            }
+                            continue
 
                         # Emit typed tool_start event
                         yield {
@@ -1014,7 +1223,9 @@ class StreamingChat:
                         publish(Events.TOOL_EXECUTING, {"name": function_name})
 
                         try:
-                            function_result = self.main_chat.function_manager.execute_function(function_name, function_args, scopes=_scopes, allowed_tools=_allowed_tool_names, executor_snapshot=_executor_snapshot)
+                            # the tool's own verdict (a failure returns text, it doesn't raise):
+                            # live accordion, stored row and TOOL_COMPLETE all say the same
+                            function_result, tool_ok = self.main_chat.function_manager.execute_function(function_name, function_args, scopes=_scopes, allowed_tools=_allowed_tool_names, executor_snapshot=_executor_snapshot, with_success=True)
                             result_str, tool_imgs = _extract_tool_images(function_result, self.main_chat.session_manager, provider, function_name)
                             if tool_imgs:
                                 iteration_tool_images.extend(tool_imgs)
@@ -1022,16 +1233,22 @@ class StreamingChat:
                             clean_result = strip_ui_markers(result_str)
                             clean_result += self.main_chat.function_manager.loop_warn_suffix(function_name, loop_counts)
 
-                            publish(Events.TOOL_COMPLETE, {"name": function_name, "success": True})
+                            publish(Events.TOOL_COMPLETE, {"name": function_name, "success": tool_ok})
 
-                            # Emit typed tool_end event
-                            yield {
+                            # Emit typed tool_end event: the browser's copy (history's
+                            # form, markers kept), never the model's clean_result
+                            end = {
                                 "type": "tool_end",
                                 "id": tool_call_id,
                                 "name": function_name,
-                                "result": clean_result[:500] if len(clean_result) > 500 else clean_result,
-                                "error": False
+                                "result": for_browser(result_str),
+                                "error": not tool_ok
                             }
+                            # open_stage's own card only: a STAGE marker in a web page or an email is not one
+                            stage = stage_cards(result_str) if function_name == 'open_stage' else None
+                            if stage:
+                                end["stage"] = stage
+                            yield end
 
                             wrapped_msg = provider.format_tool_result(
                                 tool_call_id,
@@ -1045,7 +1262,8 @@ class StreamingChat:
                                 tool_call_id,
                                 function_name,
                                 result_str,
-                                inputs=function_args
+                                inputs=function_args,
+                                error=not tool_ok
                             )
 
                         except Exception as tool_error:
@@ -1077,7 +1295,8 @@ class StreamingChat:
                                 tool_call_id,
                                 function_name,
                                 error_result,
-                                inputs=function_args
+                                inputs=function_args,
+                                error=True
                             )
 
                     # Inject tool-returned images for next LLM turn
@@ -1103,17 +1322,29 @@ class StreamingChat:
                         current_content = ""
                         break
 
+                    # Two tool-call rounds in a row cut at max_tokens: the model keeps
+                    # writing more than one reply holds, and each retry costs a full
+                    # max_tokens. Stop the tools; the forced final says why.
+                    cut_streak = cut_streak + 1 if finish in LENGTH_FINISH else 0
+                    if cut_streak >= 2:
+                        logger.warning(f"[STREAMING] {cut_streak} tool-call rounds in a row cut at max_tokens - stopping tools")
+                        cut_stop = True
+                        break
+
                     continue
 
                 # Check for text-based tool calls (LM Studio, Qwen, GLM compatibility)
                 # Check both content AND thinking - GLM puts tool calls in reasoning_content
                 else:
                     function_call_data = None
+                    # No tools offered this turn = nothing to call: tool-shaped
+                    # text (a caller reading one aloud) is just text.
+                    _offered = bool(_allowed_tool_names)
                     # Check content first
-                    if current_content:
+                    if _offered and current_content:
                         function_call_data = self.tool_engine.extract_function_call_from_text(current_content)
                     # Also check thinking content (GLM reasoning_content may contain tool calls)
-                    if not function_call_data and current_thinking:
+                    if _offered and not function_call_data and current_thinking:
                         function_call_data = self.tool_engine.extract_function_call_from_text(current_thinking)
                         if function_call_data:
                             logger.info("[TOOL] Found text-based tool call in thinking/reasoning content")
@@ -1128,7 +1359,7 @@ class StreamingChat:
                         # allowed_tools + executor_snapshot were missing here for a year
                         # (validation-bypass drift vs the native tool_calls path above and
                         # the old blocking lane) — closed in the 2026-08-17 merge.
-                        _, text_tool_images = self.tool_engine.execute_text_based_tool_call(
+                        text_tool_id, text_tool_images, text_tool_result, text_tool_ok = self.tool_engine.execute_text_based_tool_call(
                             function_call_data,
                             full_content,
                             messages,
@@ -1148,14 +1379,20 @@ class StreamingChat:
                         # Emit tool events for UI
                         tool_name = function_call_data["function_call"]["name"]
                         tool_args = function_call_data["function_call"].get("arguments", {})
-                        yield {"type": "tool_start", "id": f"text_{iteration}", "name": tool_name, "args": tool_args}
+                        # The real call id (the one history keeps), so the live
+                        # accordion's delete button removes the right row
+                        tid = text_tool_id or f"text_{iteration}"
+                        yield {"type": "tool_start", "id": tid, "name": tool_name, "args": tool_args}
 
-                        # Get the result that was added to messages
-                        last_msg = messages[-1] if messages else {}
-                        result = last_msg.get("content", "Tool executed")
-                        is_error = "Error:" in result or "not currently available" in result
-
-                        yield {"type": "tool_end", "id": f"text_{iteration}", "name": tool_name, "result": result[:500], "error": is_error}
+                        # The browser's copy and the tool's own verdict, as on the native
+                        # path above (a sniff for "Error:" drew real failures green and a
+                        # web page that said "Error:" red)
+                        end = {"type": "tool_end", "id": tid, "name": tool_name,
+                               "result": for_browser(text_tool_result or ""), "error": not text_tool_ok}
+                        stage = stage_cards(text_tool_result) if tool_name == 'open_stage' else None
+                        if stage:
+                            end["stage"] = stage      # the stage opens on this path too, not only natively
+                        yield end
 
                         logger.info(f"[TOOL] Text-based tool iteration {iteration + 1} completed")
                         continue
@@ -1199,6 +1436,7 @@ class StreamingChat:
                         # answer a trailing assistant message with nothing. The
                         # row is untouched — say so instead of a silent no-op.
                         logger.info("[CONTINUE] provider added nothing — row left as it was")
+                        self._refused = True
                         yield {"type": "notice", "severity": "warning",
                                "message": "Nothing to add — this provider doesn't continue a reply in place. The message is unchanged."}
                     elif in_place:
@@ -1229,7 +1467,7 @@ class StreamingChat:
                         yield tts_ev
 
                     yield {"type": "final", "text": full_content,
-                           "cancelled": False, "error": False}
+                           "cancelled": False, "error": False, "finish": finish}
                     return
             
             # If cancelled, KEEP whatever she generated before the interrupt (was:
@@ -1269,24 +1507,31 @@ class StreamingChat:
                     except Exception as e:
                         logger.warning(f"[STREAMING] partial save on cancel failed: {e}")
                 yield {"type": "final", "text": save_content,
-                       "cancelled": True, "error": False}
+                       "cancelled": True, "error": False, "finish": finish}
                 return
 
-            # Loop exhausted - force final response
-            logger.warning(f"[STREAMING] Exceeded max iterations ({config.MAX_TOOL_ITERATIONS}). Forcing final answer.")
-            
+            # Loop exhausted (or stopped on repeated cut-offs) - force final response
+            if not cut_stop:
+                logger.warning(f"[STREAMING] Exceeded max iterations ({config.MAX_TOOL_ITERATIONS}). Forcing final answer.")
+
             messages.append({
-                "role": "user",
-                "content": "You've used tools multiple times. Stop using tools now and provide your final answer based on the information you gathered."
+                "role": "user", "_inject": True,
+                "content": ("Your last two tool calls were cut off: each reply hit its max_tokens limit while "
+                            "writing the arguments, so those tools did not run. Stop using tools now. Briefly "
+                            "tell the user what you were trying to do and that it was too long for one reply."
+                            if cut_stop else
+                            "You've used tools multiple times. Stop using tools now and provide your final answer based on the information you gathered.")
             })
             
+            forced_finish = None     # how the forced final ended; rides the `final` event
             try:
                 yield {"type": "content", "text": "\n\n"}
                 
+                _fit, _gp = _fitted(None)
                 final_stream = provider.chat_completion_stream(
-                    messages,
+                    _fit.messages,
                     tools=None,
-                    generation_params=gen_params
+                    generation_params=_gp
                 )
                 
                 final_content = ""
@@ -1305,7 +1550,7 @@ class StreamingChat:
                     if event_type == "content":
                         chunk = event.get("text", "")
                         if in_thinking:
-                            yield {"type": "content", "text": "</think>\n\n"}
+                            yield {"type": "content", "text": _think.CLOSE + "\n\n"}
                             in_thinking = False
                         final_content += chunk
                         yield {"type": "content", "text": chunk}
@@ -1316,13 +1561,13 @@ class StreamingChat:
                         text = event.get("text", "")
                         final_thinking += text
                         if not in_thinking:
-                            yield {"type": "content", "text": "<think>"}
+                            yield {"type": "content", "text": _think.OPEN}
                             in_thinking = True
                         yield {"type": "content", "text": text}
                     
                     elif event_type == "done":
                         if in_thinking:
-                            yield {"type": "content", "text": "</think>\n\n"}
+                            yield {"type": "content", "text": _think.CLOSE + "\n\n"}
                         if event.get("thinking"):
                             final_thinking = event["thinking"]
                         if event.get("metadata"):
@@ -1331,57 +1576,29 @@ class StreamingChat:
                         break
 
                 if not final_metadata:
-                    final_end_time = time.time()
-                    duration = round(final_end_time - final_start_time, 2)
-
-                    resp_usage = forced_final_response.usage if forced_final_response and hasattr(forced_final_response, 'usage') else None
-                    if resp_usage:
-                        content_tokens = resp_usage.get("completion_tokens", 0)
-                        prompt_tokens = resp_usage.get("prompt_tokens", 0)
-                        total_tokens = resp_usage.get("total_tokens", 0)
-                        estimated = False
-                    else:
-                        content_tokens = len(final_content) // 4 if final_content else 0
-                        prompt_tokens = 0
-                        total_tokens = content_tokens + (len(final_thinking) // 4 if final_thinking else 0)
-                        estimated = True
-
-                    thinking_tokens = len(final_thinking) // 4 if final_thinking else 0
-
-                    final_metadata = {
-                        "provider": provider_key,
-                        "model": effective_model,
-                        "start_time": time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(final_start_time)),
-                        "end_time": time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(final_end_time)),
-                        "duration_seconds": duration,
-                        "tokens": {
-                            "content": content_tokens,
-                            "thinking": thinking_tokens,
-                            "prompt": prompt_tokens,
-                            "total": total_tokens,
-                            "estimated": estimated
-                        },
-                        "tokens_per_second": round(content_tokens / duration, 1) if duration > 0 else 0
-                    }
-                    if resp_usage:
-                        for k in ("cache_read_tokens", "cache_write_tokens"):
-                            if resp_usage.get(k):
-                                final_metadata["tokens"][k] = resp_usage[k]
+                    final_metadata = usage_metadata(provider_key, effective_model, forced_final_response,
+                                                    final_content, final_thinking, final_start_time, time.time())
                 
+                budget.learn(_fit, (final_metadata or {}).get("tokens"))
+                forced_finish = getattr(forced_final_response, 'finish_reason', None)
+                _stamp_finish(final_metadata, forced_finish, final_content, provider_key)
+
                 if final_content:
                     full_final = final_content
                 else:
                     # Empty content after tool calls — short placeholder + toast.
                     # Old text ("I used N tools and gathered information") was
                     # a confident lie when tools had silently errored. Mirrors
-                    # non-streaming chat.py fix. 2026-05-16.
+                    # non-streaming chat.py fix. 2026-05-16. A token-ceiling death
+                    # says so instead of blaming a tool.
                     full_final = "(no response)"
                     yield {"type": "content", "text": full_final}
+                    _cut = (final_metadata or {}).get("cutoff")
                     yield {
                         "type": "notice",
-                        "message": (
-                            f"Generation ended without a reply after {tool_call_count} tool call(s). "
-                            f"A tool likely errored or isn't in the active toolset — check the logs, or rephrase."
+                        "message": _cut["text"] if _cut else (
+                            f"The reply came back empty after {tool_call_count} tool call(s). "
+                            f"A tool may have failed. Try again, or ask a different way."
                         ),
                         "severity": "warning",
                     }
@@ -1417,24 +1634,23 @@ class StreamingChat:
 
             except Exception as final_error:
                 logger.error(f"[STREAMING] Forced final response failed: {final_error}")
-                error_msg = f"I completed {tool_call_count} tool calls but encountered an error generating the final response."
+                error_msg = self._save_error_row(final_error, provider_key)
                 yield {"type": "content", "text": error_msg}
-                self.main_chat.session_manager.add_assistant_final(error_msg)
                 _forced_text, _forced_error = error_msg, True
 
             if not self.llm_done:   # the except path above saved its row too
                 yield self._emit_llm_done(tts_pump)
             yield {"type": "final", "text": _forced_text,
-                   "cancelled": False, "error": _forced_error}
+                   "cancelled": False, "error": _forced_error, "finish": forced_finish}
 
         except ConnectionError as e:
             logger.warning(f"[STREAMING] {e}")
             # Save error so history doesn't end with a dangling user message
             # (a Continue's history already ends on the reply row — leave it).
-            if not continue_from:
-                self.main_chat.session_manager.add_assistant_final(
-                    f"[Connection error: {e}]"
-                )
+            # What streamed before the failure is kept as her reply (hunt 20).
+            if not continue_from and not self._keep_partial(
+                    e, provider_key, locals().get('current_content'), locals().get('current_thinking')):
+                self._save_error_row(e, provider_key)
             # Synthetic tts_stream_end so the frontend's audio queue can
             # finalize even though we're aborting before flush_and_close.
             # Without this, isStreaming stays true / mute pill orphaned
@@ -1471,10 +1687,10 @@ class StreamingChat:
             # Save error so history doesn't end with a dangling user message
             # (consecutive user messages break Claude's alternating requirement;
             # a Continue's history already ends on the reply row — leave it).
-            if not continue_from:
-                self.main_chat.session_manager.add_assistant_final(
-                    f"[Error: {type(e).__name__}: {e}]"
-                )
+            # What streamed before the failure is kept as her reply (hunt 20).
+            if not continue_from and not self._keep_partial(
+                    e, provider_key, locals().get('current_content'), locals().get('current_thinking')):
+                self._save_error_row(e, provider_key)
             if tts_pump._stream_started and not tts_pump._closed:
                 yield {
                     "type": "tts_stream_end",
@@ -1498,9 +1714,9 @@ class StreamingChat:
             # (add_assistant_final precedes the emit) — an open cycle then
             # belongs to a NEWER stream admitted past this audio tail; don't
             # inject "[Cancelled…]" rows into its turn (E1#5).
-            if self.main_chat.session_manager._in_tool_cycle and not self.llm_done:
+            if self.main_chat.session_manager._in_tool_cycle and not self.llm_done \
+                    and self._close_dangling_tool_calls():
                 logger.info("[CLEANUP] Closing orphaned tool cycle from cancelled stream")
-                self._close_dangling_tool_calls()
                 self.main_chat.session_manager.add_assistant_final(
                     content="[Cancelled during tool execution]"
                 )
@@ -1525,8 +1741,18 @@ class StreamingChat:
                 except Exception:
                     pass
             self.main_chat.session_manager.end_streaming(_reg_chat, pinned=_reg_pinned)
+            # What her slash_command asked for lands now the store allows it, unless
+            # the turn that asked was stopped.
+            # Never raises into the turn's end.
+            try:
+                from core import commands
+                _sm = self.main_chat.session_manager
+                commands.finish_turn(_sm, _reg_chat or _sm.active_chat_name)
+            except Exception as _cmd_e:
+                logger.error(f"[CLEANUP] Waiting commands failed: {_cmd_e!r}")
             # Clean exits already published this at llm_done; cancel/error
             # exits land here.
             if not self._typing_ended:
                 self._typing_ended = True
                 publish(Events.AI_TYPING_END, self._typing_payload())
+            self.writes_done = True

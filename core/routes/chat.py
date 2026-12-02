@@ -10,6 +10,7 @@ from fastapi import APIRouter, Request, Depends, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse, Response
 
 import config
+from core.http_words import server_error
 from core.auth import require_login, check_endpoint_rate
 from core.api_fastapi import get_system, _apply_chat_settings, PROJECT_ROOT
 from core.event_bus import publish, Events
@@ -27,8 +28,17 @@ router = APIRouter()
 
 @router.get("/api/health")
 async def health_check():
-    """Health check endpoint."""
-    return {"status": "ok"}
+    """Health check endpoint. Open: no login. Says this instance's name when
+    the user gave it one (Settings > Dashboard > INSTANCE_NAME) and whether
+    the MCP door is on, so another Sapphire can tell who answered."""
+    import config
+    out = {"status": "ok"}
+    name = str(getattr(config, 'INSTANCE_NAME', '') or '').strip()[:40]
+    if name:
+        out["name"] = name
+    if getattr(config, 'MCP_SERVER_ENABLED', False):
+        out["mcp"] = True
+    return out
 
 
 @router.get("/api/history")
@@ -61,7 +71,6 @@ async def get_history(request: Request, chat: str = None, _=Depends(require_logi
         prompt_content = system.llm_chat.current_system_prompt or ""
     display_messages = format_messages_for_display(raw_messages)
 
-    context_limit = getattr(config, 'CONTEXT_LIMIT', 32000)
     # Display rows already fold `thinking` INTO content (history.py
     # _reconstruct_thinking_content); adding it again double-counted every
     # reasoning turn and pinned the context bar (broadsword M-L8 / H17).
@@ -76,16 +85,11 @@ async def get_history(request: Request, chat: str = None, _=Depends(require_logi
         prompt_tokens = 0
 
     total_used = history_tokens + prompt_tokens
-    percent = min(100, int((total_used / context_limit) * 100)) if context_limit > 0 else 0
-
+    from core.chat import budget        # what was really sent last, once a turn has run (the one meter)
     out = {
         "messages": display_messages,
         "chat_name": chat_name,
-        "context": {
-            "used": total_used,
-            "limit": context_limit,
-            "percent": percent
-        }
+        "context": budget.meter(chat_name, total_used),
     }
     # F2 latch: unreadable rows were skipped at load — chat is read-only.
     # Absent key = healthy (additive; old frontends unaffected).
@@ -158,62 +162,190 @@ async def handle_chat_stream(request: Request, _=Depends(require_login), system=
         if _sm.read_chat_settings(chat) is None:
             return JSONResponse({"error": f"Chat '{chat}' not found."}, status_code=404)
 
-    # Per-request StreamingChat instance. Each /api/chat call gets its own
-    # — no more singleton stomping between tabs. H4 2026-04-22.
-    # exclusive: one operator turn per chat (2026-08-29) — a second send
-    # while a turn is live (Enter past the Stop button, another tab)
-    # interleaved into the live turn's history. {"error"} shape: the
-    # frontend's !res.ok path reads err.error for the toast.
+    # Inbox (2026-10-06, wave I-2): a typed turn WAITS ITS TURN instead of
+    # being refused. The response opens at once; if the chat is busy its first
+    # event is `queued` (ticket, position) and the turn's events follow when
+    # the chat's inbox reaches it - typed, satellite, agent and MCP turns all
+    # stand in the same line (core/chat/inbox.py). The turn itself is
+    # server-owned (Turn, record tmp/server-owned-turns-plan.md), started by
+    # the inbox's drainer under THIS request's context, exclusive like any
+    # typed turn: a second send no longer interleaves rows into a live turn
+    # (2026-08-29) and no longer bounces with a 409 either.
+    from core.chat import inbox
+    from core.chat.turn import Turn
     from core.chat.chat import ChatBusy
-    try:
-        if chat:
+    import concurrent.futures as _cf
+    import threading as _threading
+    started = _cf.Future()
+    chat_key = str(chat or (system.llm_chat.session_manager.get_active_chat_name() or '') or '')
+    text_in, prefill_in, skip_in = data['text'], prefill, skip_user_message
+    images_in, files_in, cont_in = images, files, continue_from
+    payload = {'text': text_in, 'images': images or [], 'files': files or [], 'started': started}
+    # The socket and the turn's head viewer (2026-10-08, second scout wave):
+    # a send that has to WAIT does not hold its socket open while it waits -
+    # every waiting send held an HTTP/1.1 connection, and six of them (two
+    # tabs' event buses + a live turn + three queued sends) hit the browser's
+    # per-host cap: Stop and × stalled, a seventh send never left. The
+    # response says `queued` and CLOSES; the tab follows its ticket when the
+    # bus says the turn started. So the head viewer (audio=True, the one that
+    # hears her) is attached only while this socket is still here to read
+    # it - `sock` decides that under one lock, in whichever order the drainer
+    # and the response reach it.
+    sock = {'waiting': True, 'taken': False}
+    sock_lock = _threading.Lock()
+
+    def _body(others=()):
+        # `others`: typed turns that stood in line behind this one and fold
+        # into it - three thoughts typed while she talked become ONE turn, one
+        # user row, one reply (Krem 2026-10-06). Their responses hear `merged`.
+        # ChatBusy here means a turn won the race: the inbox puts us back at
+        # the head and tries again when the chat frees up.
+        texts = [text_in] + [str((o.payload or {}).get('text') or '') for o in others]
+        text_all = '\n\n'.join(t for t in texts if t.strip()) or text_in
+        images_all = list(images_in or [])
+        files_all = list(files_in or [])
+        for o in others:
+            images_all += list((o.payload or {}).get('images') or [])
+            files_all += list((o.payload or {}).get('files') or [])
+        # ALWAYS by name, the chat this item was queued on (chat_key = the chat
+        # the user was in when they sent). This body runs later, on the drainer,
+        # and the active pointer may have moved meanwhile (another tab, the
+        # phone, a switch while an agent report held the chat) - an unpinned
+        # begin_stream() here ran the words typed in chat A inside chat B, and
+        # a private chat's words on B's cloud model (three scouts, 2026-10-07).
+        # operator=True keeps today's path when the chat is still the active
+        # one (pointer-bound) and pins it only once the pointer has moved.
+        if chat_key:
             stream, sid, active_chat = system.llm_chat.begin_stream(
-                chat_name=chat, exclusive=True, operator=True)
+                chat_name=chat_key, exclusive=True, operator=True)
         else:
             stream, sid, active_chat = system.llm_chat.begin_stream(exclusive=True)
-    except ChatBusy as _busy:
-        logger.info(f"[CHAT-STREAM] 409 — turn already live on "
-                    f"'{getattr(_busy, 'chat_name', None) or chat or 'the active chat'}'")
-        return JSONResponse(
-            {"error": "Sapphire is still replying in this chat — wait for her to finish or press Stop."},
-            status_code=409)
-    stream.operator_lane = True   # a human typed this (talk-stamp + vault touch ride)
-    system.web_active_inc()
+        stream.operator_lane = True   # a human typed this (private gate + vault touch ride)
+        system.web_active_inc()
 
-    # Release exactly once (end_stream is idempotent; web_active_dec is a
-    # counter). Fires from the runner thread when the TURN ends — never when a
-    # viewer leaves. Server-owned turns, 2026-09-15.
-    import threading as _threading
-    _rel_lock = _threading.Lock()
-    _released = [False]
+        # Release exactly once (end_stream is idempotent; web_active_dec is a
+        # counter). Fires from the runner thread when the TURN ends — never when
+        # a viewer leaves. Server-owned turns, 2026-09-15.
+        _rel_lock = _threading.Lock()
+        _released = [False]
 
-    def _release():
-        with _rel_lock:
-            if _released[0]:
-                return
-            _released[0] = True
-        system.llm_chat.end_stream(sid, active_chat)
-        system.web_active_dec()
+        def _release():
+            with _rel_lock:
+                if _released[0]:
+                    return
+                _released[0] = True
+            system.llm_chat.end_stream(sid, active_chat)
+            system.web_active_dec()
+            for t in [ticket_box.get('ticket')] + [o.ticket for o in others]:
+                _ticket_note(t, ended=time.monotonic(), item=None)
 
-    # SERVER-OWNED TURN (record tmp/server-owned-turns-plan.md). The engine
-    # runs on its own thread inside ONE Context from here on; this response is
-    # a VIEWER of it. The phone locking, the tab closing, a proxy timing out —
-    # a viewer leaving never touches the engine. Before this, Starlette drove
-    # the generator through the HTTP body: Brave dropping the socket on screen
-    # lock closed the engine mid-turn and its finally wrote "[Cancelled during
-    # tool execution]" with nobody pressing Stop. Stop is /api/cancel; a tab
-    # that lost its feed reattaches via /api/chat/attach `since` its last seq.
-    from core.chat.turn import Turn
+        try:
+            gen = stream.chat_stream(text_all, prefill=prefill_in, skip_user_message=skip_in,
+                                     images=images_all or None, files=files_all or None, continue_from=cont_in)
+            turn = Turn(stream, gen, on_end=_release, label=f"web:{active_chat}")
+            with sock_lock:
+                # BEFORE start: a fast engine must not outrun its first viewer.
+                # No socket waiting → no head viewer: the owner tab attaches by
+                # ticket (audio and all) and nothing fills a queue nobody reads.
+                viewer = turn.attach(audio=True) if sock['waiting'] else None
+                sock['taken'] = viewer is not None
+            turn.start()
+            if viewer is None:
+                turn.mute_unless_heard(LISTEN_GRACE_S)   # a locked phone: she writes, nobody hears - don't synthesize for the wall
+        except Exception as e:
+            _release()
+            started.set_exception(e)
+            for o in others:
+                (o.payload or {}).get('started', _cf.Future()).set_exception(e)
+            raise
+        for t in [ticket_box.get('ticket')] + [o.ticket for o in others]:
+            _ticket_note(t, chat=chat_key, turn=turn, item=None)
+        started.set_result((turn, viewer))
+        for o in others:
+            (o.payload or {}).get('started', _cf.Future()).set_result(('merged', turn))
+        # The bus tells the tabs whose sockets have closed: the owner follows
+        # its ticket (only when no socket took the head viewer - a socket that
+        # did is already streaming it), a folded sender's bubble goes solid.
+        # Tickets only - never a chat name on a wire every tab hears (privacy
+        # scout, 2026-10-07).
+        if viewer is None:
+            _ticket_event(ticket_box.get('ticket'), 'started')
+        for o in others:
+            _ticket_event(o.ticket, 'merged')
+        # The inbox's one-runner rule: hold the lane until her WORDS end, not her
+        # voice. Past llm_done this stream is an audio tail begin_stream already
+        # counts as free and preempts (the browser cuts over on the next turn's
+        # first tts_stream_start); the registration itself (_release) still goes
+        # when the turn ends. Nothing in line: the tail plays out untouched.
+        turn.llm_done.wait()
+        return None
+
+    ticket_box = {}
+    # fold_key 'web': typed turns standing together fold (people with people,
+    # never with a satellite's question or a machine's report)
+    item = inbox.Item(run=_body, run_folded=_body, fold_key='web' if not (cont_in or prefill_in or skip_in) else '',
+                      source='web', lane='now', payload=payload)
+    ticket_box['ticket'] = item.ticket
+    item.on_drop = lambda why: _ticket_dropped(item.ticket, why)    # × on the bubble, a sealed chat, a restart
+    _ticket_note(item.ticket, chat=chat_key, item=item, started=started)
     try:
-        gen = stream.chat_stream(data['text'], prefill=prefill, skip_user_message=skip_user_message,
-                                 images=images, files=files, continue_from=continue_from)
-        turn = Turn(stream, gen, on_end=_release, label=f"web:{active_chat}")
-        viewer = turn.attach(audio=True)   # BEFORE start: a fast engine must not outrun its first viewer
-        turn.start()
-    except Exception:
-        _release()
-        raise
-    return _viewer_response(turn, viewer)
+        inbox.put(chat_key, item)
+    except inbox.InboxRefused as e:
+        logger.info(f"[CHAT-STREAM] inbox refused a typed turn: {e}")
+        _ticket_note(item.ticket, ended=time.monotonic(), item=None)
+        return JSONResponse({"error": str(e)}, status_code=409)
+    return _turn_response(item, started, chat_key, sock, sock_lock)
+
+
+# ─── tickets: a typed turn's identity across a dropped socket ────────────────
+# Krem's phone: the screen locks, Brave drops the SSE, the turn (or the item
+# still waiting in the inbox) lives on. The tab reattaches BY TICKET - by chat
+# it attached to whatever turn was live on the chat, another one's as often as
+# not once the inbox started turns back to back (race scout, 2026-10-07).
+import threading as _tl
+_TICKETS = {}                     # ticket -> {'chat', 'item', 'started', 'turn', 'ended'}
+_TICKETS_LOCK = _tl.Lock()
+TICKET_KEEP_S = 180.0             # a finished ticket answers 'finished' this long, then is forgotten
+START_WAIT_S = 0.25               # a send's socket waits this long for its turn to start before it says `queued` and closes
+LISTEN_GRACE_S = 4.0              # a turn started with no socket: how long she waits for a listener before muting her voice
+KEEPALIVE_S = 15.0                # a live wire proves itself this often through a silent tool call (the tab's stall watchdog is 45 s)
+
+
+def _ticket_note(ticket, **fields):
+    if not ticket:
+        return
+    now = time.monotonic()
+    with _TICKETS_LOCK:
+        for t, e in list(_TICKETS.items()):
+            if e.get('ended') is not None and now - e['ended'] > TICKET_KEEP_S:
+                _TICKETS.pop(t, None)
+        e = _TICKETS.setdefault(ticket, {'chat': '', 'item': None, 'started': None, 'turn': None, 'ended': None})
+        e.update(fields)
+
+
+def _ticket_lookup(ticket):
+    with _TICKETS_LOCK:
+        e = _TICKETS.get(ticket)
+        return dict(e) if e else None
+
+
+def _ticket_event(ticket, state, reason=''):
+    """`inbox_ticket` on the event bus: a send whose socket closed on `queued`
+    learns its fate here - started (follow it), merged (the bubble goes solid),
+    dropped (the text goes back in the box). Ephemeral, ticket only."""
+    if not ticket:
+        return
+    try:
+        publish('inbox_ticket', {'ticket': ticket, 'state': state, 'reason': reason}, ephemeral=True)
+    except Exception as e:
+        logger.debug(f"[CHAT-STREAM] inbox_ticket not published: {e}")
+
+
+def _ticket_dropped(ticket, why):
+    # A dropped item never ran: close its note (the payload - text, pasted
+    # images - must not sit in memory for the process lifetime) and tell the tab.
+    _ticket_note(ticket, ended=time.monotonic(), item=None)
+    _ticket_event(ticket, 'dropped', why)
 
 
 def _sse_line(event):
@@ -243,6 +375,8 @@ def _sse_line(event):
     elif t == "tool_end":
         out = {"type": "tool_end", "id": event.get("id"), "name": event.get("name"),
                "result": event.get("result", ""), "error": event.get("error", False)}
+        if event.get("stage"):
+            out["stage"] = event["stage"]                # open_stage payloads (core/ui_markers.stage_cards)
     elif t == "reload":
         out = {"type": "reload"}
     elif t == "notice":
@@ -254,11 +388,125 @@ def _sse_line(event):
     return f"data: {json.dumps(out)}\n\n"
 
 
-def _viewer_response(turn, viewer):
-    """SSE body over one viewer. Its finally only detaches — the turn goes on."""
+def _turn_response(item, started, chat_key, sock, sock_lock):
+    """SSE body for a typed turn: the turn's `ticket` first (its identity if
+    this socket dies), then either the turn's events over its head viewer
+    (it started within a breath) or ONE `queued` event (position, so the bubble
+    can pulse and carry a ×) and the body CLOSES - the tab follows its ticket
+    through the bus (`inbox_ticket`) and /api/chat/attach. A send dropped or
+    folded within the breath hears `queued_dropped` / `merged` here; later,
+    from the bus. No socket is held while a turn waits (2026-10-08)."""
+    from core.chat import inbox
+
+    def generate():
+        turn = viewer = None
+        try:
+            yield f"data: {json.dumps({'type': 'ticket', 'ticket': item.ticket, 'chat': chat_key})}\n\n"
+            deadline = time.monotonic() + START_WAIT_S
+            while not started.done() and not item.reply.done() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            with sock_lock:
+                taken = sock['taken']
+                if not taken:
+                    sock['waiting'] = False      # from here the drainer attaches no head viewer for us
+            if not taken:
+                if item.reply.done() and not started.done():
+                    # dropped before it ran: say why, and the browser puts the text back
+                    why = 'dropped'
+                    try:
+                        item.reply.result(timeout=0)
+                    except Exception as e:
+                        why = str(e)
+                    yield f"data: {json.dumps({'type': 'queued_dropped', 'reason': why})}\n\n"
+                    return
+                if started.done():
+                    # the drainer ran us in the gap with no socket waiting (folded, or
+                    # started just past the breath): the bus already said so - follow it
+                    try:
+                        turn, _ = started.result()
+                    except Exception as e:
+                        yield f"data: {json.dumps({'error': str(e) or type(e).__name__})}\n\n"
+                        return
+                    if turn == 'merged':
+                        yield f"data: {json.dumps({'type': 'merged'})}\n\n"
+                        turn = None
+                        return
+                    turn = None
+                yield f"data: {json.dumps({'type': 'queued', 'ticket': item.ticket, 'chat': chat_key, 'position': inbox.position(chat_key, item.ticket)})}\n\n"
+                return
+            try:
+                turn, viewer = started.result()     # taken: the drainer is setting this right now
+            except Exception as e:
+                yield f"data: {json.dumps({'error': str(e) or type(e).__name__})}\n\n"
+                return
+            if turn == 'merged':
+                # folded into the turn ahead of it: that response streams the reply
+                yield f"data: {json.dumps({'type': 'merged'})}\n\n"
+                turn = viewer = None
+                return
+            for event in viewer.events(KEEPALIVE_S):
+                if event is None:
+                    yield ": keepalive\n\n"
+                    continue
+                line = _sse_line(event)
+                if line:
+                    yield line
+            if viewer.dropped:
+                logger.warning(f"[CHAT-STREAM] viewer of {turn.label} dropped (too far behind) — the browser reattaches")
+        finally:
+            if turn is not None and viewer is not None:
+                turn.detach(viewer)
+
+    return StreamingResponse(
+        generate(),
+        media_type='text/event-stream',
+        headers={
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no'
+        }
+    )
+
+
+@router.get("/api/chat/queue")
+async def handle_queue_peek(chat: str = None, _=Depends(require_login), system=Depends(get_system)):
+    """What waits in a chat's inbox: ids, sources, lanes, ages - never text
+    (the chip by the input). A hidden chat answers like an empty one."""
+    from core.chat import inbox
+    sm = system.llm_chat.session_manager
+    name = str(chat or '').strip() or (sm.get_active_chat_name() or '')
+    try:
+        if not name or sm.is_chat_hidden(name) is True:
+            return {"chat": name, "items": []}
+    except Exception:
+        return {"chat": name, "items": []}
+    return {"chat": name, "items": inbox.peek(name)}
+
+
+@router.post("/api/chat/queue/drop")
+async def handle_queue_drop(request: Request, _=Depends(require_login), system=Depends(get_system)):
+    """Take a waiting typed turn out of the chat's inbox (the × on a queued
+    bubble). {ticket, chat?}. The turn that is already live is Stop's job."""
+    from core.chat import inbox
+    data = await request.json() or {}
+    ticket = str(data.get('ticket') or '').strip()
+    chat = str(data.get('chat') or '').strip() or (system.llm_chat.session_manager.get_active_chat_name() or '')
+    if not ticket:
+        raise HTTPException(status_code=400, detail="ticket required")
+    return {"dropped": inbox.drop(chat, ticket, 'removed from the queue')}
+
+
+def _viewer_response(turn, viewer, first=None):
+    """SSE body over one viewer. Its finally only detaches — the turn goes on.
+    `first`: a line before the ring (`attached`: whether this viewer hears)."""
     def generate():
         try:
-            for event in viewer:
+            if first:
+                yield f"data: {json.dumps(first)}\n\n"
+            for event in viewer.events(KEEPALIVE_S):
+                if event is None:
+                    yield ": keepalive\n\n"
+                    continue
                 line = _sse_line(event)
                 if line:
                     yield line
@@ -294,6 +542,35 @@ async def handle_chat_attach(request: Request, _=Depends(require_login), system=
     except (TypeError, ValueError):
         since = None
     _sm = system.llm_chat.session_manager
+    ticket = str(data.get('ticket') or '').strip()
+    if ticket:
+        # BY TICKET (2026-10-07): the tab's own turn, whatever else runs on the chat
+        e = _ticket_lookup(ticket)
+        if e is None:
+            return JSONResponse({"error": "That message is not known here any more (a restart, or long ago)."}, status_code=404)
+        if e.get('chat') and _sm.is_chat_hidden(e['chat']):
+            return JSONResponse({"error": "That chat is sealed in a locked vault."}, status_code=409)
+        if e.get('chat') and _sm.read_chat_settings(e['chat']) is None:
+            return Response(status_code=204)              # the chat is gone; so is anything to replay
+        turn = e.get('turn')
+        if turn is not None:
+            # Live, or just finished: the ring replays what this tab missed,
+            # exact-once. `audio`: the OWNER following its own turn asks to
+            # hear it (2026-10-08) - granted only while nothing has been
+            # spoken yet; past that the tab speaks the finished reply once
+            # instead of hearing a tail with no head. `attached` says which.
+            want_audio = bool(data.get('audio')) and not turn.done.is_set()
+            hears = want_audio and not turn.audio_started
+            logger.info(f"[CHAT-ATTACH] viewer rejoining its turn {ticket} since seq {since}{' (hears)' if hears else ''}")
+            return _viewer_response(turn, turn.attach(since=since, audio=hears),
+                                    first={'type': 'attached', 'audio': hears, 'seq': turn.seq})
+        item = e.get('item')
+        if item is not None and not item.reply.done():
+            # still in line: no socket is held for a waiting turn (the tab
+            # follows the bus; this answer is its check-in)
+            from core.chat import inbox
+            return JSONResponse({"state": "queued", "position": inbox.position(e.get('chat'), ticket)}, status_code=202)
+        return Response(status_code=204)                  # it ran (or was dropped) while the tab was away
     if chat:
         if _sm.is_chat_hidden(chat):
             return JSONResponse({"error": f"Chat '{chat}' is sealed in a locked vault."}, status_code=409)
@@ -330,6 +607,16 @@ async def handle_cancel(request: Request, _=Depends(require_login), system=Depen
             logger.info(f"CANCEL: no-op — '{requested_chat}' belongs to a live phone call")
             return {"status": "no-op",
                     "message": "That chat belongs to a live phone call — web cancel won't touch it."}
+        # a chat room: its seat speaks on HER OWN chat's stream (core/rooms.py, 2026-10-12),
+        # so the room's Stop is the one that reaches her - the round ends, her line is dropped
+        try:
+            from core import rooms
+            if requested_chat and rooms.is_room(requested_chat):
+                st = rooms.stop(requested_chat)
+                logger.info(f"CANCEL: room '{requested_chat}' stopped")
+                return {"status": "cancelled", "message": f"The room '{requested_chat}' was stopped.", "room": st}
+        except Exception as e:
+            logger.warning(f"CANCEL: room stop for '{requested_chat}' failed: {e}")
         count = system.llm_chat.cancel_streams(chat_name=requested_chat,
                                                exclude_chats=(None if requested_chat else _ext))
         if count == 0:
@@ -349,8 +636,7 @@ async def handle_cancel(request: Request, _=Depends(require_login), system=Depen
             "cancelled": count,
         }
     except Exception as e:
-        logger.error(f"Error during cancellation: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("stop the reply", e)
 
 
 @router.get("/api/events")
@@ -416,12 +702,12 @@ async def get_unified_status(request: Request, _=Depends(require_login), system=
         # now aggregates across per-request streams.
         is_streaming = system.llm_chat.any_streaming() if hasattr(system.llm_chat, 'any_streaming') else False
 
-        context_limit = getattr(config, 'CONTEXT_LIMIT', 32000)
         raw_messages = system.llm_chat.session_manager.get_messages()
         message_count = len(raw_messages)
+        # Thinking is not sent to the model (history.get_messages_for_llm), so
+        # it doesn't count - /api/history agreed already; this route added it.
         history_tokens = sum(
             count_message_tokens(m.get("content", ""), include_images=False)
-            + count_tokens(m.get("thinking", "") or "")
             for m in raw_messages
         )
 
@@ -432,7 +718,8 @@ async def get_unified_status(request: Request, _=Depends(require_login), system=
             prompt_tokens = 0
 
         total_used = history_tokens + prompt_tokens
-        context_percent = min(100, int((total_used / context_limit) * 100)) if context_limit > 0 else 0
+        from core.chat import budget
+        context = budget.meter(active_chat, total_used)
 
         user_tools = list(function_names)
 
@@ -451,6 +738,7 @@ async def get_unified_status(request: Request, _=Depends(require_login), system=
             "stt_enabled": config.STT_ENABLED,
             "stt_provider": getattr(config, 'STT_PROVIDER', 'none'),
             "stt_ready": not isinstance(system.whisper_client, _NullWhisperClient),
+            "stt_why": getattr(system, 'stt_why', None),
             "wakeword_enabled": config.WAKE_WORD_ENABLED,
             "wakeword_ready": not isinstance(system.wake_detector, _NullWakeWordDetector),
             "tts_playing": tts_playing,
@@ -463,11 +751,7 @@ async def get_unified_status(request: Request, _=Depends(require_login), system=
                 "enabled": spice_enabled,
                 "available": is_assembled
             },
-            "context": {
-                "used": total_used,
-                "limit": context_limit,
-                "percent": context_percent
-            },
+            "context": context,
             "chat_settings": chat_settings
         }
     except Exception as e:
@@ -535,23 +819,23 @@ async def get_init_data(request: Request, _=Depends(require_login), system=Depen
         enabled = set(function_manager.get_enabled_function_names())
         modules = {}
         for module_name, module_info in function_manager.function_modules.items():
-            functions = []
             for tool in module_info['tools']:
                 func_name = tool['function']['name']
                 if func_name in hidden_functions:
                     continue
-                functions.append({
+                # one group per tool CATEGORY (mirrors /api/functions, 2026-10-08)
+                meta = function_manager.tool_meta(func_name) or {}
+                key = meta.get('category') or module_info.get('group') or module_name
+                slot = modules.setdefault(key, {"functions": [], "count": 0, "emoji": ""})
+                slot["functions"].append({
                     "name": func_name,
                     "description": tool['function'].get('description', ''),
                     "enabled": func_name in enabled,
-                    "is_network": func_name in network_functions
+                    "is_network": func_name in network_functions,
+                    "writes": bool(meta.get('writes')),
                 })
-            # Same GROUP → one display group (mirrors /api/functions)
-            key = module_info.get('group') or module_name
-            slot = modules.setdefault(key, {"functions": [], "count": 0, "emoji": ""})
-            slot["functions"].extend(functions)
-            slot["count"] += len(functions)
-            slot["emoji"] = slot["emoji"] or module_info.get('emoji', '')
+                slot["count"] += 1
+                slot["emoji"] = slot["emoji"] or module_info.get('emoji', '')
 
         # Prompts data
         from core import prompt_packs
@@ -601,7 +885,9 @@ async def get_init_data(request: Request, _=Depends(require_login), system=Depen
 
         # Settings
         avatars_in_chat = getattr(config, 'AVATARS_IN_CHAT', False)
-        wizard_step = getattr(config, 'SETUP_WIZARD_STEP', 'complete')
+        # The setup wizard's boot gate (views/setup.js, main.js): complete, or the step to resume at
+        setup_state = {"complete": bool(getattr(config, 'SETUP_COMPLETE', False)),
+                       "step": getattr(config, 'SETUP_STEP', '') or ''}
 
         # Avatars
         STATIC_DIR = PROJECT_ROOT / "interfaces" / "web" / "static"
@@ -725,39 +1011,60 @@ async def get_init_data(request: Request, _=Depends(require_login), system=Depen
                 "DEFAULT_BACKGROUND": getattr(config, 'DEFAULT_BACKGROUND', '') or '',
                 "DEFAULT_USERNAME": getattr(config, 'DEFAULT_USERNAME', 'Human Protagonist'),
                 "PERSONA_FAVORITES": list(getattr(config, 'PERSONA_FAVORITES', []) or []),
-                "USER_TIMEZONE": getattr(config, 'USER_TIMEZONE', 'UTC') or 'UTC'
+                "USER_TIMEZONE": getattr(config, 'USER_TIMEZONE', 'UTC') or 'UTC',
+                "NOTIFY_TOAST_SECONDS": getattr(config, 'NOTIFY_TOAST_SECONDS', 4),
+                "NOTIFY_TOAST_MIN_LEVEL": getattr(config, 'NOTIFY_TOAST_MIN_LEVEL', 'success') or 'success'
             },
-            "wizard_step": wizard_step,
+            "setup": setup_state,
             "avatars": avatars,
             "plugins_config": plugins_config,
             "scope_declarations": scope_declarations,
             "load_errors": _get_load_errors()
         }
     except Exception as e:
-        logger.error(f"Error getting init data: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("load the chat page", e)
 
 
 # =============================================================================
 # HISTORY MANAGEMENT ROUTES
 # =============================================================================
 
-def _bound_belt(request: Request, system):
-    """F1 (2026-09-08): the message-edit routes act on the ACTIVE chat. A
-    rail bound to a session by name sends `?chat=`; when that isn't the
-    active chat any more (the pointer moved under the room) refuse, rather
-    than edit the wrong transcript. Absent = legacy caller, no check."""
-    bound = (request.query_params.get('chat') or '').strip()
-    if bound and bound != system.llm_chat.get_active_chat():
-        raise HTTPException(status_code=409, detail=(
-            f"This rail is bound to '{bound}' but the active chat moved elsewhere — "
-            f"editing works only while it's the active chat."))
+def _edit_target(request: Request, system):
+    """The chat a message-edit route works on: the rail's own (`?chat=`, a room's
+    rail bound by name), else the active chat. F1's belt (2026-09-08) refused a
+    bound chat that was not the active one; since the landing-chat split
+    (2026-10-13) the Chat view's chat never moves for a room, so the edit goes
+    to the bound chat BY NAME (_edit)."""
+    return (request.query_params.get('chat') or '').strip() or system.llm_chat.get_active_chat()
+
+
+def _edit(system, target, op, *args):
+    """One message edit: the active chat through the manager's own methods, as
+    ever; another chat by name (ChatSessionManager.edit_chat_rows). (ok, error)."""
+    sm = system.llm_chat.session_manager
+    own = {'remove_last': 'remove_last_messages', 'remove_from_user': 'remove_from_user_message',
+           'remove_from_assistant': 'remove_from_assistant_timestamp',
+           'remove_last_assistant': 'remove_last_assistant_in_turn',
+           'edit': 'edit_message_by_timestamp', 'remove_tool_call': 'remove_tool_call'}
+    if target == system.llm_chat.get_active_chat():            # the same truth _edit_target reads
+        return (True, None) if getattr(sm, own[op])(*args) else (False, 'not found')
+    return sm.edit_chat_rows(target, op, *args)
+
+
+def _edited(ok, err, found_status, found_detail, failed_detail):
+    """The edit routes' answer: success, or the status the route always gave."""
+    if ok:
+        return None
+    if err == 'not found':
+        raise HTTPException(status_code=found_status, detail=found_detail)
+    raise HTTPException(status_code=500, detail=err or failed_detail)
 
 
 @router.delete("/api/history/messages")
 async def remove_history_messages(request: Request, _=Depends(require_login), system=Depends(get_system)):
-    """Remove messages from history."""
-    _bound_belt(request, system)
+    """Remove messages from history: the rail's own chat (`?chat=`), else the active chat."""
+    target = _edit_target(request, system)
+    sm = system.llm_chat.session_manager
     data = await request.json()
     count = data.get('count', 0) if data else 0
     user_message = data.get('user_message') if data else None
@@ -765,24 +1072,35 @@ async def remove_history_messages(request: Request, _=Depends(require_login), sy
     # Method 1: Delete from specific user message
     if user_message:
         try:
-            if system.llm_chat.session_manager.remove_from_user_message(user_message):
-                return {"status": "success", "message": "Removed from user message"}
-            else:
-                raise HTTPException(status_code=404, detail="User message not found")
+            ok, err = _edit(system, target, 'remove_from_user', user_message, (data or {}).get('timestamp'))
         except Exception as e:
-            logger.error(f"Error removing from user message: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            raise server_error("remove those messages", e)
+        _edited(ok, err, 404, "User message not found", "Failed to remove")
+        return {"status": "success", "message": "Removed from user message"}
 
     # Method 2: Clear all
     if count == -1:
         try:
-            session_manager = system.llm_chat.session_manager
-            chat_name = session_manager.get_active_chat_name()
-            session_manager.clear()
-
+            # a chat room clears through its own door (core/rooms.py): the run settles, its
+            # seats' own chats are wiped with it, each guest's box sets hers aside and starts
+            # fresh. The sidebar's x on a bound room used to wipe the room's rows alone.
+            try:
+                from core import rooms
+                if rooms.is_room(target):
+                    rooms.clear(target)                      # publishes CHAT_CLEARED itself
+                    return {"status": "success", "message": "The room was cleared."}
+            except rooms.RoomError as e:
+                raise HTTPException(status_code=409, detail=str(e))
+            if target != sm.get_active_chat_name():          # a rail bound by name: that chat, never the pointer's
+                if not sm.clear_chat(target):
+                    raise HTTPException(status_code=409, detail=f"'{target}' could not be cleared (streaming, or sealed)")
+            else:
+                sm.clear()
             origin = request.headers.get('X-Session-ID')
-            publish(Events.CHAT_CLEARED, {"chat_name": chat_name, "origin": origin})
+            publish(Events.CHAT_CLEARED, {"chat_name": target, "origin": origin})
             return {"status": "success", "message": "All chat history cleared."}
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Error clearing history: {e}")
             raise HTTPException(status_code=500, detail="Failed to clear history")
@@ -790,67 +1108,62 @@ async def remove_history_messages(request: Request, _=Depends(require_login), sy
     # Method 3: Delete last N
     if not isinstance(count, int) or count <= 0:
         raise HTTPException(status_code=400, detail="Invalid count")
-
     try:
-        if system.llm_chat.session_manager.remove_last_messages(count):
-            return {"status": "success", "message": f"Removed {count} messages.", "deleted": count}
-        else:
-            raise HTTPException(status_code=500, detail="Failed to remove messages")
+        ok, err = _edit(system, target, 'remove_last', count)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("remove those messages", e)
+    _edited(ok, err, 500, "Failed to remove messages", "Failed to remove messages")
+    return {"status": "success", "message": f"Removed {count} messages.", "deleted": count}
 
 
 @router.post("/api/history/messages/remove-last-assistant")
 async def remove_last_assistant(request: Request, _=Depends(require_login), system=Depends(get_system)):
     """Remove only the last assistant message in a turn."""
-    _bound_belt(request, system)
+    target = _edit_target(request, system)
     data = await request.json()
     timestamp = data.get('timestamp')
     if not timestamp:
         raise HTTPException(status_code=400, detail="Timestamp required")
     try:
-        if system.llm_chat.session_manager.remove_last_assistant_in_turn(timestamp):
-            return {"status": "success", "message": "Removed last assistant"}
-        else:
-            raise HTTPException(status_code=500, detail="Failed to remove")
+        ok, err = _edit(system, target, 'remove_last_assistant', timestamp)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("remove that reply", e)
+    _edited(ok, err, 500, "Failed to remove", "Failed to remove")
+    return {"status": "success", "message": "Removed last assistant"}
 
 
 @router.post("/api/history/messages/remove-from-assistant")
 async def remove_from_assistant(request: Request, _=Depends(require_login), system=Depends(get_system)):
     """Remove assistant message and everything after it."""
-    _bound_belt(request, system)
+    target = _edit_target(request, system)
     data = await request.json()
     timestamp = data.get('timestamp')
     if not timestamp:
         raise HTTPException(status_code=400, detail="Timestamp required")
     try:
-        if system.llm_chat.session_manager.remove_from_assistant_timestamp(timestamp):
-            return {"status": "success", "message": "Removed from assistant"}
-        else:
-            raise HTTPException(status_code=404, detail="Assistant message not found")
+        ok, err = _edit(system, target, 'remove_from_assistant', timestamp)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("remove those messages", e)
+    _edited(ok, err, 404, "Assistant message not found", "Failed to remove")
+    return {"status": "success", "message": "Removed from assistant"}
 
 
 @router.delete("/api/history/tool-call/{tool_call_id}")
 async def remove_tool_call(tool_call_id: str, request: Request, _=Depends(require_login), system=Depends(get_system)):
     """Remove a specific tool call and its result."""
-    _bound_belt(request, system)
+    target = _edit_target(request, system)
     try:
-        if system.llm_chat.session_manager.remove_tool_call(tool_call_id):
-            return {"status": "success", "message": "Tool call removed"}
-        else:
-            raise HTTPException(status_code=404, detail="Tool call not found")
+        ok, err = _edit(system, target, 'remove_tool_call', tool_call_id)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("remove that tool call", e)
+    _edited(ok, err, 404, "Tool call not found", "Failed to remove")
+    return {"status": "success", "message": "Tool call removed"}
 
 
 @router.post("/api/history/messages/edit")
 async def edit_message(request: Request, _=Depends(require_login), system=Depends(get_system)):
     """Edit a message by timestamp."""
-    _bound_belt(request, system)
+    target = _edit_target(request, system)
     data = await request.json()
     role = data.get('role')
     timestamp = data.get('timestamp')
@@ -867,18 +1180,26 @@ async def edit_message(request: Request, _=Depends(require_login), system=Depend
         raise HTTPException(status_code=400, detail="Message cannot be empty")
 
     try:
-        if system.llm_chat.session_manager.edit_message_by_timestamp(role, timestamp, new_content):
-            return {"status": "success", "message": "Message updated"}
-        else:
-            raise HTTPException(status_code=404, detail="Message not found")
+        ok, err = _edit(system, target, 'edit', role, timestamp, new_content)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("save the edit", e)
+    _edited(ok, err, 404, "Message not found", "Failed to edit")
+    return {"status": "success", "message": "Message updated"}
 
 
 @router.get("/api/history/raw")
-async def get_raw_history(request: Request, _=Depends(require_login), system=Depends(get_system)):
-    """Get raw history structure."""
-    return system.llm_chat.session_manager.get_messages()
+async def get_raw_history(request: Request, chat: str = None, _=Depends(require_login), system=Depends(get_system)):
+    """Get raw history structure: the active chat, or a chat by name (`?chat=`,
+    a rail bound to it: Continue read the active chat's tail there, hunt 20).
+    A sealed chat answers 404, like a missing one (export_chat)."""
+    sm = system.llm_chat.session_manager
+    chat = (chat or '').strip()
+    if chat and chat != sm.get_active_chat_name():
+        data = sm.export_chat(chat)
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"Chat '{chat}' not found")
+        return data.get("messages") or []
+    return sm.get_messages()
 
 
 @router.post("/api/history/import")
@@ -902,7 +1223,7 @@ async def import_history(request: Request, _=Depends(require_login), system=Depe
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("import that chat", e)
 
 
 # =============================================================================
@@ -926,9 +1247,9 @@ async def list_chats(request: Request, type: str = None, kind: str = None,
         if want:
             chats = [c for c in chats if c.get('kind') == want]
         if slim:
-            keep = ('mode', 'game_id', 'private_chat', 'archived', 'persona', 'prompt',
+            keep = ('mode', 'game_id', 'room', 'private_chat', 'archived', 'persona', 'prompt',
                     'llm_primary', 'llm_model', 'toolset', 'trim_color',
-                    'private_display_name')
+                    'private_display_name', 'memory_scope')
             # New dicts, never in-place: the store's entries are this
             # request's, but a projection that mutates its input is a trap
             # for the next caller who shares the list.
@@ -1016,6 +1337,13 @@ def _delete_one_chat(system, chat_name: str, origin=None):
     operator's persona/tools/scopes. Refuse until the call ends."""
     if chat_name in _live_call_chats(system):
         return False, f"'{chat_name}' has a live phone call — hang up before deleting."
+    # a chat room's seats have chats of their own and its guests a word coming
+    # (core/rooms.py): the record is read BEFORE the row goes
+    try:
+        from core import rooms
+        rooms.chat_deleting(chat_name)
+    except Exception as e:
+        logger.warning(f"rooms.chat_deleting('{chat_name}') failed: {e}")
     was_active = (chat_name == system.llm_chat.get_active_chat())
     if not system.llm_chat.delete_chat(chat_name):
         return False, f"Cannot delete '{chat_name}'"
@@ -1025,17 +1353,24 @@ def _delete_one_chat(system, chat_name: str, origin=None):
         # this explicit apply stays. Don't "symmetrize" it away.
         settings = system.llm_chat.session_manager.get_chat_settings()
         _apply_chat_settings(system, settings)
-    # Cleanup per-chat RAG documents
-    try:
-        from plugins.memory.tools import knowledge_tools as knowledge
-        knowledge.delete_scope(f"__rag__:{chat_name}")
-    except Exception:
-        pass
-    # Dismiss any agents spawned for this chat
+    # Dismiss any agents spawned for this chat, and forget their rows
     try:
         if hasattr(system, 'agent_manager') and system.agent_manager:
             for agent in system.agent_manager.check_all(chat_name=chat_name):
                 system.agent_manager.dismiss(agent['id'])
+            if hasattr(system.agent_manager, 'chat_deleted'):
+                system.agent_manager.chat_deleted(chat_name)
+    except Exception:
+        pass
+    # Whatever was waiting in its inbox goes with it, and a room's rounds end
+    try:
+        from core.chat import inbox
+        inbox.drop_chat(chat_name, 'chat deleted')
+    except Exception:
+        pass
+    try:
+        from core import rooms
+        rooms.chat_deleted(chat_name)
     except Exception:
         pass
     _fire_chat_hook("chat_deleted", {"name": chat_name})
@@ -1095,6 +1430,17 @@ async def bulk_clear_chats(request: Request, _=Depends(require_login), system=De
         name = str(name)
         if name in live:
             results[name] = {"ok": False, "message": "live phone call — hang up first"}
+            continue
+        # a chat room clears through its own door (core/rooms.py): the run settles,
+        # its seats' own chats are wiped with it, its guests are told (2026-10-12)
+        try:
+            from core import rooms
+            if rooms.is_room(name):
+                rooms.clear(name)
+                results[name] = {"ok": True, "message": "Cleared"}
+                continue
+        except Exception as e:
+            results[name] = {"ok": False, "message": str(e) or type(e).__name__}
             continue
         ok = system.llm_chat.session_manager.clear_chat(name)
         results[name] = {"ok": ok, "message": "Cleared" if ok else "Not found or failed"}
@@ -1201,10 +1547,20 @@ async def rename_chat(chat_name: str, request: Request, _=Depends(require_login)
     ok, result = system.llm_chat.session_manager.rename_chat(chat_name, new_name)
     if not ok:
         raise HTTPException(status_code=400, detail=result)
-    # Carry the per-chat RAG scope along
+    # ...and its inbox, its room runtime, and its agents' rows
     try:
-        from plugins.memory.tools import knowledge_tools as knowledge
-        knowledge.rename_scope(f"__rag__:{chat_name}", f"__rag__:{result}")
+        from core.chat import inbox
+        inbox.rename_chat(chat_name, result)
+    except Exception:
+        pass
+    try:
+        from core import rooms
+        rooms.chat_renamed(chat_name, result)
+    except Exception:
+        pass
+    try:
+        if hasattr(system, 'agent_manager') and hasattr(system.agent_manager, 'chat_renamed'):
+            system.agent_manager.chat_renamed(chat_name, result)
     except Exception:
         pass
     origin = request.headers.get('X-Session-ID')
@@ -1233,6 +1589,82 @@ async def compress_status(_=Depends(require_login)):
     """Status of the one-at-a-time compress job (the UI polls this)."""
     from core.chat import compress
     return compress.get_job_status()
+
+
+@router.get("/api/chats/compress/instructions")
+async def get_compress_instructions(kind: str = '', _=Depends(require_login)):
+    """The compress instructions in force, and the default a reset returns to.
+    kind=daily: the day-summary wording of /compact-daily instead."""
+    from core.chat import compress
+    daily = kind == 'daily'
+    default = compress.DAILY_INSTRUCTIONS if daily else compress.DEFAULT_INSTRUCTIONS
+    try:
+        return {"instructions": compress.load_instructions(daily=daily), "default": default}
+    except (ValueError, OSError) as e:
+        # The saved file cannot be read: the box still opens, on the default,
+        # and says why, so a Save from here repairs it.
+        return {"instructions": default, "default": default, "unreadable": str(e)}
+
+
+@router.put("/api/chats/compress/instructions")
+async def put_compress_instructions(request: Request, kind: str = '', _=Depends(require_login)):
+    """Save the override (user/prompts/compress_instructions.txt, or
+    compact_daily_instructions.txt for kind=daily). Blank or the default
+    removes it."""
+    from core.chat import compress
+    daily = kind == 'daily'
+    text = ((await request.json()) or {}).get('instructions', '')
+    if not isinstance(text, str):
+        raise HTTPException(status_code=400, detail="instructions must be text")
+    try:
+        compress.save_instructions(text, daily=daily)
+        return {"status": "success", "instructions": compress.load_instructions(daily=daily)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except OSError as e:
+        raise HTTPException(status_code=503, detail=f"The instructions file could not be written ({e}). Try again.")
+
+
+@router.get("/api/chats/compress/preview")
+async def preview_day_choices(chat: str = '', _=Depends(require_login), system=Depends(get_system)):
+    """The days of a chat the day wording can be tried on (still raw turns,
+    today included), newest first. No model call."""
+    from core.chat import compress
+    try:
+        return {"days": await asyncio.to_thread(compress.preview_days, system.llm_chat.session_manager, chat)}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/api/chats/compress/preview")
+async def preview_day_summary(request: Request, _=Depends(require_login), system=Depends(get_system)):
+    """Try the day wording: what /compact-daily would write for one day of a
+    chat, with nothing written anywhere. Body: {chat, instructions?, day?}. One
+    real model call with the chat's own model (several for a long day)."""
+    from core import commands
+    from core.chat import compress
+    from core.personas import persona_manager
+    data = await request.json()
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="The body must be an object")
+    chat, text = data.get('chat'), data.get('instructions')
+    if not isinstance(chat, str) or not chat.strip() or (text is not None and not isinstance(text, str)):
+        raise HTTPException(status_code=400, detail="chat (a name) is required; instructions must be text")
+    sm = system.llm_chat.session_manager
+    settings = sm.read_chat_settings(chat)
+    if settings is None:
+        raise HTTPException(status_code=404, detail=f"Chat '{chat}' not found")
+    persona = settings.get('persona') or ''
+    if persona and not persona_manager.exists(persona):
+        persona = ''
+    try:
+        return await asyncio.to_thread(
+            compress.preview_day, sm, chat, settings.get('llm_primary') or 'auto',
+            settings.get('llm_model') or '', commands.DAILY_TOKENS, persona, text, data.get('day'))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise server_error("try the day summary", e)
 
 
 @router.post("/api/chats/{chat_name}/trim")
@@ -1341,10 +1773,20 @@ async def compress_chat(chat_name: str, request: Request, _=Depends(require_logi
         if not _local:
             raise HTTPException(status_code=400,
                                 detail=f"'{chat_name}' is a private chat — compression needs a provider marked local/private-safe.")
+    # Whose voice the summary speaks in. Only the NAME reaches the summarizer:
+    # a persona's prompt can be private and this provider can be a cloud one.
+    # No choice sent = the chat's own persona, dropped if it no longer exists.
+    from core.personas import persona_manager
+    chosen = 'persona' in data
+    persona = (data['persona'] if chosen else chat_settings.get('persona')) or ''
+    if persona and not (isinstance(persona, str) and persona_manager.exists(persona)):
+        if chosen:
+            raise HTTPException(status_code=400, detail="Unknown persona")
+        persona = ''
     ok, err = compress.start_compress_job(
         sm, chat_name, mode=mode, provider_key=provider_key,
         model=(data.get('model') or '').strip(), target_tokens=target_tokens,
-        keep_last_turns=keep_last,
+        keep_last_turns=keep_last, persona=persona,
         # Fork 2A (2026-07-16): private chats never write the plaintext
         # backup export — the whole point of the flag is nothing readable
         # leaves the DB.
@@ -1402,8 +1844,31 @@ async def activate_chat(chat_name: str, request: Request, _=Depends(require_logi
 
 @router.get("/api/chats/active")
 async def get_active_chat(request: Request, _=Depends(require_login), system=Depends(get_system)):
-    """Get active chat name."""
-    return {"active_chat": system.llm_chat.get_active_chat()}
+    """Get active chat name - and where voice lands right now (the same, unless a room is open)."""
+    from core.chat.history import landing_chat
+    return {"active_chat": system.llm_chat.get_active_chat(),
+            "landing": landing_chat(system.llm_chat.session_manager)}
+
+
+@router.post("/api/chats/{chat_name}/landing")
+async def set_landing_chat(chat_name: str, request: Request, _=Depends(require_login), system=Depends(get_system)):
+    """Where the person's VOICE lands while a surface other than the Chat view has
+    them: a chat room says {on: true} while it is open and {on: false} on the way
+    out (views/rooms.js). The wake word, a satellite and the browser conversation
+    land there; typed turns in the Chat view stay on the active chat, which never
+    moves for it (the one pointer used to play both parts, 2026-10-13)."""
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    on = bool((data or {}).get('on', True)) if isinstance(data, dict) else True
+    sm = system.llm_chat.session_manager
+    if on:
+        if not sm.set_landing_chat(chat_name):
+            raise HTTPException(status_code=404, detail=f"Chat '{chat_name}' not found")
+    elif getattr(sm, 'landing_chat_name', None) == chat_name:
+        sm.set_landing_chat(None)
+    return {"status": "success", "landing": sm.get_landing_chat_name(), "active_chat": sm.get_active_chat_name()}
 
 
 def _backfill_persona_visuals(chat_settings):
@@ -1453,7 +1918,7 @@ async def get_chat_settings(chat_name: str, request: Request, _=Depends(require_
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("load this chat's settings", e)
 
 
 @router.get("/api/chats/{chat_name}/prompt-preview")
@@ -1487,7 +1952,7 @@ async def chat_prompt_preview(chat_name: str, request: Request, _=Depends(requir
             token = stream_brain.set_override(sess)
         settings = sm.get_chat_settings()
         prompt, _user, _ = llm._get_system_prompt()
-        ghost = ghost_messages.build_ghost_message(system, settings, "")
+        ghost = ghost_messages.build_ghost_message(system, settings, "", chat_name=sm._effective_chat_name())
         if sess is not None:
             names = sorted(t["function"]["name"] for t in (sess["tools"] or []))
         else:
@@ -1501,10 +1966,27 @@ async def chat_prompt_preview(chat_name: str, request: Request, _=Depends(requir
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("build this chat's prompt preview", e)
     finally:
         if token is not None:
             stream_brain.reset_override(token)
+
+
+@router.get("/api/chats/{chat_name}/ghost-last")
+async def chat_ghost_last(chat_name: str, _=Depends(require_login), system=Depends(get_system)):
+    """The ghost envelope this chat's last turn actually sent (in memory since
+    boot; prompt-preview is the prediction of the next one). ghost None = no
+    turn since boot, "" = the last turn had none. A private chat is never
+    kept; a sealed or unknown one answers 404 like every other chat route."""
+    from core import ghost_messages
+    settings = system.llm_chat.session_manager.get_settings_for(chat_name)
+    if settings is None:
+        raise HTTPException(status_code=404, detail=f"Chat '{chat_name}' not found")
+    if settings.get('private_chat'):
+        return {"chat": chat_name, "private": True, "ghost": None, "at": None}
+    got = ghost_messages.last(chat_name)
+    return {"chat": chat_name, "private": False,
+            "ghost": got[1] if got else None, "at": got[0] if got else None}
 
 
 @router.put("/api/chats/{chat_name}/settings")
@@ -1641,7 +2123,7 @@ async def update_chat_settings(chat_name: str, request: Request, _=Depends(requi
         # and the origin-less TOOLSET_CHANGED that made every tab refetch
         # 7 endpoints per click (hunt 2026-08-17 M16). Nothing in
         # _apply_chat_settings reads these two keys.
-        if new_settings and set(new_settings) <= {"motion", "background"}:
+        if new_settings and set(new_settings) <= {"motion", "background", "rag_context"}:
             origin = request.headers.get('X-Session-ID')
             publish(Events.CHAT_SETTINGS_CHANGED,
                     {"chat": chat_name, "settings": new_settings, "origin": origin})
@@ -1669,4 +2151,4 @@ async def update_chat_settings(chat_name: str, request: Request, _=Depends(requi
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("save this chat's settings", e)

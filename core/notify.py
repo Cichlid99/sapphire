@@ -1,0 +1,851 @@
+# core/notify.py - the notification center's engine (tmp/notification-center-plan.md)
+#
+# A toast is what you did; a notification is what happened to you. Rows live
+# here, in user/notifications.json (a ring of RING rows; active rows are never
+# pruned), and reach every tab over the bus as `notification`. Beside it,
+# user/notifications-once.json is the ledger of keys posted with once=True: a
+# boot result says itself one time ever, however the ring, a dismiss or Clear
+# all treat its row. The browser
+# half, shared/notify.js, paints toasts FROM rows; flash() is the passthrough,
+# a toast with no row. Levels: info is the log (never toasts, never counts),
+# success toasts, warning counts yellow, error and critical count red,
+# critical sticks until clicked. A progress row starts 'active', sorts first
+# everywhere and cannot be cleared until it ends; its ticks ride the bus only
+# (`notification_progress`), the file sees state changes.
+#
+# Never a private chat name in a row: there is no chat field, and a caller in
+# a private context passes private=True, which turns the row into a flash.
+#
+# Publishers of the old events keep publishing them: the routing table in
+# init() turns plugin_notice, plugin_load_error, plugin_reloaded,
+# continuity_task_error, sapphire_health_alert and stt_error into rows or
+# flashes here, so every plugin written against those lands in the center
+# unchanged. A row born on the server carries no origin (every tab paints
+# it); a row posted by a tab carries that tab's origin and the bus client
+# skips its own echo (it painted the toast before the POST).
+import json
+import logging
+import os
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+LEVELS = ('info', 'success', 'warning', 'error', 'critical')
+STATES = ('open', 'active', 'done', 'failed')
+RING = 500
+TITLE_MAX, BODY_MAX, KEY_MAX = 200, 1000, 128
+TICK_S = 0.1                      # progress ticks on the bus: at most this often per row
+PHASES = (None, 'waiting', 'stalled')   # what an active row is doing besides moving: in line, or not moving
+SWEEP_S = 2.0                     # how often watched rows are checked for a stall
+PROJECT_ROOT = Path(__file__).absolute().parent.parent
+STORE = PROJECT_ROOT / 'user' / 'notifications.json'
+
+_lock = threading.RLock()
+_rows: dict = {}                  # id -> row; insertion order = creation, or the last re-fire
+_once: list = []                  # keys ever posted with once=True, oldest first (the ledger file)
+_last_tick: dict = {}             # id -> time of the last tick that went out
+_moved: dict = {}                 # id -> time its producer last ticked it (a throttled tick counts)
+_watch: dict = {}                 # id -> {'after', 'hosts', 'why'}: rows the stall watch looks at
+_dog = None                       # the stall watch thread, started by the first watch()
+_KEEP = object()
+_loaded = False
+_hooked = False
+
+
+def _publish(event, data):
+    try:
+        from core.event_bus import publish
+        publish(event, data, ephemeral=True)     # tabs fetch the list on connect; no replay
+    except Exception as e:
+        logger.debug(f"[NOTIFY] publish {event} failed: {e}")
+
+
+def _text(s, cap):
+    return str(s if s is not None else '')[:cap]
+
+
+def _clean_go(go):
+    """A click target: {view, tab?, key?} or {hash}. Anything else is None."""
+    if not isinstance(go, dict):
+        return None
+    if isinstance(go.get('hash'), str) and go['hash'].startswith('#'):
+        return {'hash': go['hash'][:200]}
+    if isinstance(go.get('view'), str) and go['view']:
+        out = {'view': go['view'][:64]}
+        for k in ('tab', 'key'):
+            if isinstance(go.get(k), str) and go[k]:
+                out[k] = go[k][:64]
+        return out
+    return None
+
+
+def _clean_action(action):
+    """A row's button: {repair, label} naming a registered repair. A bare
+    name is fine. Anything else is None. The name is checked when the button
+    is pressed, not here: rows outlive the process that registered it."""
+    if isinstance(action, str):
+        action = {'repair': action}
+    if not isinstance(action, dict) or not isinstance(action.get('repair'), str) or not action['repair']:
+        return None
+    label = action.get('label') if isinstance(action.get('label'), str) else ''
+    return {'repair': action['repair'][:64], 'label': (label.strip() or 'Repair')[:32]}
+
+
+def _load():
+    global _loaded
+    with _lock:
+        if _loaded:
+            return
+        _loaded = True
+        data = []
+        try:
+            if STORE.exists():
+                data = json.loads(STORE.read_text(encoding='utf-8'))
+        except Exception as e:
+            logger.warning(f"[NOTIFY] {STORE.name} unreadable, starting empty: {e}")
+        swept = 0
+        for r in (data if isinstance(data, list) else []):
+            if not isinstance(r, dict) or not r.get('id'):
+                continue
+            if r.get('state') == 'active' and r.get('key') == 'restart':
+                # the restart row (restarting()): this boot IS its ending
+                r.update(state='done', level='success', body=r.get('title') or '', title='Restarted',
+                         updated=time.time(), read=False)
+            elif r.get('state') == 'active':         # work the last process never finished
+                r.update(state='failed', level='warning', body='Interrupted by a restart.',
+                         updated=time.time(), read=False, phase=None)
+                swept += 1
+            _rows[r['id']] = r
+        if swept:
+            _save_locked()
+            logger.info(f"[NOTIFY] {swept} active row(s) from the last run marked interrupted")
+        try:
+            once = json.loads(_once_path().read_text(encoding='utf-8')) if _once_path().exists() else []
+            _once[:] = [k for k in once if isinstance(k, str)] if isinstance(once, list) else []
+        except Exception as e:
+            logger.warning(f"[NOTIFY] {_once_path().name} unreadable, starting empty: {e}")
+
+
+def _once_path():
+    return STORE.with_name('notifications-once.json')      # beside the ring, wherever the ring is (tests move it)
+
+
+def _write_locked(path, data):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f'.{path.stem}-', suffix='.json')
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f)
+        from core.fs_utils import replace_with_retry
+        replace_with_retry(Path(tmp), path)
+    except Exception as e:
+        logger.warning(f"[NOTIFY] could not write {path.name}: {e}")
+
+
+def _save_locked():
+    _write_locked(STORE, list(_rows.values()))
+
+
+def _prune_locked():
+    """Over the ring: the log (info, success) goes first, oldest first, then
+    the rest, oldest first. Active rows never."""
+    extra = len(_rows) - RING
+    if extra <= 0:
+        return
+    quiet = [r['id'] for r in _rows.values() if r['state'] != 'active' and r['level'] in ('info', 'success')]
+    loud = [r['id'] for r in _rows.values() if r['state'] != 'active' and r['level'] not in ('info', 'success')]
+    for rid in (quiet + loud)[:extra]:
+        _rows.pop(rid, None)
+
+
+def notify(title, level='info', body='', source='core', go=None, key=None,
+           private=False, origin=None, state='open', progress=None, once=False, action=None,
+           phase=None):
+    """A row, and the toast its level earns. Returns the row id, or None for a
+    flash (private=True). A key makes the row re-fire instead of piling up:
+    the row with that key is updated, marked unread and moved to the front.
+    once=True with a key: posted one time ever. The key goes on the ledger
+    (user/notifications-once.json) and a key already there posts nothing, even
+    after the ring, a dismiss or Clear all took the row (a boot result that
+    must say itself once, not once per boot its row is missing).
+    action: a one-click fix the row wears as a button - a name given to
+    register_repair(), or {repair, label}. See repair().
+    phase: 'waiting' for an active row whose work has not started (it is in
+    line behind another); the stall watch sets 'stalled' (watch())."""
+    level = level if level in LEVELS else 'info'
+    phase = phase if phase in PHASES and state == 'active' else None
+    title = _text(title, TITLE_MAX).strip() or 'Notification'
+    body = _text(body, BODY_MAX)
+    if private:
+        flash(f"{title}: {body}" if body else title, level, origin=origin)
+        return None
+    _load()
+    now = time.time()
+    with _lock:
+        row = None
+        if key:
+            key = _text(key, KEY_MAX)
+            row = next((r for r in _rows.values() if r.get('key') == key), None)
+            if once:
+                if key in _once:
+                    return row['id'] if row else None
+                _once.append(key)
+                del _once[:-RING]
+                _write_locked(_once_path(), list(_once))
+                if row is not None:                   # said before the ledger existed: on the ledger now, not said again
+                    return row['id']
+        if row is not None:
+            _rows.pop(row['id'], None)
+            row.update(title=title, body=body, level=level, updated=now, read=False,
+                       state=state if state in STATES else 'open', progress=progress, phase=phase,
+                       source=_text(source or row.get('source') or 'core', 64))
+            if go is not None:
+                row['go'] = _clean_go(go)
+            if action is not None:
+                row['action'] = _clean_action(action)
+        else:
+            row = {'id': uuid.uuid4().hex[:12], 'ts': now, 'updated': now, 'level': level,
+                   'title': title, 'body': body, 'source': _text(source or 'core', 64),
+                   'state': state if state in STATES else 'open', 'progress': progress,
+                   'go': _clean_go(go), 'key': key or None, 'read': False,
+                   'action': _clean_action(action), 'phase': phase}
+        _rows[row['id']] = row
+        _prune_locked()
+        _save_locked()
+        out = dict(row)
+    _publish('notification', dict(out, origin=origin))
+    return out['id']
+
+
+def flash(message, level='info', seconds=None, origin=None):
+    """A toast with no row: the passthrough for click feedback and for words
+    not worth the log."""
+    _publish('notification_flash', {'message': _text(message, 500),
+                                    'level': level if level in LEVELS else 'info',
+                                    'seconds': seconds, 'origin': origin})
+
+
+# ── progress rows ──────────────────────────────────────────────────────────
+
+def begin(title, source='core', go=None, key=None, body='', phase=None):
+    """Start an active row. Returns its id; move it with tick(), end it with finish()."""
+    return notify(title, 'info', body, source, go, key, state='active', phase=phase,
+                  progress={'done': 0, 'total': 0, 'percent': None, 'indeterminate': True})
+
+
+def tick(rid, done=None, total=None, percent=None, text=None, phase=_KEEP):
+    """Move an active row along. Bus only, never the file; at most one tick per
+    TICK_S per row (finish() always lands, and so does a change of phase).
+    A tick is movement: one that names no phase takes a stalled row out of it,
+    so a producer that means to keep saying 'stalled' passes it each time."""
+    with _lock:
+        row = _rows.get(rid)
+        if not row or row['state'] != 'active':
+            return
+        turned = False
+        if phase is _KEEP and row.get('phase') == 'stalled':
+            phase = None
+            if text is None:
+                row['body'] = ''                # the watch's words, not the producer's
+            if rid in _watch:
+                _watch[rid]['why'] = ''
+        if phase is not _KEEP and phase in PHASES and phase != row.get('phase'):
+            row['phase'], turned = phase, True
+        p = dict(row.get('progress') or {})
+        if done is not None:
+            p['done'] = int(done)
+        if total is not None:
+            p['total'] = int(total)
+        if percent is None and p.get('total'):
+            percent = 100.0 * p.get('done', 0) / p['total']
+        if percent is not None:
+            p['percent'] = max(0, min(100, int(percent)))
+            p['indeterminate'] = False
+        row['progress'] = p
+        if text is not None:
+            row['body'] = _text(text, BODY_MAX)
+        now = time.time()
+        _moved[rid] = now
+        if not turned and now - _last_tick.get(rid, 0) < TICK_S:
+            return
+        _last_tick[rid] = now
+        row['updated'] = now
+        out = {'id': rid, 'progress': dict(p), 'body': row['body'], 'updated': now, 'phase': row.get('phase')}
+    _publish('notification_progress', out)
+
+
+def finish(rid, failed=False, body=None, title=None, origin=None, action=None):
+    """End an active row: done (success) or failed (error). Unread again, so
+    the end toasts and a failure counts red. origin: the tab whose click did
+    the work skips the echo (it flashed its own words). action: the button a
+    failed row wears (a retry, see repair()); a row that ended well wears none."""
+    with _lock:
+        row = _rows.get(rid)
+        if not row or row['state'] != 'active':
+            return
+        _rows.pop(rid, None)
+        p = dict(row.get('progress') or {})
+        if not failed:
+            p.update(percent=100, indeterminate=False)
+        row.update(state='failed' if failed else 'done', level='error' if failed else 'success',
+                   updated=time.time(), read=False, progress=p, phase=None,
+                   action=_clean_action(action) if failed else None)
+        if body is not None:
+            row['body'] = _text(body, BODY_MAX)
+        if title is not None:
+            row['title'] = _text(title, TITLE_MAX)
+        _rows[rid] = row
+        for d in (_last_tick, _moved, _watch):
+            d.pop(rid, None)
+        _save_locked()
+        out = dict(row)
+    _publish('notification', dict(out, origin=origin))
+
+
+# ── the stall watch ────────────────────────────────────────────────────────
+# A download that stops moving used to sit at its last percent saying "in
+# progress" (a first Whisper fetch: 19 minutes, 2026-11-24). A producer that
+# knows its row should keep moving says so with watch(); a row quiet for that
+# long turns 'stalled', says for how long, and, given the hosts it pulls from,
+# says what core/net_check.py makes of them. Its next tick ends the stall.
+
+def watch(rid, after=30, hosts=()):
+    """Call this active row stalled once it has not ticked for `after` seconds.
+    hosts: the servers it downloads from, checked when it stalls so the row
+    can say why."""
+    global _dog
+    with _lock:
+        if rid not in _rows:
+            return
+        _watch[rid] = {'after': float(after), 'hosts': tuple(hosts or ()), 'why': ''}
+        _moved[rid] = time.time()
+        if _dog is None or not _dog.is_alive():
+            _dog = threading.Thread(target=_sweep_forever, name='notify-stall-watch', daemon=True)
+            _dog.start()
+
+
+def _sweep_forever():
+    while True:
+        time.sleep(SWEEP_S)
+        try:
+            _sweep()
+        except Exception as e:
+            logger.warning(f"[NOTIFY] stall watch: {e}")
+
+
+def span_words(seconds):
+    s = int(seconds)
+    return f"{s} s" if s < 120 else f"{s // 60} min"
+
+
+def _sweep(now=None):
+    """One look at the watched rows. Returns the ids that turned stalled just now."""
+    now = time.time() if now is None else now
+    out, fresh = [], []
+    with _lock:
+        for rid, w in list(_watch.items()):
+            row = _rows.get(rid)
+            if not row or row['state'] != 'active':
+                _watch.pop(rid, None)
+                continue
+            idle = now - _moved.get(rid, now)
+            if idle < w['after']:
+                continue
+            if row.get('phase') != 'stalled':
+                row['phase'], w['why'] = 'stalled', ''
+                fresh.append((rid, w['hosts']))
+            why = w['why'] or ('Checking the connection.' if w['hosts'] else '')
+            row['body'] = _text(f"No movement for {span_words(idle)}. {why}".strip(), BODY_MAX)
+            row['updated'] = now
+            out.append({'id': rid, 'progress': dict(row.get('progress') or {}), 'body': row['body'],
+                        'updated': now, 'phase': 'stalled'})
+    for o in out:
+        _publish('notification_progress', o)
+    for rid, hosts in fresh:
+        if hosts:
+            threading.Thread(target=_say_why, args=(rid, hosts), name='notify-stall-why', daemon=True).start()
+    return [rid for rid, _ in fresh]
+
+
+def _say_why(rid, hosts):
+    try:
+        from core import net_check
+        why = net_check.why(hosts)
+    except Exception as e:
+        logger.debug(f"[NOTIFY] stall check failed: {e}")
+        return
+    with _lock:
+        if rid in _watch and (_rows.get(rid) or {}).get('phase') == 'stalled':
+            _watch[rid]['why'] = why            # the next sweep puts it in the row
+
+
+def size_words(n):
+    n = max(0, int(n or 0))
+    if n < 1000 * 1000:
+        return f"{max(1, n // 1000)} KB" if n else "0 KB"
+    mb = n / 1e6
+    if mb < 10:
+        return f"{mb:.1f} MB"
+    return f"{mb:.0f} MB" if mb < 1000 else f"{mb / 1000:.1f} GB"
+
+
+def bytes_words(done, total=None, rate=None):
+    """'44 MB of 141 MB, 6.0 MB/s, about 16 s left'. rate in bytes a second."""
+    out = [f"{size_words(done)} of {size_words(total)}" if total else f"{size_words(done)} so far"]
+    if rate and rate > 0:
+        out.append(f"{size_words(rate)}/s")
+        if total and total > done:
+            left = (total - done) / rate
+            out.append(f"about {span_words(left) if left >= 1 else '1 s'} left")
+    return ', '.join(out)
+
+
+class _Handle:
+    """What a producer holds while its row is active. lazy: the row is born on
+    the first tick, so a library that finds everything cached makes no row."""
+
+    def __init__(self, rid=None, born=None):
+        self.id = rid
+        self._born = born            # () -> rid, when lazy
+        self._name = ''
+        self._marks = []             # (monotonic time, bytes) over the last few seconds: the speed
+
+    def _ensure(self):
+        if self.id is None and self._born is not None:
+            self.id = self._born()
+        return self.id
+
+    def update(self, done, total=None, text=None):
+        if self._ensure():
+            tick(self.id, done=done, total=total, text=text)
+
+    def set(self, percent, text=None):
+        if self._ensure():
+            tick(self.id, percent=percent, text=text)
+
+    def text(self, body):
+        if self._ensure():
+            tick(self.id, text=body)
+
+    def name(self, what):
+        """What is coming down now (a file): bytes() leads its words with it."""
+        self._name = str(what or '')
+        self._marks = []
+        self.text(self._name)
+
+    def bytes(self, done, total=None):
+        """Bytes so far, said as size, speed and time left."""
+        now = time.monotonic()
+        self._marks = [m for m in self._marks if now - m[0] <= 5 and m[1] <= done] + [(now, done)]
+        t0, d0 = self._marks[0]
+        rate = (done - d0) / (now - t0) if now - t0 >= 1 else None
+        words = bytes_words(done, total, rate)
+        self.update(done, total, text=f"{self._name}: {words}" if self._name else words)
+
+
+@contextmanager
+def progress(title, source='core', go=None, key=None, body='', done_title=None, failed_title=None, lazy=False,
+             words=str, stall=None, hosts=(), retry=None):
+    """with progress("Downloading voice Amy", source="piper") as p: p.update(done, total)
+    Leaves done (done_title names the finished thing); an exception leaves
+    failed with its words (failed_title names that) and is re-raised. words:
+    the exception to those words, when a library's own mislead (core/hf_words.py
+    for the Hugging Face hub). lazy: no row until the first tick, for work
+    that is often already done. stall: seconds without a tick before the row
+    says it is not moving (watch()); hosts: where it downloads from, so it can
+    say why. retry: the repair a failed row offers as "Try again" (a name
+    given to register_repair(), with its argument: 'switch:STT_PROVIDER=x')."""
+    def born():
+        rid = begin(title, source, go, key, body)
+        if stall:
+            watch(rid, stall, hosts)
+        return rid
+    h = _Handle(None if lazy else born(), born if lazy else None)
+    try:
+        yield h
+    except BaseException as e:
+        if h.id is not None:
+            finish(h.id, failed=True, body=words(e) or e.__class__.__name__, title=failed_title,
+                   action={'repair': retry, 'label': 'Try again'} if retry else None)
+        raise
+    else:
+        if h.id is not None:
+            finish(h.id, title=done_title)
+
+
+def tqdm_for(handle):
+    """A tqdm class bound to a progress handle, for libraries that take
+    tqdm_class= (huggingface_hub.hf_hub_download / snapshot_download) or read
+    a module-level `tqdm` (openwakeword.utils). Born disabled: it never writes
+    to stderr (the Windows [WinError 1] crash core/setup.py works around),
+    tolerates the hub's extra kwargs (name=...), and counts bytes itself since
+    a disabled tqdm stops counting. Only byte bars (unit B or iB) report;
+    snapshot_download's file-count bar passes through silently. That one's
+    total grows as files begin, so an early percent can step back. Returns
+    None when tqdm cannot be imported: pass nothing then."""
+    try:
+        from tqdm.auto import tqdm as _base
+    except Exception:
+        return None
+
+    class _Reporter(_base):
+        def __init__(self, *a, **kw):
+            self._unit = kw.get('unit')
+            self._lk = threading.Lock()
+            kw.pop('name', None)
+            kw['disable'] = True
+            super().__init__(*a, **kw)
+
+        def update(self, n=1):
+            with self._lk:
+                self.n = (self.n or 0) + (n or 0)
+                done, total = self.n, self.total
+            if self._unit in ('B', 'iB') and total:
+                handle.bytes(int(done), int(total))
+
+        def close(self):
+            pass
+
+    return _Reporter
+
+
+def restarting(why):
+    """Say a deliberate restart is coming. The boot sweep turns this row into
+    'Restarted' instead of 'interrupted'; a download still in flight is
+    interrupted honestly. The runner's result (an update, a GPU install, a
+    restore) follows as its own row at boot (_boot_results)."""
+    return begin(f"Restarting: {why}", key='restart', go={'view': 'settings', 'tab': 'dashboard'})
+
+
+# ── reading and tending ────────────────────────────────────────────────────
+
+def get(rid):
+    _load()
+    with _lock:
+        r = _rows.get(rid)
+        return dict(r) if r else None
+
+
+def rows(level=None, source=None, unread=None, limit=RING):
+    """Active first, then newest first. level: one name, or several comma-joined."""
+    _load()
+    with _lock:
+        out = list(_rows.values())
+    if level:
+        want = {l.strip() for l in str(level).split(',') if l.strip()}
+        out = [r for r in out if r['level'] in want]
+    if source:
+        out = [r for r in out if r['source'] == source]
+    if unread is not None:
+        out = [r for r in out if (not r['read']) == bool(unread)]
+    out.sort(key=lambda r: (r['state'] != 'active', -r['updated']))
+    return [dict(r) for r in out[:max(1, int(limit))]]
+
+
+def counts():
+    """What the sidebar wears: red = unread error + critical, yellow = unread
+    warning, active = rows in flight. Info and success never count."""
+    _load()
+    with _lock:
+        red = yellow = active = 0
+        for r in _rows.values():
+            if r['state'] == 'active':
+                active += 1
+            elif not r['read']:
+                if r['level'] in ('error', 'critical'):
+                    red += 1
+                elif r['level'] == 'warning':
+                    yellow += 1
+    return {'red': red, 'yellow': yellow, 'active': active}
+
+
+def mark_read(rid, origin=None):
+    _load()
+    with _lock:
+        r = _rows.get(rid)
+        if not r:
+            return False
+        if not r['read']:
+            r['read'] = True
+            _save_locked()
+    _publish('notification_read', {'id': rid, 'origin': origin})
+    return True
+
+
+def mark_all_read(origin=None):
+    """Opening the Notifications page: everything read, the counts go to zero."""
+    _load()
+    with _lock:
+        changed = [r for r in _rows.values() if not r['read']]
+        for r in changed:
+            r['read'] = True
+        if changed:
+            _save_locked()
+    _publish('notifications_read', {'origin': origin})
+    return len(changed)
+
+
+def dismiss(rid, origin=None):
+    """Remove one row. An active row refuses (ValueError): it goes when its work ends."""
+    _load()
+    with _lock:
+        r = _rows.get(rid)
+        if not r:
+            return False
+        if r['state'] == 'active':
+            raise ValueError('still active')
+        del _rows[rid]
+        _save_locked()
+    _publish('notification_gone', {'id': rid, 'origin': origin})
+    return True
+
+
+def forget(key):
+    """Remove the row with this key, if there is one: what it said stopped being true."""
+    for r in rows():
+        if r.get('key') == key and r['state'] != 'active':
+            dismiss(r['id'])
+
+
+def clear(origin=None):
+    """Remove every row that is not active."""
+    _load()
+    with _lock:
+        gone = [k for k, r in _rows.items() if r['state'] != 'active']
+        for k in gone:
+            del _rows[k]
+        if gone:
+            _save_locked()
+    _publish('notifications_cleared', {'origin': origin})
+    return len(gone)
+
+
+# ── repairs: a row's one-click fix ─────────────────────────────────────────
+# A part of the app that can see something wrong AND fix it registers the fix
+# once, by name, then posts a row wearing it: notify(..., action='name'). The
+# button runs it (POST /api/notifications/{id}/repair). A fix returns its
+# words (what it did) or raises with the reason; the row then says so - done
+# and quiet, or failed with the button still there to try again.
+
+_repairs: dict = {}               # name -> fn() -> str
+_repairing: set = set()           # names running now: a double click runs once
+
+
+def register_repair(name, fn):
+    """fn() -> words for what it did; raise to fail with the reason. A row may
+    name a fix with an argument after a colon ('switch:STT_PROVIDER=kokoro'):
+    the fix registered as 'switch' is then called with that argument."""
+    _repairs[str(name)] = fn
+
+
+def repair(rid, origin=None):
+    """Run the fix a row wears. (ok, words). LookupError: no such row, no
+    button, or nobody registered that name. RuntimeError: already running."""
+    row = get(rid)
+    action = (row or {}).get('action')
+    if not action:
+        raise LookupError('no such notification, or it has nothing to repair')
+    name = action['repair']
+    fn, arg = _repairs.get(name), None
+    if fn is None and ':' in name:
+        base, arg = name.split(':', 1)
+        fn = _repairs.get(base)
+    if fn is None:
+        raise LookupError(f"nothing can run the '{name}' repair right now")
+    with _lock:
+        if name in _repairing:
+            raise RuntimeError('already repairing')
+        _repairing.add(name)
+    try:
+        words = str((fn() if arg is None else fn(arg)) or 'Repaired.')
+        ok = True
+    except Exception as e:
+        logger.warning(f"[NOTIFY] repair '{name}' failed: {e}")
+        words, ok = (str(e) or type(e).__name__), False
+    finally:
+        with _lock:
+            _repairing.discard(name)
+    with _lock:
+        r = _rows.get(rid)
+        if r is not None and r['state'] == 'active':
+            out = None                  # the fix put this row back to work (a retry): it is that work's row now
+        elif r is not None:
+            if ok:
+                r.update(level='success', state='done', body=_text(words, BODY_MAX), action=None,
+                         title='Repaired')
+            else:
+                r.update(level='error', body=_text(f"The repair failed: {words}", BODY_MAX))
+            r.update(updated=time.time(), read=False)
+            _save_locked()
+            out = dict(r)
+        else:
+            out = None
+    if out:
+        _publish('notification', dict(out, origin=origin))
+    logger.info(f"[NOTIFY] repair '{name}': {'ok' if ok else 'failed'} - {words}")
+    return ok, words
+
+
+# ── routing: the old events become rows here ───────────────────────────────
+
+_PLUGINS = {'view': 'settings', 'tab': 'plugins'}
+
+
+def _on_plugin_notice(event):
+    d = event.get('data') or {}
+    msg, sev, plugin = d.get('message'), d.get('severity'), d.get('plugin') or 'plugin'
+    if not msg:
+        return
+    if sev in ('warning', 'error', 'critical'):
+        notify(msg, sev, source=plugin, go=_PLUGINS)
+    else:
+        flash(msg, 'success' if sev == 'success' else 'info')
+
+
+def _on_plugin_load_error(event):
+    d = event.get('data') or {}
+    plugin = d.get('plugin') or 'plugin'
+    deps = d.get('missing_deps') or []
+    body = str(d.get('error') or 'failed to load')
+    if d.get('hint'):
+        body += f" — {d['hint']}"
+    notify(d.get('title') or f"Plugin '{plugin}' did not load", 'warning' if deps else 'error', body,
+           source=plugin, key=f"plugin-load:{plugin}", go=_PLUGINS)
+
+
+def _on_plugin_reloaded(event):
+    plugin = (event.get('data') or {}).get('plugin') or 'plugin'
+    notify(f"Plugin '{plugin}' reloaded", 'success', source=plugin,
+           key=f"plugin-reload:{plugin}", go=_PLUGINS)
+
+
+def _on_task_error(event):
+    d = event.get('data') or {}
+    task = d.get('task') or 'Unknown'
+    notify(f'Task "{task}" failed', 'error', d.get('error') or 'failed',
+           key=f"task:{task}", go={'view': 'scheduled'})
+
+
+def _on_health_alert(event):
+    d = event.get('data') or {}
+    kind = d.get('type') or 'db_integrity'
+    if kind == 'backup_ship_failed':
+        return                              # the ship's own row ends failed with the same words
+    dbs = ', '.join(d.get('dbs') or [])
+    title, body, level = {
+        'backup_password_missing': ('Backup NOT made', 'Encryption is on but no backup password is set.', 'error'),
+        'backup_ship_refused': ('Backup not sent to devices', d.get('reason') or 'refused', 'error'),
+        'backup_ship_failed': (f"Backup to {d.get('target') or 'a device'} FAILED",
+                               d.get('reason') or 'see the log', 'error'),
+    }.get(kind) or ('Database integrity check FAILED' + (f" ({dbs})" if dbs else ''),
+                    'Backups are halted until the sentinel is cleared.', 'critical')
+    notify(title, level, body, key=f"health:{kind}", go={'view': 'settings', 'tab': 'backup'})
+
+
+def _on_webhook(event):
+    """The log: a webhook hit, by path and task. Never the payload."""
+    d = event.get('data') or {}
+    notify(f"Webhook fired: /{d.get('path') or '?'}", 'info',
+           f"{d.get('method') or ''} task {d.get('task_id') or '?'}".strip())
+
+
+def _on_task_done(event):
+    """The log: a scheduled task ended (complete, cancelled, skipped). Never
+    its words: `details` may carry what it said. A run that said and did
+    nothing (a plugin handler returning None: a tick, not an event) makes no
+    row: 23 'Remembrance offsite backup complete' a day read as 23 backups
+    (2026-10-22)."""
+    d = event.get('data') or {}
+    status = d.get('status') or 'complete'
+    if status == 'complete' and not (d.get('details') or {}).get('responses'):
+        return
+    notify(f'Task "{d.get("task_name") or "Unknown"}" {status}', 'info', go={'view': 'scheduled'})
+
+
+def _on_stt_error(event):
+    msg = (event.get('data') or {}).get('message')
+    if msg:
+        notify(msg, 'error', key='stt', go={'view': 'settings', 'tab': 'stt'})
+
+
+def _boot_results():
+    """What the runner did between the last run and this one, as rows, once
+    each: a deferred update, a GPU torch install, a restore. An error or a
+    warning passes through at its level; the files stay for the pages that
+    read and clear them."""
+    try:
+        from core.updater import read_last_update_result
+        r = read_last_update_result(clear=False)
+        if r:
+            key = f"update-result:{int(r.get('timestamp') or 0)}"
+            go = {'view': 'settings', 'tab': 'dashboard'}
+            if r.get('success'):
+                notify(f"Updated to v{r.get('to_version') or '?'}", 'success', str(r.get('message') or ''),
+                       key=key, once=True, go=go)
+            else:
+                notify('Update failed', 'error', str(r.get('message') or ''), key=key, once=True, go=go)
+    except Exception as e:
+        logger.debug(f"[NOTIFY] update result not read: {e}")
+    try:
+        from core import gpu_install
+        r = gpu_install.last_result()
+        if r:
+            key = f"gpu-install:{r.get('at') or ''}"
+            go = {'view': 'settings', 'tab': 'tts'}
+            if r.get('ok'):
+                notify(f"GPU torch installed ({r.get('index') or ''})", 'success', str(r.get('message') or ''),
+                       key=key, once=True, go=go)
+            else:
+                notify('GPU torch install failed', 'error', str(r.get('message') or ''), key=key, once=True, go=go)
+    except Exception as e:
+        logger.debug(f"[NOTIFY] GPU install result not read: {e}")
+    try:
+        from core.restore import read_restore_result
+        r = read_restore_result(clear=False)
+        if r:
+            key = f"restore-result:{r.get('ts') or ''}"
+            go = {'view': 'settings', 'tab': 'backup'}
+            src = str(r.get('source') or '')          # backup:<file> / upload:<file>, never a chat
+            if r.get('ok'):
+                notify(f"Restored from {src or 'a backup'}", 'success', key=key, once=True, go=go)
+            else:
+                notify('Restore failed', 'error', str(r.get('error') or ''), key=key, once=True, go=go)
+    except Exception as e:
+        logger.debug(f"[NOTIFY] restore result not read: {e}")
+
+
+def init():
+    """Load the store, hook the bus, post the runner's results, pick up load
+    errors already on the loader's list. Idempotent; api_fastapi calls it at
+    import."""
+    global _hooked
+    _load()
+    with _lock:
+        if _hooked:
+            return
+        _hooked = True
+    _boot_results()
+    try:
+        from core.event_bus import get_event_bus, Events
+        bus = get_event_bus()
+        bus.on([Events.PLUGIN_NOTICE], _on_plugin_notice)
+        bus.on([Events.PLUGIN_LOAD_ERROR], _on_plugin_load_error)
+        bus.on([Events.PLUGIN_RELOADED], _on_plugin_reloaded)
+        bus.on([Events.CONTINUITY_TASK_ERROR], _on_task_error)
+        bus.on(['sapphire_health_alert'], _on_health_alert)
+        bus.on([Events.STT_ERROR], _on_stt_error)
+        bus.on([Events.WEBHOOK_FIRED], _on_webhook)
+        bus.on([Events.CONTINUITY_TASK_COMPLETE, Events.CONTINUITY_TASK_SKIPPED], _on_task_done)
+    except Exception as e:
+        logger.error(f"[NOTIFY] bus hooks not installed: {e}")
+    try:
+        from core.plugin_loader import plugin_loader
+        for err in list(plugin_loader.get_load_errors() or []):
+            _on_plugin_load_error({'data': err})
+    except Exception:
+        pass

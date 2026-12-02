@@ -214,42 +214,53 @@ def test_max_parallel_tools_zero_falls_through_to_config_default():
     )
 
 
-def test_context_limit_zero_still_means_unlimited():
-    """Regression guard: `context_limit = 0` historically means 'no limit'
-    (per the comment that's been there since the rewrite). The fix to
-    rounds/parallel must not change context_limit's semantics.
-    """
+def test_context_limit_zero_follows_the_global_setting():
+    """[REGRESSION_GUARD] 2026-09-26: a task's `context_limit = 0` means the
+    global CONTEXT_LIMIT — what the editor's "0 = app default" always promised.
+    It used to mean NO limit, so every default-created task shipped its whole
+    chat (Discord Chat at 271k tokens a turn; Movie Night blew LM Studio's
+    window with no trim log). Unlimited now lives only in the global setting."""
     from core.continuity.execution_context import ExecutionContext
 
-    fm = MagicMock()
-    fm.all_possible_tools = []
-    fm._apply_mode_filter = lambda x: x
+    def _run(global_limit):
+        fm = MagicMock()
+        fm.all_possible_tools = []
+        fm._apply_mode_filter = lambda x: x
+        te = MagicMock()
+        te.call_llm_with_metrics.return_value = _text_response("ok")
+        te.extract_function_call_from_text.return_value = None
+        with patch.object(ExecutionContext, "_build_prompt", return_value="sys"), \
+             patch.object(ExecutionContext, "_resolve_provider",
+                          return_value=("k", MagicMock(), "")), \
+             patch.object(ExecutionContext, "_build_gen_params", return_value={}), \
+             patch.object(ExecutionContext, "_resolve_tools",
+                          return_value=[{"function": {"name": "x"}}]), \
+             patch.object(ExecutionContext, "_build_scopes", return_value={}), \
+             patch.object(config, "CONTEXT_LIMIT", global_limit, create=True):
+            ctx = ExecutionContext(fm, te, {"prompt": "agent", "toolset": "all", "context_limit": 0})
+            ctx._allowed_tool_names = {"x"}
+            # Astronomical token count: only an unlimited budget lets the LLM run.
+            with patch("core.chat.history.count_tokens", return_value=10**9):
+                result = ctx.run("hi")
+        return te.call_llm_with_metrics.call_count, result, ctx.degraded_reason
 
-    te = MagicMock()
-    te.call_llm_with_metrics.return_value = _text_response("ok")
-    te.extract_function_call_from_text.return_value = None
+    calls, _, reason = _run(1000)
+    assert calls == 0 and "Context overflow" in str(reason), "task 0 must inherit the global 1000-token cap"
+    calls, result, _ = _run(0)
+    assert calls == 1 and result == "ok", "global 0 is the one place unlimited still lives"
 
-    task_settings = {"prompt": "agent", "toolset": "all", "context_limit": 0}
 
-    with patch.object(ExecutionContext, "_build_prompt", return_value="sys"), \
-         patch.object(ExecutionContext, "_resolve_provider",
-                      return_value=("k", MagicMock(), "")), \
-         patch.object(ExecutionContext, "_build_gen_params", return_value={}), \
-         patch.object(ExecutionContext, "_resolve_tools",
-                      return_value=[{"function": {"name": "x"}}]), \
-         patch.object(ExecutionContext, "_build_scopes", return_value={}):
-        ctx = ExecutionContext(fm, te, task_settings)
-        ctx._allowed_tool_names = {"x"}
-        # Astronomical token count — if 0 weren't honored as "unlimited" the
-        # loop would never call the LLM.
-        with patch("core.chat.history.count_tokens", return_value=10**9):
-            result = ctx.run("hi")
-
-    assert te.call_llm_with_metrics.call_count == 1, (
-        "context_limit=0 must mean 'no limit' — the LLM should still get "
-        "called even with absurd token counts."
-    )
-    assert result == "ok"
+def test_the_task_limit_is_applied_at_send_time_not_read_time():
+    """[REGRESSION_GUARD] A task's history must never ride unbounded (Discord
+    Chat reached 271k a turn, 2026-09-26). Since 2026-10-27 the reader takes
+    the whole chat (context_limit=0: trimmed twice, the cut point drifted) and
+    ExecCtx fits every call to the task's limit or the global one
+    (core/chat/budget.py) - the test above proves the 1000-token cap holds."""
+    import inspect
+    from core.continuity import executor, execution_context
+    assert 'context_limit=0' in inspect.getsource(executor)
+    src = inspect.getsource(execution_context)
+    assert "limit=context_limit" in src and 'context_limit = self.task_settings.get("context_limit") or getattr(config, \'CONTEXT_LIMIT\', 0)' in src
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -473,8 +484,10 @@ def test_no_trim_unaffected_baseline():
 def test_inline_tool_image_base64_scrubbed_from_new_messages():
     """Tool-returned images are injected as base64 for the LLM THIS turn, but must
     NOT persist inline (replay bloat). new_messages must carry no type:image block
-    — the image lives in the DB behind its tool-result marker. The injected text
-    note survives. 2026-06-13."""
+    — the image lives in the DB behind its tool-result marker. 2026-06-13. The
+    injected note row (`_inject`) is turn-only too since 2026-10-27, as in the
+    chat lane: stored, it read as the person's turn and doubled the replay's
+    own picture row (core/chat/budget.py)."""
     ctx, te = _build_ctx(
         {"max_tool_rounds": 3, "context_limit": 100000},
         [_tool_call_response(), _text_response("Looked at it.")],
@@ -490,8 +503,9 @@ def test_inline_tool_image_base64_scrubbed_from_new_messages():
         if isinstance(content, list):
             assert not any(isinstance(b, dict) and b.get("type") == "image" for b in content), \
                 f"inline base64 image leaked into persisted {m.get('role')} message"
-    assert any("shown to the user" in str(m.get("content", "")) for m in new), \
-        "injected image note should survive the scrub as text"
+    assert not any("shown to the user" in str(m.get("content", "")) for m in new), \
+        "the app's image note row is turn-only, never persisted"
+    assert not any(m.get("_inject") for m in new)
 
 
 def test_trim_never_deletes_current_user_turn_short_history():

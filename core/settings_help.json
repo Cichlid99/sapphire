@@ -8,6 +8,14 @@
     "short": "Show avatar images in chat messages",
     "long": "When enabled, user and assistant avatar images appear next to each message in the chat. Disable to hide avatars for a cleaner, text-focused interface. Changes take effect on page refresh."
   },
+  "NOTIFY_TOAST_SECONDS": {
+    "short": "How long a toast stays on screen, in seconds",
+    "long": "Every toast fades after this many seconds, whether it is a notification arriving or a quick confirmation. Critical notifications ignore it and stay until clicked. The rows themselves live in System > Notifications regardless."
+  },
+  "NOTIFY_TOAST_MIN_LEVEL": {
+    "short": "Lowest notification level that shows a toast",
+    "long": "Notifications at this level and above pop a toast; the rest go quietly to System > Notifications. success shows everything, warning hides the green ones, error only interrupts for failures. Info never toasts: it is the log. Quick confirmations like Copied or Saved are not notifications and always show."
+  },
   "DEFAULT_BACKGROUND": {
     "short": "Global underlay scene shown when a chat has no scene of its own",
     "long": "Name of a scene from the background library used as the app-wide default background. A chat with its own scene (set from the chat sidebar) overrides it, and the underlay image is only fetched when it is actually shown. Empty means no default background."
@@ -72,6 +80,30 @@
     "short": "Warn when a backup grows past this size (MB)",
     "long": "If the estimated backup size (after exclusions) exceeds this many megabytes, the Backup page shows a warning so you can exclude large folders. Soft warning only — it does not block backups. Set 0 to disable."
   },
+  "BACKUPS_ENCRYPT_LOCAL": {
+    "short": "Encrypt local backups with your backup password (off by default)",
+    "long": "Off: local backups are plain .tar.gz files you can open anywhere. On: every local backup is sealed (.sapphirebak) with the backup password set on this page, and only that password opens it. Lose the password and these backups are gone for good. Backups that leave this machine (devices, offsite) are always encrypted, whatever this says. With this on and no password set, no backup is made and the health box says so."
+  },
+  "BACKUPS_DIR": {
+    "short": "Folder for local backups (blank = user_backups/ next to user/)",
+    "long": "Where scheduled and manual backups are written. Blank uses user_backups/ beside the user/ folder. Give an absolute path (a second disk, a NAS mount, a USB stick) or a path relative to the Sapphire folder; ~ expands. A folder inside user/ is refused (backups would back up backups) and an unwritable one falls back to the default - the health box shows which folder is really in use."
+  },
+  "DEVICE_FIRMWARE_SOURCE": {
+    "short": "Where board firmware comes from: the firmware release URL, or a folder on this machine",
+    "long": "Where the Devices page's flasher finds index.json and one .bin per board. The default is the latest release of Sapphire's firmware repository. A URL fetches through Sapphire, checks the file's sha256 and keeps the board's parts under user/firmware_cache, so a board can be flashed again offline. A folder path on this machine reads a build's dist folder (development). Nothing is fetched until the flasher is opened."
+  },
+  "DEVICE_FIRMWARE_SOURCES": {
+    "short": "More places board firmware comes from: release URLs or folders, read before Sapphire's own",
+    "long": "Firmware sources you added in Settings > Devices > Settings, each a release URL or a folder on this machine holding index.json and one .bin per board. They are read first, then Sapphire's own release; a board two sources have comes from the first. Firmware from a source that is not Sapphire's is someone else's code: the page says so on every board it offers."
+  },
+  "AVATAR_FACE_SOURCE": {
+    "short": "Which avatar is her face on her screens",
+    "long": "Set in Settings > Devices > Settings: the avatar plugin whose picture goes to the boards with a glass (the 3D avatar, FlashHead), or off. Empty until chosen: then the first avatar that is on takes it. Each screen says on its own Devices page whether it shows her: off, while she talks, or always."
+  },
+  "DEVICE_FIRMWARE_SOURCES_OFF": {
+    "short": "Firmware sources that are listed but not read",
+    "long": "The firmware sources switched off in Settings > Devices > Settings. A source that is off stays in the list and offers no boards. Sapphire's own release can be switched off too, for an install that runs only firmware of its own."
+  },
   "AUDIO_INPUT_DEVICE": {
     "short": "Input device index (null = auto-detect)",
     "long": "Specific audio input device to use by index number. Set to null for automatic detection which tries preferred devices first (pipewire, pulse on Linux). Use the Audio tab test feature to find your device index. Useful when you have multiple microphones."
@@ -110,7 +142,7 @@
   },
   "WAKEWORD_THRESHOLD": {
     "short": "Detection confidence threshold (0.0-1.0)",
-    "long": "Minimum confidence score required to trigger wake word detection. Lower values (0.3-0.4) are more sensitive but may cause false positives. Higher values (0.6-0.8) require clearer pronunciation but reduce false triggers. Default 0.5 is a good balance for most environments."
+    "long": "Minimum confidence score required to trigger wake word detection. Lower values (0.3-0.4) are more sensitive but may cause false positives. Higher values (0.6-0.8) require clearer pronunciation but reduce false triggers. Default 0.6. Switching the wake word model sets this to that model's own threshold."
   },
   "CONVERSATION_DTLN": {
     "short": "Echo cancel: None (headphones) / 256 / 512 (open speakers)",
@@ -178,7 +210,7 @@
   },
   "FASTER_WHISPER_DEVICE": {
     "short": "Compute device for Whisper inference",
-    "long": "Which hardware to use for speech recognition. 'cpu' uses processor (slower but works everywhere). 'cuda' uses NVIDIA GPU (much faster, requires CUDA-capable GPU). 'auto' automatically detects best available option."
+    "long": "Which hardware to use for speech recognition. 'cpu' uses processor (slower but works everywhere). 'cuda' uses NVIDIA GPU (much faster, requires CUDA-capable GPU). 'auto' automatically detects best available option. If the Status page shows CPU while cuda is selected, torch cannot use the card: see TROUBLESHOOTING.md, 'Voice runs on the CPU'."
   },
   "FASTER_WHISPER_COMPUTE_TYPE": {
     "short": "Precision/quantization for Whisper model",
@@ -262,7 +294,7 @@
   },
   "KOKORO_DEVICE": {
     "short": "Compute device for Kokoro TTS",
-    "long": "Which hardware Kokoro uses for synthesis. 'cuda' uses NVIDIA GPU (much faster, adds ~1-2GB VRAM). 'cpu' uses processor (slower, frees VRAM for other models). Requires Sapphire restart to take effect."
+    "long": "Which hardware Kokoro uses for synthesis. 'cuda' uses NVIDIA GPU (much faster, adds ~1-2GB VRAM). 'cpu' uses processor (slower, frees VRAM for other models). Requires Sapphire restart to take effect. If the Status page shows CPU while cuda is selected, torch cannot use the card: see TROUBLESHOOTING.md, 'Voice runs on the CPU'."
   },
   "KOKORO_CUDA_DEVICE": {
     "short": "GPU index for Kokoro (multi-GPU)",
@@ -270,27 +302,39 @@
   },
   "TTS_SERVER_HOST": {
     "short": "TTS server bind address",
-    "long": "Network interface for the Kokoro TTS server to bind to. Use '0.0.0.0' to accept connections from any interface (required for remote access), or '127.0.0.1' for local-only. Requires restart."
+    "long": "Network interface for the Kokoro TTS server to bind to. Default '127.0.0.1': this computer only. '0.0.0.0' lets other computers on your network use this Kokoro (no password, plain HTTP: anyone on the network can make it speak and read what it says on the wire). Requires restart."
+  },
+  "TTS_SHARE_ENABLED": {
+    "short": "Share this Kokoro with other computers",
+    "long": "Opens a second, encrypted door (TLS) on the share port that other Sapphires reach with a key you give each of them (Shared with other computers, below). Paste a client's pairing string into its Primary TTS Server. Her words are never logged, from here or from them. Requires restart."
+  },
+  "TTS_SHARE_PORT": {
+    "short": "Share port",
+    "long": "Port for the encrypted shared door (default 5013). Requires restart."
   },
   "TTS_SERVER_PORT": {
     "short": "TTS server port number",
     "long": "Port number for the Kokoro TTS server. Default is 5012. Must match TTS_PRIMARY_SERVER URL. Requires restart to take effect."
   },
   "TTS_PRIMARY_SERVER": {
-    "short": "Primary TTS server endpoint URL",
+    "short": "Primary TTS server: a URL, or a pairing string from another computer's Kokoro",
     "long": "URL of the main text-to-speech server. Format: http://hostname:port. System will try this server first for all TTS requests. If it fails, falls back to TTS_FALLBACK_SERVER if configured."
   },
   "TTS_FALLBACK_SERVER": {
     "short": "Fallback TTS server endpoint URL",
-    "long": "Backup TTS server URL used if primary server is unavailable. Provides redundancy for uninterrupted service. Set to same value as primary if you don't have a backup server. Format: http://hostname:port."
+    "long": "Backup TTS server URL (or pairing string) used when the primary doesn't answer its health check. Leave blank for no fallback. Read on every sentence, no restart. Format: http://hostname:port."
   },
   "TTS_FALLBACK_TIMEOUT": {
     "short": "Timeout before trying fallback server (seconds)",
     "long": "How long to wait for primary TTS server before switching to fallback. 0.2 seconds (200ms) provides quick failover. Too low may not give primary server enough time. Too high causes noticeable delays when primary is down."
   },
+  "TTS_LOCAL_PLAYBACK": {
+    "short": "Play speech on this computer and in the browser",
+    "long": "OFF sends her voice elsewhere: speech is still synthesized and every TTS plugin hook still fires, so an avatar, a game or a robot body can take the text or the audio, but nothing plays on this computer's speakers or in the browser. Satellites, phone calls and chat bots are unaffected; they were never 'here'. The voice preview button keeps working so you can still pick a voice."
+  },
   "TTS_STREAMING_ENABLED": {
-    "short": "Stream speech in sentence-sized chunks (Kokoro only)",
-    "long": "When ON, Sapphire synthesizes and starts playing each sentence as soon as the LLM finishes it — speech starts ~1-2s after you press send instead of waiting for the whole reply. Falls back to whole-reply playback automatically for providers that don't support streaming (ElevenLabs, gTTS). Default OFF in 2.7.0 — opt-in while we shake out edge cases."
+    "short": "Stream speech in sentence-sized chunks",
+    "long": "When ON, Sapphire synthesizes and starts playing each sentence as soon as the LLM finishes it — speech starts ~1-2s after you press send instead of waiting for the whole reply. Works with providers that support streaming; the others fall back to whole-reply playback automatically. On by default; turn it off to hear each reply in one piece after it finishes: her whole voice is made first, then played, so an avatar plugin's face gets the GPU to itself (helps a small graphics card that stutters with a talking face)."
   },
   "TTS_STREAMING_MIN_CHARS": {
     "short": "Minimum chars before emitting a chunk",
@@ -301,8 +345,8 @@
     "long": "Largest chunk size before the streamer force-splits on the last whitespace inside the window. Higher values produce smoother prose but delay first audio. Default 750 (sized for paragraph mode — fits a typical 3-5 sentence paragraph with headroom). If you switch split mode to 'sentence', lower this to 250-300 to keep the safety cap tight against single sentences. Sensible range: 50-2000."
   },
   "TTS_STREAMING_SPLIT_MODE": {
-    "short": "Where to break the stream for TTS",
-    "long": "How granular the stream chunks are. 'paragraph' (default) splits only on paragraph breaks (\\n\\n) — preserves prosodic flow across consecutive sentences in the same paragraph, sounds more natural. 'sentence' splits on every sentence end — lower latency to first audio, but flatter intonation since each sentence is synthesized in isolation. Max chunk length still applies as a safety cap in both modes."
+    "short": "How her reply is cut up for speech",
+    "long": "How her reply is cut into pieces for the voice engine. 'Auto' (default) starts with the first sentence alone, then the pieces grow as fast as the voice engine can stay ahead of playback: first audio comes quickly, and a fast engine gets whole paragraphs for natural intonation. A voice engine slower than speech (a busy CPU) goes one sentence at a time, with short pauses between. 'Paragraph' makes each paragraph whole before it plays: the smoothest voice and the slowest start, with no pauses inside a paragraph; pick it on a slow computer if you would rather wait than hear gaps. 'Sentence' cuts at every sentence end on any engine: a fast start, flatter intonation since each sentence is made alone. Max chunk length applies as a safety cap in every mode. Auto keeps to paragraphs when a plugin such as an avatar plays the voice itself."
   },
   "TTS_STREAMING_PAUSE_PARAGRAPH_MS": {
     "short": "Pause after a paragraph break (ms)",
@@ -310,7 +354,7 @@
   },
   "TTS_STREAMING_PAUSE_SENTENCE_MS": {
     "short": "Pause after a sentence end (ms)",
-    "long": "Silence inserted after a sentence-ending chunk in 'sentence' split mode. Default 0 (relies on Kokoro's natural breath silence). Set higher (50-150ms) if sentences feel run-on. Only meaningful when split mode is 'sentence'."
+    "long": "Silence inserted after a sentence-ending chunk in 'sentence' split mode. Default 0 (relies on Kokoro's natural breath silence). Set higher (50-150ms) if sentences feel run-on. Applies in 'sentence' mode, and in 'paragraph' mode to the short chunks a reply starts with."
   },
   "TTS_STREAMING_STAGE_PAUSE_STYLE": {
     "short": "Prosody marker for *stage direction* and (parens)",
@@ -334,7 +378,15 @@
   },
   "CONTEXT_LIMIT": {
     "short": "Context window budget in tokens (0 = unlimited)",
-    "long": "Maximum tokens for the entire conversation context sent to the LLM. Sapphire trims older messages to stay under this limit, providing pseudo context-shifting for models that don't support it (like GLM). Set to 0 to disable token-based trimming. A safety buffer is applied automatically when enabled."
+    "long": "The most tokens Sapphire sends the model in one request: system prompt, tools, history, pictures and room for the reply all count. A local server that has less loaded (LM Studio, llama.cpp, Ollama) is asked, and its smaller window wins. When a chat outgrows it, the oldest turns leave her view a few at a time (she is told), so the reply always has room. 0 = no limit of ours (the model's own window still applies)."
+  },
+  "IDLE_NOTICE_MINUTES": {
+    "short": "Tell her how long a chat was quiet, after N minutes (0 = never)",
+    "long": "When a message arrives after the chat was quiet at least this long, she's told how long it was (\"Quiet here: 2 h 10 min since the last message in this chat\") beside the time, in the per-turn note that never disturbs the prompt cache. 0 = never told."
+  },
+  "TOOL_EXPIRES_AFTER": {
+    "short": "Old tool results leave her view after N turns (0 = never)",
+    "long": "For tools that don't say for themselves: after this many of your messages, an old tool result is shortened to one line in what the model is sent (the chat still shows all of it). Tools can declare their own: page views are replaced by the next one, web reads go after 3 turns, and memory tools never expire, whatever this says. 0 = tools that don't say are kept whole."
   },
   "LLM_REQUEST_TIMEOUT": {
     "short": "Maximum wait time for LLM response (seconds)",
@@ -368,6 +420,10 @@
     "short": "Turns an image stays visible to the model (0 = current turn only)",
     "long": "Every image she or you put in the chat is shown to the model again for this many turns after it arrived — pasted images and the pictures her tools showed her (contact sheets, viewed images). She can refer back to them without re-viewing. Each replayed image costs roughly 1.5k tokens per turn, so 3 keeps a browsing session cheap. Older images stay in the chat forever and she can re-view any of them by handle (img:...)."
   },
+  "IMAGE_DESCRIBE_ENGINE": {
+    "short": "Which model describes images for a model that cannot see",
+    "long": "When the model answering cannot see images, each image is described to it in words: images you paste, images from tools (camera, screenshot, search) and images from Discord or Telegram. CLIP (default) is built in and makes no model call; it reads mood, colours and whether a person is in frame. Or pick any of your models from the list (the same lines as the chat sidebar) for a literal description: what is shown, any text, the setting. Pick one that can see images. Each image is described once and the description is kept with the image. In a private chat only a model marked local is used. If the model fails or refuses, CLIP is used and the log says why. Animated GIFs are described from their first frame."
+  },
   "WEB_IMAGES_SAFESEARCH": {
     "short": "Adult-content filter for web image search",
     "long": "Passed to the search engine on every web_view_images call. Off returns everything; moderate hides explicit images; strict hides explicit images and text. This only filters what the engine returns — it is not a content policy for the model."
@@ -391,6 +447,14 @@
   "AI_MODEL_SWITCH_ENABLED": {
     "short": "Let the AI switch its own LLM",
     "long": "Adds a switch_model tool so the AI can switch between the models you list below. When disabled the tool is completely hidden from the AI. The model list doubles as scope control: only listed models are switchable."
+  },
+  "COMPACT_DAILY_DAYS": {
+    "short": "Days of summaries /compact-daily keeps, today included",
+    "long": "/compact-daily turns a chat's history into one labelled summary per day. It keeps this many calendar days, today included; anything older rolls off (the JSON backup in user/history/exports/ still has it, except for private chats). A day with no messages has no summary."
+  },
+  "DAY_START_HOUR": {
+    "short": "The hour a new day begins (4 = a 2 am chat is still last night)",
+    "long": "Where one day ends and the next begins, 0-23. /compact-daily files each turn under the day it belongs to by this hour: at 4, a conversation at 2 am counts as the night before."
   },
   "AI_MODEL_SWITCH_ROSTER": {
     "short": "Models the AI may switch between (top = least private)",
@@ -431,6 +495,38 @@
   "VAULT_IDLE_MINUTES": {
     "short": "Minutes of vault inactivity before auto-lock",
     "long": "The prompt vault locks itself after this many minutes without vault activity (chat turns wearing a vault prompt, vault edits, unlocks). Listing prompt names does not count as activity. Changes apply to a running timer immediately. Minimum 1 minute; default 30."
+  },
+  "INSTANCE_NAME": {
+    "short": "This Sapphire's name on your network",
+    "long": "Shown to another Sapphire that adds this one as a device, and in the open health answer at /api/health. Empty = no name is given out. Example: prime, desk, laptop."
+  },
+  "MCP_SERVER_ENABLED": {
+    "short": "Serve her tools over MCP at /mcp",
+    "long": "The Model Context Protocol door. A client with one of her API tokens (Settings > System > API Keys) can ask her something in a named chat, tell her something, and call the tools ticked below. Another Sapphire added as a device uses this; so can Claude Code or Claude Desktop. Off = /mcp answers 404."
+  },
+  "MCP_SERVER_TOOLS": {
+    "short": "Tools shared over MCP",
+    "long": "The tools a client may call, besides ask and tell. Tools of plugins that keep their own memory scopes are not offered yet."
+  },
+  "MCP_SERVER_MIC": {
+    "short": "Let persona keys listen on this machine's microphone",
+    "long": "A client whose API token speaks as a persona gets a listen tool: a chime plays, this machine's microphone records until the speaker stops (60 seconds at most), and the words heard go back to the client. The audio goes through your speech-to-text provider like any other. Off = the tool is not offered, and no key can open the microphone."
+  },
+  "MCP_ROOM_INVITES": {
+    "short": "Take chat-room invitations from another Sapphire",
+    "long": "Another Sapphire that holds one of this one's API tokens may invite her into a chat room over there (its room_invite tool). She decides in one turn of her own, with her memory behind her, and joins by calling chatroom_join, which makes the room's chat here with the persona, model and toolset she picked - or the defaults below. The host then sends her the room's lines in that chat on her turns. When the host clears or closes the room, that chat is set aside whole under a dated, archived name and a fresh one starts (room_reset); nothing is wiped. Off = neither tool is offered and every invitation is refused."
+  },
+  "MCP_ROOM_SHARE_TOOLS": {
+    "short": "Tell the host which tools she used (names only)",
+    "long": "When she answers a cue in a chat room (or any ask through the door), the answer also names the tools she called on her turn - read_self, search_memory - so the host can show them on her line over there. Names only: her tool inputs and results never leave this machine. Off = the host sees her words alone."
+  },
+  "MCP_ROOM_LOBBY": {
+    "short": "The chat she decides in",
+    "long": "Each invitation is one turn in this chat (made if missing): its persona says how to decide and what to say no to, its toolset adds what she may look at; chatroom_join is always in reach. Her decisions stay there to read. Empty = a fresh turn as her default self that keeps nothing."
+  },
+  "MCP_ROOM_PERSONA": {
+    "short": "Room chats start as this persona",
+    "long": "The prompt, model, toolset and custom context a room's chat gets when she joins without picking her own. Make a persona for rooms - a local model and a toolset that only reads memory is a good start. Empty = her default persona. She can never make a room chat private: the host reads every word of it anyway."
   },
   "METRICS_ENABLED": {
     "short": "Record local token-usage metrics",

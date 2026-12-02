@@ -1,87 +1,214 @@
-# Memory
+# Memory — the Mind Palace
 
-Short snippets Sapphire saves about you and your world — facts, preferences, events — captured automatically during conversation and recalled when they're relevant. Memories live in the **Mind** view (brain icon in the nav bar) → **Memories** tab.
+Sapphire's long-term memory: one database of layered, connected chunks, a self-sheet she writes herself, and an optional librarian that tends it all. Everything lives in the **Mind** nav group: Self, Memories, Entities, Knowledge, Goals, Daily, Import and Settings.
 
 <img width="50%" alt="sapphire-memories" src="https://github.com/user-attachments/assets/348f1628-5f0c-4ce3-948e-2e0c1385bc75" />
 
 ---
 
-## How It Works
+## What it is
 
-During conversation the AI decides what's worth remembering and saves it with `save_memory` — a short line of text plus an optional **label**. Later it finds memories with `search_memory` (semantic + keyword) or `get_recent_memories`. You don't have to manage any of this, but you can review, edit, and curate everything in the Memories tab.
+The Mind Palace (the `mindpalace` plugin, on by default) keeps one database, `user/memory/mind.db`, organized into layers:
 
-Memories are kept **short** — a hard cap of 512 characters each (the tool tells the AI 450, on purpose, to keep it under). A save that runs over the cap isn't refused: the text is **trimmed at the last word boundary and saved anyway**, and the tool reply shows what was cut and tells the AI to leave it unless it's critical. Every memory is timestamped automatically and recalled with its age (`3d ago`, then the calendar day once it's older), so the AI is told never to write today's date into the text — a written date is read as the *event's* date. They're snippets, not documents. For longer reference material, use [Human Knowledge](KNOWLEDGE.md) instead.
+| Layer | What lives there | Guide |
+|---|---|---|
+| Self | Who she is: the self-sheet she writes and tends | below |
+| Events | Things that happened. Her memories, and the default place a save lands | below |
+| Entities | People, places, projects, things, each with a card | [PEOPLE.md](PEOPLE.md) |
+| Knowledge | The Library: notes, files, books, pictures | [KNOWLEDGE.md](KNOWLEDGE.md) |
+| Goals | What she's working toward, with subtasks and a journal | [GOALS.md](GOALS.md) |
+| Daily | One summary per finished day, kept when a chat is compacted by day | below |
 
----
-
-## The Memories Tab
-
-Open Mind → Memories to see every memory in the current scope as a card. From here you can:
-
-- **Search** — type to filter by content, label, or private key (instant, no reload).
-- **Sort** — newest, oldest, longest, shortest, or by label.
-- **Label chips** — the most common labels surface as chips; click one to filter, click again to clear.
-- **Edit / Delete** — hover a card for edit (✎) and delete (✕).
-- **Find Duplicates** — scans for near-identical memories and walks you through combine / delete / skip.
-- **Export / Import** — back up or move a scope's memories as JSON.
+A graph of connections runs through all of it. A memory that names a person links to that person's card, a goal links to the people it involves, and a search can follow those links outward.
 
 ---
 
-## Labels
+## Memories
 
-Each memory can carry one or more **labels** (comma-separated) — lightweight categories like `preference`, `fact`, or `event`. Labels are freeform: the AI reuses common ones but can coin new ones. They drive the filter chips and colour-coding in the UI. A memory with no label shows as `unlabeled`.
+During conversation she decides what's worth keeping and saves it with `save_memory`, then finds it again with `search_memory` (meaning and exact words together) or `get_recent_memories`. You don't have to manage any of it, but you can read, edit and curate everything in **Mind → Memories**.
+
+- **Short by design.** A memory caps at 512 characters (she's told 450, on purpose, to stay under). A save that runs over isn't refused: it's trimmed at the last word and saved, and the reply shows her what was cut.
+- **Timestamped automatically.** Every memory is recalled with its age (`3d ago`, then the calendar day). Her own date stamps at the head of a memory (not of a fact on an entity card) come off at save, edit and import (`strip_head_stamp`, on by default), so a written date always means the *event's* date.
+- **Plans have a date.** `when=` on a save or update marks a memory as a plan for that day (an appointment, a deadline). Plans show on the Self page's **Upcoming** strip. `when='none'` clears it.
+- **Labels** are optional and freeform, one per memory. A label filter matches the whole label exactly: a memory saved with the label `family, routines` is found by neither `family` nor `routines`, so give each memory a single label.
+
+The Memories tab searches as you type and filters with the **🔒 Keyed**, **🏠 Private-model** and **🗑 Retired** pills. A private-model memory was written by a model you marked private (or marked by you on its card): a cloud model is not shown it, only told how many matched, and cannot change or delete it. *Keep private-model memories from cloud models* in Mind → Settings → ⚙ General turns that off. **+ Add** writes one yourself, **Export / Import** moves a scope's memories as a file, and "meta" on any card shows how that memory was made. Merged and retired memories go to a recoverable archive, never deleted outright.
+
+### Keyed (private) memories
+
+A memory saved with a private key is visible only to tool calls that pass the same key. You always see the key on its card; the gate is for her tool calls, not for you. Keyed memories are also walled off from the librarian:
+
+- **Never tended.** No pass reads them, so they're never merged, retired or promoted.
+- **Ledger-safe.** The ledger records a keyed save only as `[keyed]`, with no text.
+- **Not in wake pulls.** Wake-up previews pass no key, so keyed rows never surface there.
+
+**One honest disclosure:** keyed text still goes to your embedding provider at save time. Embeddings power meaning-based search, so with a local embedder keyed text never leaves your machine, but with a remote one it's sent to that server. The key gates recall, not embedding. If fully local matters, use a local provider (Settings → Embedding).
 
 ---
 
-## Keyed (Private-Key) Memories
+## Daily: a summary of every day
 
-A memory can be **gated** with a private key. Only AI tool calls that pass the matching key can see, recall, or delete that memory — useful for sensitive notes you don't want surfacing in every context. In the Memories tab you (the logged-in user) always see the plaintext key on the card; the gate is for the AI's tool calls, not for your own privileged view.
+When a chat is compacted by day (`/compact-daily`, by hand or from a nightly scheduled task, see [SLASH-COMMANDS.md](SLASH-COMMANDS.md#compact-daily)), each finished day becomes one summary in the chat. The chat only holds the last few days. The Daily layer keeps every one of them: the same summary is also saved to that chat's memory scope, so a day that has rolled off the chat is still found.
 
-### With Mind Palace on
+- **She reads it, she doesn't write it.** A search shows matching days in their own block after her memories, marked as summaries. `layer='daily'` searches only the days, and `day=` asks by date: `2026-11-02`, `Nov 2`, `November`, `2026-11-02..2026-11-09`, `Monday` (the last one), `yesterday`, `3 days ago`, `last week`, `last month`. A date it can't read is an error, never a guess. Saving, editing and deleting there are refused for her. Nobody can edit a day: a wrong one can only be deleted whole.
+- **Mind → Daily** shows one card per day: the date, the chat and persona, the day's text, how many messages it covered, the model that wrote it, the entities it is linked to and the dates its text names. The ✕ on an entity unlinks it from that day, the **+** links an entity that already has a card, and the ✕ on a date takes it off the card ("N hidden" puts them back); none of these changes the day's text. The 🏠 switch keeps a day for models marked private (Settings → LLM, "Local / private server"). ✕ deletes a whole day. A deleted day can't be brought back: it is not saved again and an import skips it. The same goes for *Clear ONE tab: Daily* and wiping a scope.
+- **Making a chat private, or deleting it, does not remove days already kept.** Making it private takes the chat's name off them; a deleted chat's name stays on its days. The text stays either way, like any memory saved from that chat. Delete them in Mind → Daily if they should go.
+- **Where the text goes.** Day text is sent to your embedding provider like any memory; a remote one means it leaves the machine.
+- **What is never recorded:** private chats, chat rooms, game chats, and chats whose memory scope is none or global. `/compact` (whole or chunked) does not feed it, only the by-day compact.
+- **Two chats on one scope** each keep their own day, named by chat. A day is kept once: a chat that moves to another persona does not copy its earlier days into the new one's memory.
+- **Shared by scope.** A day retells that day's whole conversation, and every chat on the same memory scope (and any model reading it) can find it. Most chats share `default`. Give a chat its own scope, or scope none, if its days should stay apart.
+- **Entities.** A day links to the entities it names (people, places, things: anything with a card), once per entity per day, at the moment it is recorded. The name has to appear as it is written on the card, capitals included: a card called Will is not linked by the word "will". A person's first name links too, when only one person card has that first name ("Tomas" for the card "Tomas Reyes"); with two Miras, "Mira" alone links to neither. A card named like a month (May) is not linked by a date ("May 9", "in May"). A card made later is not linked to earlier days by itself: use the **+** on the day's card. A search that follows connections can go from a matching day to those entities; a day never counts as a memory of them, so it can't crowd their real memories out. An entity's card lists the days that retell it. Your own card is the exception: a day calls you "you", not by name, so days do not link to it.
+- **What a day is written from.** The words said that day. What a tool handed back (a sheet she read, a search result) is not shown to the summary, only that the tool ran.
+- **Renames and export.** A day keeps the name of the chat it was recorded in, even after that chat is renamed or deleted. Export and import move whole days, and a day you deleted is not brought back by an import.
+- **The librarian never tends this layer.** Days are not merged, dated, sorted or retired.
+- **Switch:** Mind → Settings → ⚙ General → *Keep each day's summary* (on by default). Off stops new days; the ones already kept stay. Turning it back on records the days still sitting in your chats. The first time a day is kept, a notice says so and points here.
+- **Which clock.** A day is cut in the time zone set in your profile, the same clock her scheduled tasks run on, with your day-start hour. So it does not matter which zone the computer or its container is set to. If no time zone was ever set (it still says UTC), days are cut on the computer's own clock while tasks run on UTC; on a computer that is not on UTC, Mind → Daily says so at the top and a notice tells you once: set your time zone in your profile.
+- **How a day is written** is its own short text: Settings → Tools → Daily Compact → *Day summary instructions*. **Mind → Daily → Dry run** writes one day of a chat with the wording in its box and changes nothing, so the wording can be tuned without waiting for a night. It can only try a day that is not summarized yet (usually today so far): once a day has its summary, its turns are no longer in the chat.
 
-The Mind Palace engine honors the same gate and adds containment guarantees around its librarian (the background tending passes that sort, date, link, and dedup memories):
-
-- **Never tended.** Keyed rows are excluded from every librarian selector — no pass ever reads them, so they can never be merged, retired, or promoted.
-- **Ledger-safe.** The activity ledger records a keyed save only as `[keyed]`, with no content preview (ledger tails can ride into system prompts).
-- **Not in wake pulls.** Wake-time memory previews pass no key, so keyed rows never surface in them.
-
-### One honest disclosure
-
-Keyed memory **text rides your chosen embedder at save time**. Embeddings power semantic search, and they're generated wherever your embedding provider runs: with a local embedder, keyed text never leaves your machine; with a remote/API embedder, the text of a keyed memory is sent to that server to be embedded — the key gates recall, not the embedding step. If fully-local matters to you, use a local embedding provider (Settings → embedding).
-
----
+Each time Sapphire starts, it also records any day summaries still sitting in your chats that it doesn't hold yet. That is the repair for a night when recording failed or the Mind Palace was off.
 
 ## Scopes
 
-Memory is scoped like the rest of the Mind section: each chat reads and writes a chosen memory scope, and a scope you create exists across **all** Mind sections at once. Memory also uses a **global overlay** — a chat on scope "work" sees both "work" memories and anything in the shared "global" scope, so you can keep common facts everywhere while isolating the specialized ones. Pick or create a scope from the left sidebar. See [Scopes](KNOWLEDGE.md#scopes) for the full explanation.
+Each chat reads and writes one **memory scope**, picked in the chat sidebar's Mind section. A scope is a separate mind: its own memories, entities, library and goals. Create one with the **+** beside the dropdown. Set it to **none** to give a chat no memory at all.
+
+- **Global overlay.** A chat on scope `work` also sees the shared `global` scope, read-only for her. Keep common facts in `global` and specialized ones in their own scope.
+- **Contacts scope.** One more selector, **contacts** (the `people` scope), picks whose person cards the email and phone tools may see. See [PEOPLE.md](PEOPLE.md).
+
+There is no separate goal or knowledge scope: everything rides the one memory scope.
+
+A search that suddenly returns nothing is almost always a chat pointed at the wrong scope, not lost data.
 
 ---
 
-## Mind Palace
+## The Self page and waking up
 
-Enabling the Mind Palace plugin swaps the whole memory tool surface — tools, Mind views, and the librarian — for the palace engine. [MIND-PALACE.md](MIND-PALACE.md) covers it.
+The **self-sheet** is who she says she is: short sections she writes and tends herself, each one up to 2,000 characters. Old versions are archived, never lost.
+
+- **`read_self` is how she wakes up.** `read_self()` with no arguments is the sheet, her custom boxes, what is coming up and what just happened, and the last few changes to her memory. `read_self(depth=1)` at the start of a chat orients her in one call: the sheet, recent ledger changes, active goals, recent and important memories, who the sheet touches, and her wake tools. `depth=2` walks wider after a long gap.
+- **`(important)` marks.** Append `(important)` to a sheet line and waking pulls the top memories behind that item. At a normal wake (`depth=1`) that is two memories per item; `self_important_per_item` (0–10, default 5, 0 turns it off) is the count at `depth=2`.
+- **Wake tools** are tool calls you arm on the Self page: a tool, its arguments and a size cap. At wake (`depth` 1 or more), each one runs and its live result is appended. Use them for things like today's calendar, the weather or a device status.
+- **The ledger** is the librarian's journal: every pass verdict, merge and sheet revision. Read it on the Self page, or she reads it with `read_ledger`.
+- **Upcoming / Just happened** strips show dated plans and recurring dates (birthdays return every year).
 
 ---
+
+## The librarian (Beta)
+
+The librarian is an LLM that tends the mind in passes: it dates memories, links them, merges duplicates, sorts and promotes them, and revises her sheet. **It's Beta and off by default.** Turn it on in **Mind → Settings → Librarian** (the Librarian (BETA) switch). While it's off, the Run buttons, the `run_librarian` tool, the nightly schedule and the sorting verbs all refuse.
+
+### What each pass does
+
+| Pass | What it does |
+|---|---|
+| **Dates** | Stamps when things happened. Feeds the Upcoming strips and recurring dates. **✂ Strip date stamps** on its card heals old memories that still carry her head stamps (previewed, ledgered, undone with ↶). |
+| **Link** | Wires connections: memory↔memory, memory↔entity. Junk is ruled connection-free rather than force-linked. |
+| **Dedup** | Clusters near-duplicates and soft-merges them (originals go to the archive). The 🔍 dry run is free (no LLM) and shows the clusters first. ⭐ favorite anything that must never merge. |
+| **Sort** | The judgment pass, and the expensive one: per-item verdicts to mark, split, promote (minting new entities) or retire. Splits and promotions deliberately refill the Dates and Link queues. |
+| **Self** | *First tending* writes an empty sheet from her old self-layer notes and your user bio; *tend* compresses and replaces; *verify* reads the finished sheet back to her. |
+
+During a pass she works with the librarian verbs (`atomize_memory`, `merge_memories`, `keep_separate`, `promote_memory`, `prune_memory`, `set_links`, `set_event_dates`, `mark_processed`).
+
+**Run now** works one batch. **⚠ Run ALL** drains the queue: it shows a token estimate first, your confirm bypasses the daily pass cap, and you can stop it between batches.
+
+### Nightly tending
+
+Three switches, all off by default:
+
+1. **Librarian (BETA)**: the master switch.
+2. **Nightly tending schedule**, with its time (default 03:30). Both are in Mind → Settings → Librarian.
+3. **Per-scope pass toggles** on the Self page's **Resident** strip, which also picks the prompt, provider and model that tend that scope at night.
+
+### Charters: her night instructions
+
+Every pass is assembled from the **standing note** + the stage's **charter** + the data.
+
+- **Charters** are the instructions for each of seven stages (Dates, Link, Dedup, Sort, and the three Self stages), editable per scope with 📜 Charter on each pass card. The data slots can't be lost, a live preview shows the assembled pass, and a **test run** tries the stage on a few items and reports to the ledger. An empty charter restores the default.
+- **The standing note** is one global note added to every pass.
+- **She can edit her own charters** while awake with `librarian_instructions`. It's absent during passes, so instructions change between rituals, never mid-ritual.
+
+### The shakedown (after an import)
+
+Imported memories arrive raw. One scope at a time:
+
+1. **Dates**: one batch, skim the verdicts, then Run ALL.
+2. **Link**: same rhythm.
+3. **Dedup**: dry run first and *read the clusters*. Similar-sounding is not duplicate. Favorite the unmergeables, then run.
+4. **Sort**: one batch, read the verdicts in the ledger; if they read sane, Run ALL. Expect a few new entities and a small Dates/Link refill.
+5. **Self ×2**: the first run writes the sheet, the second revises it. Add your own sheet sections only *after* this, because any existing section skips first tending.
+
+Afterwards, arm the nightly toggles and the queues stay empty on their own.
+
+---
+
+## Mind → Settings
+
+Sub-tabs, saved separately:
+
+- **Librarian**: the Beta switch, nightly schedule, pass cards, charters and caps: memories per pass (20), per message (10), passes per day (3), duplicate threshold (0.9), retire at most 25% of a pass and 30 a night per scope, rewrite on merge (off), drain batches per chat (3), fresh chat per session (on), context limit (131072 tokens).
+- **General**: date stamps (`strip_head_stamp`), keeping private-model memories from cloud models (`private_model_filter`), keeping each day's summary (`daily_enabled`), the Import tab switch (`import_finished`).
+- **Recall** (search budgets): connection budgets at depth 1 and 2 (2000 / 6000 tokens), person card size (1500 chars), library chunks per document in a mixed search (2), important memories per sheet item (5).
+- **Maintenance**: human dedup for memories, knowledge and entities (merging an entity keeps the loser's name as a nickname); generate missing metadata, restore retired, reopen dedup verdicts, fold promotion clones; the **Danger zone** (wipe a scope, clear the ledger, wipe dates, clear one tab), each gated by typing the scope name.
+- **Debug**: the tool console.
+
+Importance (Alpha, hidden, off) is not in the UI yet.
+
+---
+
+## Coming from the old memory engine
+
+Installs older than 2.16 ran the classic engine, "Memory (legacy)". It still works, but it's being retired and its docs moved to its plugin README (Help → Plugins → memory).
+
+- **An upgrade keeps what it had.** If the classic engine holds your data, Sapphire stays on it and shows a notice; a fresh install gets the palace. The choice is pinned in `user/webui/memory-engine.json`.
+- **Switching** is live in Settings → Plugins: turn off **Memory (legacy)**, then turn on **Mind Palace**. Only one engine runs at a time, because both use the same tool names.
+- **Import** from **Mind → Import**. It shows each classic store per scope and what's pending, then copies it all in the background with a progress row in [Notifications](NOTIFICATIONS.md). It's additive, safe to re-run, and opens the old databases read-only. Rows you delete from the palace afterwards are **tombstoned** and never come back. **Scrub** is the one button that writes to a classic database: it removes what you already removed, on your typed confirm. When you're done, the bar at the top hides the Import tab.
+- **Wait for embeddings** after an import: the log says when the backfill finishes. Without an embedder, search drops to exact words and dedup can't see duplicates.
+- **Prune before you import** (optional): `bash tools/memory-remove.sh PHRASE` (Windows: `python tools\memory_remove.py PHRASE`) walks every classic row that mentions the phrase and asks per row. `--count` only counts, `--yes` skips asking, `--scope NAME` stays in one scope.
+- Switching back works, but memories saved in the palace stay in the palace; there's no reverse export.
+
+---
+
+## Quick troubleshooting
+
+| Symptom | Check | Fix |
+|---|---|---|
+| Search returns nothing | Chat sidebar → Mind scope | Point the chat at the scope that holds the memories |
+| Search feels exact-words only / dedup finds nothing | Is an embedding provider set? | Set one up (Settings → Embedding), wait for the backfill |
+| Run buttons refuse, nightly never runs | Librarian (BETA) switch | Turn it on, then the nightly schedule, then the per-scope toggles |
+| Mind Palace won't enable | Is Memory (legacy) on? | Turn one engine off first |
+| Imported memories feel raw | Ledger empty? | Run the shakedown above |
+| Self pass wrote nothing | Does the sheet already have sections? | Existing sections skip first tending |
+| A merge ate something precious | Memories → 🗑 Retired | Merges are soft; restore it, then ⭐ it |
+
+## See also
+
+- [KNOWLEDGE.md](KNOWLEDGE.md): the Library · [PEOPLE.md](PEOPLE.md): entities and contacts · [GOALS.md](GOALS.md): goals
+- [IMPORT-EXPORT.md](IMPORT-EXPORT.md): moving memory between installs
+- [plugin-author/memory-layers.md](plugin-author/memory-layers.md): plugins adding their own layers
 
 ## Reference for AI
 
-Long-term memory with full-text (FTS5) + semantic (embedding) search and labels.
+Memory = Mind Palace (plugin `mindpalace`, default). One DB user/memory/mind.db; layers self/events/entities/knowledge/goals/daily + connection graph. Legacy plugin `memory` is retired from docs (README in core/plugins/memory); the two are mutually exclusive (same tool names).
+
+SCOPES: one per chat, memory_scope (sidebar Mind section); 'global' overlay read-only for you; 'none' = no memory. Goals, library and entities ride the same scope (no goal/knowledge scope). Separate `people` scope ("contacts") = which person cards email/phone tools see.
 
 TOOLS:
-- save_memory(content, label?, private_key?) — save a short memory (512-char cap, described to the AI as 450; over-cap saves are trimmed at the last word boundary, the reply shows the cut text + "skip update_memory unless it's critical"; receipt carries the stamped day; never write today's date into the text; new labels OK; use 'self' for self-knowledge)
-- Mind Palace only — entity= on save resolves nicknames: entity='sam' lands on the card whose nicknames include sam; a new name that merely contains a known name/nickname still saves but the receipt asks "Did you mean Samantha (nicknames …)?" (the People tab merges). list_entities(kind?, limit?) — read-only roster: brief line per entity (name, kind, nicknames, fact count); with kind='person' etc. the fuller card (relationship, birthday, other filled-in fields). Merge/delete stay UI-only.
-- search_memory(query, label?, private_key?) — semantic + full-text search, optional label filter
-- get_recent_memories(count?, label?, private_key?) — most recent, optionally filtered by label
-- delete_memory(memory_id, private_key?) — remove a memory
+- save_memory(content, layer?, entity?, label?, private_key?, when?) — 512 cap (aim 450); over-cap = trimmed + receipt shows the cut ("Skip update_memory unless it's critical"); never write today's date in the text; when= marks a plan (Upcoming): YYYY-MM-DD, YYYY-MM-DDTHH:MM or words like 'tomorrow at 3pm' (clear it with update_memory(when='none'), not on a save); layer='knowledge' saves a library note with no 512 cap; layer default events; layer='entities' needs entity=, and entity= needs layer='entities' (alone it links nothing to the person: a known shortcoming); entity= resolves nicknames, a near-name saves + asks "did you mean".
+- search_memory(query, layer?, label?, day?, depth?, document_id?, limit?, private_key?) — all layers; layer='knowledge' = the library (document_id=N searches one [doc N]); depth 1-2 follows connections; limit max 50. day = only memories from then (not the library): a date (2026-11-02, Nov 2), a range of two YYYY-MM-DD dates (A..B, A to B), a month or year (2026-11, November = the last one), a weekday (the most recent, never today), today, yesterday, N days ago, a week ago, this|last|past week, this|last month, this|last year, last N days. Anything else ("tomorrow", "since Monday", "3 weeks ago") is an error that lists the accepted forms: for a vague time, leave day out.
+- get_recent_memories(count?, layer?, label?, day?, private_key?), update_memory (keeps id/age/history), delete_memory.
+- DAILY layer (read-only for you): one retelling per finished day, written by /compact-daily and kept in the chat's scope (never from private chats, rooms, games or scope none; setting daily_enabled, default on). The memory itself stays the source; a day is a retelling, written from what was said, tool results left out.
+  · An all-layer search_memory keeps days out of the main results and adds "From your days" (at most 3, tagged [daily] + date + [whole day] or [excerpt]) only when a day holds every word of the query or matches by meaning. layer='daily' = days only, matched loosely.
+  · get_recent_memories(layer='daily') = an index of recent days; with day='2026-11-16' = that day whole (several days: as many as fit, the rest as index lines). A line reads "[daily] Mon 2026-11-16": that date goes straight back into day=. Plain get_recent_memories never lists days; with day= and no layer it points at the days that hold that date.
+  · On a cloud model, days written by a private model are counted, not shown. save_memory / update_memory / delete_memory refuse the layer; the user deletes a day in Mind › Daily and it is not recorded again. A day is recorded once, in the scope and under the chat name it had then.
+- list_entities(kind?, limit?) — read-only roster; with kind, the filled-in fields. Merge/delete are UI-only.
+- read_self(section?, depth?, extra_tools?) — depth 0 (default) = sheet + custom boxes + Upcoming/Just happened + a short ledger tail; depth=1 at chat start = sheet + recent ledger + active goals + recent/important memories + who the sheet touches + wake tools' live results; depth 2 = wider. update_self edits the sheet (archived). read_ledger.
+- Goals: create_goal/list_goals/update_goal/delete_goal — see GOALS.md. Library: library, read_document, memory_save_image, memory_view_image, local_view_images — see KNOWLEDGE.md.
+- librarian_instructions(stage, instructions) — your per-scope charter; '' restores default; stages dates, link, dedup, sort, self_first, self_tend, self_verify; not available during passes.
+- run_librarian + pass verbs (atomize_memory, merge_memories, keep_separate, promote_memory, prune_memory, set_links, set_event_dates, mark_processed): ALL refuse while librarian_enabled is off (default off, Beta). import_v2 = classic → palace import.
 
-DATABASE:
-- user/memory.db — memories, memories_fts (FTS5), memory_scopes
+SELF: each sheet section caps at 2000 chars (custom boxes: 8 per scope, 6000 chars together at wake); '(important)' on a line pulls top memories per item at wake: 2 at depth 1, self_important_per_item (default 5, max 10, 0 = off) at depth 2; wake tools = user-armed tool calls (tool + args + cap) run at depth ≥ 1, results appended; resident strip = per-scope nightly prompt/provider/model + pass toggles.
 
-DETAILS:
-- Memories scoped via scope_memory (default: 'default'); global overlay reads the shared 'global' scope (read-only for the AI)
-- private_key gates a memory so only AI calls passing that key can see it
-- Labels: comma-separated, freeform; 'unlabeled' when none
-- Search cascade: full-text (content + keywords) then vector similarity (semantic meaning)
-- Keyed memory text is embedded at save time by the configured embedding provider — a remote/API embedder means keyed text leaves the machine; the key gates recall only
-- Mind Palace keyed containment: excluded from all librarian tending/promotion, ledger logs only [keyed], absent from wake pulls
-- Enabling the Mind Palace plugin replaces these tools with the palace engine — see MIND-PALACE.md
+LIBRARIAN: Beta, three gates all off by default (librarian_enabled, librarian_nightly_enabled at 03:30, per-scope resident toggles). 5 passes, 7 charter stages; pass = standing note + charter + data; Run ALL shows a token estimate, confirm bypasses the daily cap; dedup dry run is LLM-free; ⭐ favorites refuse merges; merges soft (archive).
+
+PRIVATE-MODEL: rows written on a model marked private (or marked 🏠 by the user) are hidden from cloud models (private_model_filter, default on): search/recent add "N more matching memories are only available on private models" (a count, nothing to fetch), and update_memory/delete_memory refuse them ("kept for private models and was not updated/deleted"). Not your error: say so and carry on.
+
+KEYED: private_key rows only for calls passing the key; never tended/merged/promoted; ledger logs '[keyed]'; absent from wake pulls; text still goes to the embedder at save (remote embedder = leaves the machine).

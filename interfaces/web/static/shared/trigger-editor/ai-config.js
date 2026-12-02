@@ -1,3 +1,4 @@
+import { escapeHtml } from '../modal.js';
 // trigger-editor/ai-config.js - Shared AI configuration section for all trigger types
 // Persona, AI (prompt/toolset/provider/model), Chat, Voice, Mind (scopes), Execution Limits
 import { fetchPrompts, fetchToolsets, fetchLLMProviders,
@@ -9,8 +10,19 @@ import {
     populateScopeOptions,
     readScopeSettingsFromDom
 } from '../scope-dropdowns.js';
+import { providerOptions, refreshModelControls, readModel } from '../llm-picker.js';
+import { wordsOf, errWords } from '../fetch.js';
+// One quote-safe escaper (modal.js): these copies didn't escape quotes, and
+// two of them fill value="..." (2026-10-27).
+const _esc = (str) => (str ? escapeHtml(String(str)) : '');
 
 let _ttsVoicesCache = null;
+
+// The task's model controls, for shared/llm-picker.js.
+const _modelEls = modal => ({
+    select: modal.querySelector('#ed-model'), group: modal.querySelector('#ed-model-field'),
+    custom: modal.querySelector('#ed-model-custom'), customGroup: modal.querySelector('#ed-model-custom-field'),
+});
 
 /**
  * Fetch all data needed for AI config fields.
@@ -75,29 +87,17 @@ export function renderAIConfig(t, data, opts = {}) {
             ? `<option value="${_esc(value)}" selected>${_esc(value)} (missing)</option>`
             : '';
 
-    const enabledProviders = providers.filter(p => p.enabled);
-    const coreProvs = enabledProviders.filter(p => p.is_core);
-    const customProvs = enabledProviders.filter(p => !p.is_core);
-    let providerOpts = coreProvs
-        .map(p => `<option value="${p.key}" ${t.provider === p.key ? 'selected' : ''}>${p.display_name}</option>`)
-        .join('');
-    if (customProvs.length && coreProvs.length) {
-        providerOpts += '<option disabled>\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500</option>';
-    }
-    providerOpts += customProvs
-        .map(p => {
-            const model = p.model ? ` (${p.model.split('/').pop()})` : '';
-            return `<option value="${p.key}" ${t.provider === p.key ? 'selected' : ''}>${p.display_name}${model}</option>`;
-        }).join('');
-    if (t.provider && t.provider !== 'auto' && !enabledProviders.some(p => p.key === t.provider)) {
-        providerOpts = `<option value="${_esc(t.provider)}" selected>${_esc(t.provider)} (missing)</option>` + providerOpts;
-    }
+    // THE picker (shared/llm-picker.js): the sidebar's list (\ud83c\udfe0/\u2601\ufe0f marks,
+    // custom-provider divider, a deleted key kept as "(missing)"). No "None"
+    // \u2014 a task that never answers is not a choice.
+    const providerOpts = providerOptions({ providers, metadata }, t.provider || 'auto',
+                                         { includeNone: false, autoLabel: 'Auto (default)' });
 
     let voiceOpts = voices.map(v =>
-        `<option value="${v.voice_id}" ${t.voice === v.voice_id ? 'selected' : ''}>${v.name}${v.category ? ' (' + v.category + ')' : ''}</option>`
+        `<option value="${_esc(v.voice_id)}" ${t.voice === v.voice_id ? 'selected' : ''}>${_esc(v.name)}${v.category ? ' (' + _esc(v.category) + ')' : ''}</option>`
     ).join('');
     if (t.voice && !voices.some(v => v.voice_id === t.voice)) {
-        voiceOpts = `<option value="${t.voice}" selected>${t.voice} (other provider)</option>` + voiceOpts;
+        voiceOpts = `<option value="${_esc(t.voice)}" selected>${_esc(t.voice)} (other provider)</option>` + voiceOpts;
     }
 
     return `
@@ -108,7 +108,7 @@ export function renderAIConfig(t, data, opts = {}) {
             <select id="ed-persona">
                 <option value="">None (manual settings)</option>
                 ${missingOpt(t.persona, personas.map(p => p.name))}
-                ${personas.map(p => `<option value="${p.name}" ${t.persona === p.name ? 'selected' : ''}>${p.name}${p.tagline ? ' \u2014 ' + p.tagline : ''}</option>`).join('')}
+                ${personas.map(p => `<option value="${_esc(p.name)}" ${t.persona === p.name ? 'selected' : ''}>${_esc(p.name)}${p.tagline ? ' \u2014 ' + _esc(p.tagline) : ''}</option>`).join('')}
             </select>
         </div>
 
@@ -132,7 +132,7 @@ export function renderAIConfig(t, data, opts = {}) {
                                     ? '\u{1F5DD} vault prompt (locked)' : `${_esc(t.prompt)} (missing)`;
                                 return `<option value="${_esc(t.prompt)}" selected>${label}</option>`;
                             })()}
-                            ${prompts.map(p => `<option value="${p.name}" ${t.prompt === p.name ? 'selected' : ''}>${p.name}${p.vault ? ' \u{1F5DD}' : ''}</option>`).join('')}
+                            ${prompts.map(p => `<option value="${_esc(p.name)}" ${t.prompt === p.name ? 'selected' : ''}>${_esc(p.name)}${p.vault ? ' \u{1F5DD}' : ''}</option>`).join('')}
                         </select>
                     </div>
                     <div class="sched-field">
@@ -141,17 +141,14 @@ export function renderAIConfig(t, data, opts = {}) {
                             <option value="none" ${t.toolset === 'none' ? 'selected' : ''}>none</option>
                             <option value="default" ${t.toolset === 'default' ? 'selected' : ''}>default</option>
                             ${missingOpt(t.toolset, ['none', 'default', ...toolsets.map(ts => ts.name)])}
-                            ${toolsets.map(ts => `<option value="${ts.name}" ${t.toolset === ts.name ? 'selected' : ''}>${ts.name}</option>`).join('')}
+                            ${toolsets.map(ts => `<option value="${_esc(ts.name)}" ${t.toolset === ts.name ? 'selected' : ''}>${_esc(ts.name)}</option>`).join('')}
                         </select>
                     </div>
                 </div>
                 <div class="sched-field-row">
                     <div class="sched-field">
                         <label>Provider</label>
-                        <select id="ed-provider">
-                            <option value="auto" ${t.provider === 'auto' || !t.provider ? 'selected' : ''}>Auto (default)</option>
-                            ${providerOpts}
-                        </select>
+                        <select id="ed-provider">${providerOpts}</select>
                     </div>
                     <div class="sched-field" id="ed-model-field" style="display:none">
                         <label>Model</label>
@@ -294,21 +291,15 @@ export async function wireAIConfig(modal, t, data) {
                 if (!name) return;
                 const clean = name.trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
                 if (!clean || clean.length > 32) { alert('Invalid name'); return; }
-                const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
-                const apis = ['/api/memory/scopes', '/api/knowledge/scopes',
-                              '/api/knowledge/people/scopes', '/api/goals/scopes'];
                 try {
-                    const results = await Promise.allSettled(apis.map(url =>
-                        fetch(url, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-                            body: JSON.stringify({ name: clean })
-                        })
-                    ));
-                    const anyOk = results.some(r => r.status === 'fulfilled' && r.value.ok);
-                    if (!anyOk) {
-                        const err = await results[0]?.value?.json?.().catch(() => ({})) || {};
-                        alert(err.error || err.detail || 'Failed');
+                    // Through the shared scope API: it posts to whichever engine
+                    // declares the Mind domains. Four hard-coded classic routes
+                    // here "created" the scope in the classic databases while the
+                    // palace was on (migration hunt 2026-11-01, D5).
+                    const { createScopeEverywhere } = await import('../scope-api.js');
+                    const made = await createScopeEverywhere(clean);
+                    if (!made.ok) {
+                        alert(`Could not create scope '${clean}'. Check the name (lowercase, no spaces) and that Sapphire is running.`);
                         return;
                     }
                     // Add the new option to every mind-domain scope dropdown and
@@ -324,7 +315,7 @@ export async function wireAIConfig(modal, t, data) {
                         }
                         if (sel) sel.value = clean;
                     }
-                } catch { alert('Failed to create scope'); }
+                } catch (e) { alert(`Couldn't create scope. ${errWords(e, 'Try again.')}`); }
             },
         };
         renderScopeDropdowns(scopeContainer, scopeDeclarations, t, rendererOptions);
@@ -362,9 +353,10 @@ export async function wireAIConfig(modal, t, data) {
             }
             if (s.inject_datetime != null) modal.querySelector('#ed-datetime').checked = !!s.inject_datetime;
             if (s.llm_primary) {
+                // The pair lands together — no timer (the old 50 ms set raced
+                // the dropdown fill and could miss the model).
                 set('#ed-provider', s.llm_primary);
-                updateModels();
-                if (s.llm_model) setTimeout(() => set('#ed-model', s.llm_model), 50);
+                updateModels(s.llm_model || '');
             }
             const aiPrev = modal.querySelector('#ed-ai-preview');
             if (aiPrev) aiPrev.textContent = s.prompt && s.prompt !== 'default' ? s.prompt : '';
@@ -378,40 +370,12 @@ export async function wireAIConfig(modal, t, data) {
 
     // Provider -> model logic
     const providerSel = modal.querySelector('#ed-provider');
-    const updateModels = () => {
-        const key = providerSel.value;
-        const modelField = modal.querySelector('#ed-model-field');
-        const modelCustomField = modal.querySelector('#ed-model-custom-field');
-        const modelSel = modal.querySelector('#ed-model');
-        modelField.style.display = 'none';
-        modelCustomField.style.display = 'none';
-        modelSel.disabled = false;
-        if (key === 'auto' || !key) return;
-        const meta = metadata[key];
-        const pConfig = providers.find(p => p.key === key);
-        const isCore = pConfig?.is_core;
-        if (isCore && meta?.model_options && Object.keys(meta.model_options).length > 0) {
-            // Core provider: show model dropdown with options
-            const defaultModel = pConfig?.model || '';
-            const defaultLabel = defaultModel ? `Provider default (${meta.model_options[defaultModel] || defaultModel})` : 'Provider default';
-            modelSel.innerHTML = `<option value="">${defaultLabel}</option>` +
-                Object.entries(meta.model_options)
-                    .map(([k, v]) => `<option value="${k}"${k === (t.model || '') ? ' selected' : ''}>${v}</option>`)
-                    .join('');
-            if (t.model && !meta.model_options[t.model]) {
-                modelSel.innerHTML += `<option value="${t.model}" selected>${t.model}</option>`;
-            }
-            modelField.style.display = '';
-        } else if (!isCore) {
-            // Custom provider: model is baked in, show as disabled
-            const model = pConfig?.model || '(default)';
-            modelSel.innerHTML = `<option value="${pConfig?.model || ''}">${model}</option>`;
-            modelSel.disabled = true;
-            modelField.style.display = '';
-        } else {
-            modelCustomField.style.display = '';
-        }
-    };
+    // THE picker's model rule (shared/llm-picker.js): core providers get the
+    // list, anything else a free-text box with '' = the provider's default.
+    // (Custom providers used to show a DISABLED select and save the baked
+    // model as a pin — a divergence from every other surface.)
+    const updateModels = (model = t.model || '') =>
+        refreshModelControls({ providers, metadata }, _modelEls(modal), providerSel.value, model);
     providerSel.addEventListener('change', () => {
         // A provider change never keeps the old model (V2, 2026-09-21): the
         // dropdown preselected t.model and the custom box kept it.
@@ -513,12 +477,7 @@ function _validateAIConfig(modal, data) {
  * @returns {Object} AI config fields for the task data
  */
 export function readAIConfig(modal) {
-    const modelField = modal.querySelector('#ed-model-field');
-    const modelSel = modal.querySelector('#ed-model');
-    const modelCustom = modal.querySelector('#ed-model-custom');
-    let modelValue = '';
-    if (modelField?.style.display !== 'none') modelValue = modelSel?.value || '';
-    else if (modal.querySelector('#ed-model-custom-field')?.style.display !== 'none') modelValue = modelCustom?.value?.trim() || '';
+    const modelValue = readModel(_modelEls(modal), modal.querySelector('#ed-provider')?.value);
 
     const pitchVal = modal.querySelector('#ed-pitch')?.value;
     const speedVal = modal.querySelector('#ed-speed')?.value;
@@ -565,9 +524,3 @@ function _voicePreviewText(t, isHeartbeat) {
 // _renderScopeField deleted in Phase 2d — scope fields are now rendered by the
 // shared scope-dropdowns.js module driven by /api/init scope_declarations.
 
-function _esc(str) {
-    if (!str) return '';
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
-}

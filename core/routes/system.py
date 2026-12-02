@@ -1,6 +1,8 @@
-# core/routes/system.py - Backup, audio devices, continuity, setup wizard, avatars, system restart/shutdown
+# core/routes/system.py - Backup, audio devices, continuity, avatars, system restart/shutdown
+import asyncio
 import json
 import os
+import threading
 import time
 import logging
 from pathlib import Path
@@ -9,6 +11,7 @@ from fastapi import APIRouter, Request, Depends, HTTPException, UploadFile, File
 from fastapi.responses import FileResponse
 
 import config
+from core.http_words import server_error
 from core.auth import require_login
 from core.api_fastapi import get_system
 
@@ -18,6 +21,77 @@ router = APIRouter()
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 STATIC_DIR = PROJECT_ROOT / "interfaces" / "web" / "static"
+
+
+# =============================================================================
+# OPTIONAL SETS (core/extras.py): installed into her environment when a page
+# first needs one. Only the sets named there, plus `plugin:<name>` built from a
+# plugin's own manifest; nothing from a request reaches pip.
+# =============================================================================
+
+@router.get("/api/system/extras")
+async def extras_status(request: Request, _=Depends(require_login)):
+    from core import extras
+    return {"extras": await asyncio.to_thread(extras.status)}
+
+
+@router.get("/api/system/extras/{name}")
+async def extras_state(name: str, request: Request, _=Depends(require_login)):
+    from core import extras
+    if not await asyncio.to_thread(extras.known, name):
+        raise HTTPException(status_code=404, detail=f"There is no optional set called '{name}'.")
+    st = await asyncio.to_thread(extras.state, name)
+    st['set'] = await asyncio.to_thread(extras.describe, name)   # a plugin's set is not in the status() list
+    return st
+
+
+@router.post("/api/system/extras/{name}/install")
+async def extras_install(name: str, request: Request, _=Depends(require_login)):
+    from core import extras
+    try:
+        return await asyncio.to_thread(extras.start, name)
+    except extras.ExtraError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/api/system/gpu")
+async def gpu_state(request: Request, refresh: bool = False, _=Depends(require_login)):
+    """Whether this torch can use the NVIDIA card: the boot probe's verdict,
+    re-probed in the background when refresh is set (read again later)."""
+    from core import gpu_status, gpu_install
+    from core.settings_manager import settings
+    if refresh:
+        gpu_status.start_background(refresh=True)
+    out = gpu_status.peek()
+    out['install'] = gpu_install.plan(out, managed=settings.is_managed())   # what the button would do, or None
+    out['pending'] = gpu_install.pending()
+    out['last_install'] = gpu_install.last_result()
+    try:
+        report = getattr(get_system().whisper_client, 'report', None)
+    except Exception:       # no system yet: torch's half of the answer still stands
+        report = None
+    out['whisper'] = report() if report else None       # Whisper has its own library: torch's verdict can't speak for it
+    return out
+
+
+@router.post("/api/system/gpu/install")
+async def gpu_install_request(request: Request, _=Depends(require_login)):
+    """Queue the GPU torch install and restart. pip runs in the runner's window
+    before sapphire.py exists: a loaded torch DLL cannot be replaced on Windows."""
+    from core import gpu_status, gpu_install
+    from core.settings_manager import settings
+    from core.api_fastapi import get_restart_callback
+    p = gpu_install.plan(gpu_status.peek(), managed=settings.is_managed())
+    if not p:
+        raise HTTPException(status_code=400, detail="There is nothing to install for this box.")
+    callback = get_restart_callback()
+    if not callback:
+        raise HTTPException(status_code=503, detail="Restart is not available in this run mode.")
+    gpu_install.request(p['index'])
+    from core import notify as _notify
+    _notify.restarting(f"installing GPU torch ({p['index']})")
+    callback()
+    return {"status": "restarting", "index": p['index']}
 
 
 # =============================================================================
@@ -37,6 +111,24 @@ async def backup_health(request: Request, _=Depends(require_login)):
     scheduler-thread liveness, newest backup age, last scheduled result."""
     from core.backup import backup_manager
     return backup_manager.health_summary()
+
+
+@router.post("/api/backup/send")
+async def send_backup(request: Request, _=Depends(require_login)):
+    """Send one local backup (the newest unless named) to every device that
+    holds backups, sealed first; answers at once, the health door says when
+    it landed (2026-10-06)."""
+    from core import backup_targets
+    from core.backup import BackupRefused
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    try:
+        filename, labels = backup_targets.send_async((data or {}).get('filename') or None)
+    except BackupRefused as e:
+        raise HTTPException(status_code=409 if 'Already sending' in str(e) else 400, detail=str(e))
+    return {"status": "sending", "filename": filename, "targets": labels}
 
 
 @router.post("/api/backup/create")
@@ -59,11 +151,23 @@ async def create_backup(request: Request, _=Depends(require_login)):
             "Corruption sentinel active — backup creation halted to preserve "
             "last-known-good tarballs. See user/health/CORRUPT_*.flag."
         ))
-    with backup_manager._backup_op_lock:
-        filename = backup_manager.create_backup(backup_type)
-        if filename:
-            backup_manager.rotate_backups()
-            return {"status": "success", "filename": filename}
+    def _make():
+        with backup_manager._backup_op_lock:
+            fn = backup_manager.create_backup(backup_type)
+            if fn:
+                backup_manager.rotate_backups(hold=bool(backup_manager.last_backup_omitted))
+            return fn
+    # A thread, never the event loop: a backup takes minutes on a big user/
+    # (longer under Windows AV), and waiting on the lock behind the 3am run
+    # froze the UI, voice and satellites for all of it (hunt 19).
+    filename = await asyncio.to_thread(_make)
+    if filename:
+        return {"status": "success", "filename": filename,
+                "omitted": backup_manager.last_backup_omitted}
+    # A refusal with a reason (encryption on, no password) beats a bare 500.
+    reason = backup_manager.last_backup_error
+    if reason:
+        raise HTTPException(status_code=400, detail=reason)
     # Explain the most common failure: nothing left after exclusions.
     try:
         if backup_manager.estimate_size().get("total_bytes", 1) == 0:
@@ -95,6 +199,22 @@ async def download_backup(filename: str, request: Request, _=Depends(require_log
         return FileResponse(filepath, filename=filename, media_type='application/gzip')
     else:
         raise HTTPException(status_code=404, detail="Backup not found")
+
+
+@router.put("/api/backup/password")
+async def set_backup_password(request: Request, _=Depends(require_login)):
+    """Set (or clear with '') THE backup password — one password for encrypted
+    local backups, device/path targets and the Remembrance vault. Stored
+    scrambled in ~/.config/sapphire (machine-bound), never inside user/.
+    Moved here from the Remembrance panel 2026-10-06 (one home, DRY)."""
+    from core.credentials_manager import credentials
+    data = await request.json() or {}
+    pw = data.get("password", "")
+    if not isinstance(pw, str):
+        raise HTTPException(status_code=400, detail="password must be a string")
+    if not credentials.set_backup_password(pw):
+        raise HTTPException(status_code=500, detail="Failed to store the password")
+    return {"ok": True, "status": credentials.backup_password_status()}
 
 
 @router.post("/api/backup/estimate")
@@ -129,10 +249,39 @@ def _schedule_restart():
             cb()
         except Exception:
             pass
+    from core import notify as _notify
+    _notify.restarting("applying a restore")
     asyncio.create_task(_delayed())
 
 
+_restore_lock = threading.Lock()
+_restore_staged = False         # one staged and the restart under way: nothing more until it lands
+
+
 def _stage_restore_from(source_path, password: str, source_label: str, trusted: bool = False):
+    """One restore at a time (the staging runs on a thread now, so two clicks
+    could interleave their marker and archive), and never while a runner from
+    before the lock left user/ still holds user/.instance.lock: the swap would
+    only fail after the restart, with a hint that can't help (hunt 20)."""
+    global _restore_staged
+    from core import restore as restore_mod
+    from core.single_instance import legacy_lock_held
+    if legacy_lock_held(restore_mod.BASE):
+        raise HTTPException(status_code=409, detail=(
+            "This Sapphire was last started before an update that changed how it guards against running "
+            "twice, and that old start still holds a file inside user/, so a restore can't swap the "
+            "folder. Stop Sapphire fully (launcher Stop, or the service), start it again, then restore."))
+    if _restore_staged or not _restore_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="A restore is already under way. Wait for Sapphire to restart.")
+    try:
+        roots = _stage_restore_inner(source_path, password, source_label, trusted)
+        _restore_staged = True
+        return roots
+    finally:
+        _restore_lock.release()
+
+
+def _stage_restore_inner(source_path, password: str, source_label: str, trusted: bool = False):
     """Decrypt (if needed), validate (real tar.gz rooted at user/), and stage the
     backup for a restart-time swap. Returns the archive's top-level entries.
     `trusted` = the user's own backup (faithful extract); False = uploaded (strict).
@@ -163,7 +312,8 @@ def _stage_restore_from(source_path, password: str, source_label: str, trusted: 
         try:
             roots = restore_mod.validate_tar(tar_path)
         except (ValueError, tarfile.TarError) as e:
-            raise HTTPException(status_code=400, detail=f"Not a valid Sapphire backup: {e}")
+            raise HTTPException(status_code=400, detail=f"That file isn't a Sapphire backup, or it's damaged. "
+                                                        f"Pick a .sapphirebak file made by Backup Now ({e}).")
 
         restore_mod.request_restore(tar_path, source=source_label, trusted=trusted)
         return roots
@@ -171,7 +321,8 @@ def _stage_restore_from(source_path, password: str, source_label: str, trusted: 
         raise
     except Exception as e:
         # Any unexpected failure (corrupt header, disk, etc.) → clean 400, not 500.
-        raise HTTPException(status_code=400, detail=f"Could not read backup: {e}")
+        raise HTTPException(status_code=400, detail=f"Sapphire couldn't read that backup. It may be damaged, "
+                                                    f"or the disk is full ({e}).")
     finally:
         # Never leak the plaintext staging file on a failure (success moved it away).
         if tar_path.exists():
@@ -192,7 +343,7 @@ async def restore_backup(request: Request, _=Depends(require_login)):
     path = backup_manager.get_backup_path(filename)
     if not path:
         raise HTTPException(status_code=404, detail="Backup not found")
-    roots = _stage_restore_from(path, password, f"backup:{filename}", trusted=True)
+    roots = await asyncio.to_thread(_stage_restore_from, path, password, f"backup:{filename}", True)
     _schedule_restart()
     return {"status": "restoring", "roots": roots}
 
@@ -216,7 +367,7 @@ async def restore_backup_upload(request: Request, file: UploadFile = File(...),
             tmp.chmod(0o600)
         except OSError:
             pass
-        roots = _stage_restore_from(tmp, password, f"upload:{file.filename}")
+        roots = await asyncio.to_thread(_stage_restore_from, tmp, password, f"upload:{file.filename}")
     finally:
         tmp.unlink(missing_ok=True)
     _schedule_restart()
@@ -305,9 +456,19 @@ def _resume_wakeword(system, listener_stopped, paused):
             pass
     if listener_stopped:
         try:
-            system.wake_detector.start_listening()
-        except Exception:
-            pass
+            det, rec = system.wake_detector, system.wake_word_recorder
+            det.start_listening()
+            # A wake turn that ended while the wake word was held here found
+            # `running` False: it left the microphone closed and its thread
+            # ended, so the start above found no stream and gave up quietly,
+            # deaf while every status said ON (hunt 2026-11-16). Reopen it.
+            if not getattr(det, 'running', True) and rec.get_stream() is None:
+                if rec.start_recording_settled():
+                    det.start_listening()
+                else:
+                    logger.error("[AUDIO] the wake word's microphone did not reopen after an audio test")
+        except Exception as e:
+            logger.warning(f"[AUDIO] the wake word did not resume after an audio test: {e!r}")
 
 
 @router.post("/api/audio/test-input")
@@ -341,6 +502,63 @@ async def test_audio_input(request: Request, _=Depends(require_login), system=De
     return await asyncio.to_thread(_test_input)
 
 
+def play_test_tone(system, device_index=None, duration=0.5, frequency=440):
+    """A short tone on an output device (None = the system default): the
+    speaker test of Settings > Audio and of Easy setup. Blocks while it plays."""
+    import numpy as np
+    from core.audio.backend import sd
+
+    # Pause wakeword stream to avoid audio device conflict
+    listener_stopped, wakeword_paused = _quiesce_wakeword(system)
+
+    try:
+        sample_rate = None
+        default_rate = 44100
+        if device_index is not None:
+            try:
+                dev_info = sd.query_devices(device_index)
+                default_rate = int(dev_info['default_samplerate'])
+            except Exception:
+                pass
+
+        for rate in [default_rate, 48000, 44100, 32000, 24000, 22050, 16000]:
+            try:
+                stream = sd.OutputStream(device=device_index, samplerate=rate, channels=1, dtype=np.float32)
+                stream.close()
+                sample_rate = rate
+                break
+            except Exception:
+                continue
+
+        if sample_rate is None:
+            return {'success': False, 'error': "That speaker didn't accept any common sample rate. Pick another output device."}
+
+        t = np.linspace(0, duration, int(sample_rate * duration), False)
+        tone = np.sin(2 * np.pi * frequency * t)
+        fade_samples = int(sample_rate * 0.02)
+        fade_in = np.linspace(0, 1, fade_samples)
+        fade_out = np.linspace(1, 0, fade_samples)
+        tone[:fade_samples] *= fade_in
+        tone[-fade_samples:] *= fade_out
+        tone = (tone * 0.5 * 32767).astype(np.int16)
+
+        try:
+            sd.play(tone, sample_rate, device=device_index)
+            # never sd.wait(): a device that vanishes mid-play (a Bluetooth
+            # headset, a USB unplug) can stop the finished callback, and the
+            # wait then held this thread - and the paused wakeword - forever
+            import time as _t
+            _t.sleep(duration + 0.3)
+            sd.stop()
+        except Exception as e:
+            from core.audio.errors import classify_audio_error
+            logger.warning(f"[AUDIO] test-output failed: {e!r}")
+            return {'success': False, 'error': classify_audio_error(e)}
+        return {'success': True, 'duration': duration, 'frequency': frequency, 'sample_rate': sample_rate}
+    finally:
+        _resume_wakeword(system, listener_stopped, wakeword_paused)
+
+
 @router.post("/api/audio/test-output")
 async def test_audio_output(request: Request, _=Depends(require_login), system=Depends(get_system)):
     """Test audio output device."""
@@ -358,51 +576,7 @@ async def test_audio_output(request: Request, _=Depends(require_login), system=D
         except (ValueError, TypeError):
             device_index = None
 
-    def _test_output():
-        import numpy as np
-        from core.audio.backend import sd
-
-        # Pause wakeword stream to avoid audio device conflict
-        listener_stopped, wakeword_paused = _quiesce_wakeword(system)
-
-        try:
-            sample_rate = None
-            default_rate = 44100
-            if device_index is not None:
-                try:
-                    dev_info = sd.query_devices(device_index)
-                    default_rate = int(dev_info['default_samplerate'])
-                except Exception:
-                    pass
-
-            for rate in [default_rate, 48000, 44100, 32000, 24000, 22050, 16000]:
-                try:
-                    stream = sd.OutputStream(device=device_index, samplerate=rate, channels=1, dtype=np.float32)
-                    stream.close()
-                    sample_rate = rate
-                    break
-                except Exception:
-                    continue
-
-            if sample_rate is None:
-                return {'success': False, 'error': 'Device does not support any common sample rate'}
-
-            t = np.linspace(0, duration, int(sample_rate * duration), False)
-            tone = np.sin(2 * np.pi * frequency * t)
-            fade_samples = int(sample_rate * 0.02)
-            fade_in = np.linspace(0, 1, fade_samples)
-            fade_out = np.linspace(1, 0, fade_samples)
-            tone[:fade_samples] *= fade_in
-            tone[-fade_samples:] *= fade_out
-            tone = (tone * 0.5 * 32767).astype(np.int16)
-
-            sd.play(tone, sample_rate, device=device_index)
-            sd.wait()
-            return {'success': True, 'duration': duration, 'frequency': frequency, 'sample_rate': sample_rate}
-        finally:
-            _resume_wakeword(system, listener_stopped, wakeword_paused)
-
-    return await asyncio.to_thread(_test_output)
+    return await asyncio.to_thread(play_test_tone, system, device_index, duration, frequency)
 
 
 # =============================================================================
@@ -434,16 +608,18 @@ async def list_continuity_tasks(request: Request, _=Depends(require_login), syst
              for t in system.continuity_scheduler.list_tasks()]
 
     # Type filter (new)
+    from core.continuity.scheduler import task_type
     type_filter = request.query_params.get("type")
     if type_filter:
-        tasks = [t for t in tasks if t.get("type", "task") == type_filter]
+        tasks = [t for t in tasks if task_type(t) == type_filter]
 
-    # Legacy heartbeat filter (backward compat) — excludes daemon/webhook types
+    # The Heartbeat / Scheduled tabs: heartbeat=true|false, by TYPE (the old
+    # bool is derived from it) - daemon and webhook are neither
     hb_filter = request.query_params.get("heartbeat")
     if hb_filter is not None:
         want_hb = hb_filter.lower() in ("true", "1", "yes")
-        tasks = [t for t in tasks if t.get("heartbeat", False) == want_hb
-                 and t.get("type", "task") in ("task", "heartbeat")]
+        tasks = [t for t in tasks if task_type(t) in ("task", "heartbeat")
+                 and (task_type(t) == "heartbeat") == want_hb]
     return {"tasks": tasks}
 
 
@@ -559,78 +735,6 @@ async def get_continuity_merged_timeline(request: Request, _=Depends(require_log
 
 
 # =============================================================================
-# SETUP WIZARD ROUTES
-# =============================================================================
-
-@router.get("/api/setup/provider-status")
-async def provider_status(request: Request, _=Depends(require_login)):
-    """Check if STT/TTS providers are loaded and ready (not null)."""
-    system = get_system()
-    stt_status = "disabled"
-    tts_status = "disabled"
-    stt_provider = getattr(config, 'STT_PROVIDER', 'none')
-    tts_provider = getattr(config, 'TTS_PROVIDER', 'none')
-
-    if stt_provider and stt_provider != 'none':
-        try:
-            if hasattr(system, 'whisper_client') and system.whisper_client.is_available():
-                stt_status = "ready"
-            else:
-                stt_status = "loading"
-        except Exception:
-            stt_status = "loading"
-
-    if tts_provider and tts_provider != 'none':
-        try:
-            if hasattr(system, 'tts') and hasattr(system.tts, '_provider') and system.tts._provider.is_available():
-                tts_status = "ready"
-            else:
-                tts_status = "loading"
-        except Exception:
-            tts_status = "loading"
-
-    return {"stt": stt_status, "tts": tts_status}
-
-
-@router.get("/api/setup/check-packages")
-async def check_packages(request: Request, _=Depends(require_login)):
-    """Check optional packages. Returns format expected by setup wizard UI."""
-    checks = {
-        "tts": {"package": "Kokoro TTS", "requirements": "install/requirements-tts.txt", "mod": "kokoro"},
-        "stt": {"package": "Faster Whisper", "requirements": "install/requirements-stt.txt", "mod": "faster_whisper"},
-        "wakeword": {"package": "OpenWakeWord", "requirements": "install/requirements-wakeword.txt", "mod": "openwakeword"},
-    }
-    packages = {}
-    for key, info in checks.items():
-        try:
-            __import__(info["mod"])
-            installed = True
-        except ImportError:
-            installed = False
-        packages[key] = {"installed": installed, "package": info["package"], "requirements": info["requirements"]}
-    return {"packages": packages}
-
-
-@router.get("/api/setup/wizard-step")
-async def get_wizard_step(request: Request, _=Depends(require_login)):
-    """Get wizard step."""
-    from core.settings_manager import settings as sm
-    managed = sm.is_managed()
-    docker = sm.is_docker()
-    return {"step": getattr(config, 'SETUP_WIZARD_STEP', 'complete'), "managed": managed, "docker": docker}
-
-
-@router.put("/api/setup/wizard-step")
-async def set_wizard_step(request: Request, _=Depends(require_login)):
-    """Set wizard step."""
-    from core.settings_manager import settings
-    data = await request.json()
-    step = data.get('step', 'complete')
-    settings.set('SETUP_WIZARD_STEP', step, persist=True)
-    return {"status": "success", "step": step}
-
-
-# =============================================================================
 # AVATAR ROUTES
 # =============================================================================
 
@@ -715,6 +819,8 @@ async def request_system_restart(request: Request, _=Depends(require_login)):
     callback = get_restart_callback()
     if not callback:
         raise HTTPException(status_code=503, detail="Restart not available")
+    from core import notify as _notify
+    _notify.restarting("asked from Settings")
     callback()
     return {"status": "restarting", "message": "Restart initiated"}
 
@@ -794,6 +900,8 @@ async def do_update(request: Request, _=Depends(require_login)):
             callback()
         except Exception:
             pass
+    from core import notify as _notify
+    _notify.restarting("applying the update")
     asyncio.create_task(_delayed_restart())
 
     return {"status": "scheduled", "message": message}
@@ -1053,13 +1161,15 @@ async def dashboard_component_status(_=Depends(require_login)):
 
     def _wakeword_status() -> str:
         try:
-            if not getattr(config, 'WAKEWORD_ENABLED', False):
+            # WAKE_WORD_ENABLED is the setting; 'WAKEWORD_ENABLED' never
+            # existed, so this always said idle.
+            if not getattr(config, 'WAKE_WORD_ENABLED', False):
                 return 'idle'
             detector = getattr(system, 'wake_detector', None)
             if detector is None:
                 return 'error'
             if 'null' in type(detector).__name__.lower():
-                return 'idle'
+                return 'error'      # it is ON and fell back to the null detector: she is deaf
             return 'ok'
         except Exception:
             return 'warn'
@@ -1107,17 +1217,26 @@ async def create_api_token(request: Request, _=Depends(require_login)):
     name = (data.get('name') or "").strip()
     if not name:
         raise HTTPException(status_code=400, detail="Token name required")
+    # Optional: the persona this token speaks as at the MCP door (its voice
+    # and its memory scope). A name that is no persona is refused, not dropped:
+    # a token silently made plain would look bound and do nothing.
+    persona = str(data.get('persona') or "").strip() or None
+    if persona:
+        from core.personas import persona_manager
+        if not persona_manager.exists(persona):
+            raise HTTPException(status_code=400, detail=f"There is no persona named '{persona}'")
     try:
-        entry = api_tokens.create(name)
+        entry = api_tokens.create(name, persona=persona)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("save the new token", e)
     # Return the full token + metadata. Frontend MUST show-once.
     return {
         "id": entry["id"],
         "name": entry["name"],
         "token": entry["token"],            # <-- one-time reveal
+        "persona": entry.get("persona"),
         "created_at": entry["created_at"],
         "last_used_at": entry["last_used_at"],
     }
@@ -1141,9 +1260,8 @@ async def change_password(request: Request, _=Depends(require_login)):
     enough to rotate it. Same 5-per-minute limiter as the auth pages so a
     hijacked tab can't brute-force the current one. Every OTHER session is
     logged out (require_login compares the cookie's salt stamp to the live
-    hash); this tab re-stamps and stays in. NOTE for legacy scripts: the
-    X-API-Key header IS the bcrypt hash, so it rotates too — bearer tokens
-    (API Keys, right below this card) are unaffected. 2026-09-08."""
+    hash); this tab re-stamps and stays in. Bearer tokens (API Keys, right
+    below this card) are unaffected. 2026-09-08."""
     from core.auth import check_endpoint_rate, get_client_ip
     from core.setup import get_password_hash, verify_password, save_password_hash
     check_endpoint_rate(request, 'password', max_calls=5, window=60)
@@ -1206,19 +1324,29 @@ async def toggle_true_speech(request: Request, _=Depends(require_login), system=
         # source close sends "bye" so the tab shuts down cleanly). Browser mode
         # itself engages via the WS connect (/ws/conversation), not this PUT.
         if system.conversation_mode_enabled and getattr(system, "conversation_source", None) == "browser":
-            mgr.stop()
-        ok = mgr.start_local()
+            logger.info("[CONV] local mode requested — ending the browser session")
+            await asyncio.to_thread(mgr.stop)      # opens/closes audio, joins threads: off the loop
+        ok = await asyncio.to_thread(mgr.start_local)
+        if ok:
+            mgr.remember("local")
         return {
             "status": "ok" if ok else "failed",
             "active": mgr.active,
-            "note": "" if ok else "could not acquire mic — wakeword intact",
+            "note": "" if ok else (getattr(mgr, "refused", "") or
+                                   "Sapphire couldn't open the mic on the computer it runs on. Check that one "
+                                   "is plugged in and picked in Settings › Audio."),
         }
-    mgr.stop()
+    if mgr.active:
+        logger.info(f"[CONV] Off requested over HTTP (source={getattr(system, 'conversation_source', None)})")
+    await asyncio.to_thread(mgr.stop)
+    mgr.remember("off")
     return {"status": "ok", "active": mgr.active}
 
 
 @router.get("/api/runtime/true-speech")
 async def get_true_speech(_=Depends(require_login), system=Depends(get_system)):
-    """Current true speech mode state (system-level, ephemeral) — for UI load-state."""
+    """Current true speech mode state (system-level) — for UI load-state.
+    `last_mode` is the switch's remembered choice: a tab that chose Browser resumes from it."""
     return {"enabled": bool(getattr(system, "conversation_mode_enabled", False)),
-            "source": getattr(system, "conversation_source", None)}
+            "source": getattr(system, "conversation_source", None),
+            "last_mode": getattr(config, "CONVERSATION_LAST_MODE", "off")}

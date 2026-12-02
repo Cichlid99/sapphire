@@ -20,7 +20,17 @@ class HookEvent:
     Handlers can mutate any field. Changes are visible to subsequent handlers.
 
     Hook points (in pipeline order):
-        post_stt:          After voice transcription — mutate `input` to correct STT
+        stt_audio:         An utterance's audio, BEFORE transcription (core/stt/utterance.py).
+                           metadata: `audio` (16 kHz mono float32 numpy), `sample_rate`,
+                           `utterance` (id, also on that lane's post_stt metadata), `lane`
+                           (wake|browser|conversation|call|device; never the MCP
+                           `listen` tool — a private channel, kept out on purpose).
+                           Observational; return
+                           fast and analyze on your own thread so it runs alongside Whisper.
+                           chat_name pre-stamped when the lane knows it. Not ALWAYS_DELIVER:
+                           private chats reach only privacy_aware plugins. 2026-11-07.
+        post_stt:          After voice transcription — mutate `input` to correct STT.
+                           metadata['utterance'] = the stt_audio id (None if nobody listened)
         on_wake:           Wakeword detected — notification only (must return fast)
         pre_chat:          Before LLM — mutate `input`, set `skip_llm`/`response` to bypass
         prompt_inject:     During prompt build — append to `context_parts` (system prompt)
@@ -93,7 +103,8 @@ class HookEvent:
         arguments: Tool arguments for pre_execute (mutable — plugins can modify)
         result: Tool result for post_execute
         tts_text: Text about to be spoken for pre_tts (mutable) / spoken text for post_tts
-        skip_tts: Set True in pre_tts to cancel TTS entirely
+        skip_tts: Set True in pre_tts / tts_stream_start to cancel TTS; in tts_chunk_audio it means
+                  the plugin took this chunk (sent elsewhere: not played here, counted as voiced)
         ephemeral: Set True with skip_llm to show response without persisting to history
         chat_name: THIS turn's effective chat (stamped by the runner via the
                    privacy resolver; fire sites may pre-stamp). None until resolved.
@@ -194,6 +205,7 @@ class HookRunner:
         # {plugin_name: frozenset(surfaces)} — only plugins that declared
         # (or were overridden) appear here; absent = everywhere.
         self._surfaces: Dict[str, frozenset] = {}
+        self._bad_voice_match: set = set()     # (plugin, hook) already logged for an unmatchable trigger
 
     def set_surfaces(self, plugin_name: str, surfaces):
         """Record where a plugin's presence hooks belong (effective list:
@@ -279,7 +291,11 @@ class HookRunner:
         input_lower = input_text.lower().strip()
 
         if match_type == "exact":
-            return input_lower in [t.lower() for t in triggers]
+            # Speech-to-text punctuates ("Stop.", "Be quiet!"): end punctuation
+            # never decides an exact match, on either side.
+            ends = " .,!?;:\"'…"
+            said = input_lower.strip(ends)
+            return said in [t.lower().strip(ends) for t in triggers]
         elif match_type == "starts_with":
             return any(input_lower.startswith(t.lower()) for t in triggers)
         elif match_type == "contains":
@@ -349,7 +365,18 @@ class HookRunner:
                     logger.debug(f"[HOOKS] '{hook_name}' withheld from {plugin_name} "
                                  f"(surface '{surface}' not in {sorted(allowed)})")
                     continue
-            if not self._check_voice_match(voice_match, event.input):
+            # One plugin's bad trigger (a regex that does not compile, a
+            # trigger that is not text) used to raise here, outside the
+            # handler's own guard below, and take every chat turn with it.
+            try:
+                if not self._check_voice_match(voice_match, event.input):
+                    continue
+            except Exception as e:
+                key = (plugin_name, hook_name)
+                if key not in self._bad_voice_match:
+                    self._bad_voice_match.add(key)
+                    logger.error(f"[HOOKS] {plugin_name}: voice trigger for '{hook_name}' can't be "
+                                 f"matched ({e}) - this handler is skipped until the plugin is fixed")
                 continue
 
             # For ghost_inject: stamp the label, clear any previous handler's

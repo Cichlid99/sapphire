@@ -12,6 +12,7 @@ import { deferWhileEditing, snapScroll } from '../../shared/dom-guard.js';
 import { setupModalClose } from '../../shared/modal.js';
 import * as ui from '../../ui.js';
 import { PALACE_TABS, refreshPalaceTabs, SCOPE_ENDPOINT, palaceGet, palaceSend, describeScopeForDelete, transferButtons, bindTransfer, rememberMindScope, recallMindScope } from './common.js';
+import { providerOptions, refreshModelControls } from '../../shared/llm-picker.js';
 
 const SCOPE_KEY = 'memory_scope';
 const MAX_CHARS = 2000;
@@ -139,11 +140,12 @@ async function renderSheet() {
 
 // ─── Resident rows — who tends this scope (2026-07-19) ──────────────────────
 // Lives INSIDE the Dashboard card (replacing the old Librarian status line;
-// the Admin button stays). Row 1: prompt + provider/model, chat-sidebar
+// the Settings button stays). Row 1: prompt + provider/model, chat-sidebar
 // style. Row 2: one labeled slide toggle per librarian pass — per-scope
-// nightly opt-ins, DEFAULT OFF, gated on top by the global Admin toggles.
+// nightly opt-ins, DEFAULT OFF, gated on top by the global toggles on Settings → Librarian.
 // Blank prompt/provider = the classic fallbacks (librarian chat persona /
-// auto provider / global librarian model).
+// auto provider). Provider + model are ONE value here (shared/llm-picker.js
+// renders them; the store keeps the pair coherent — no model rides auto).
 
 const RESIDENT_PASSES = [
     { key: 'dates', label: 'Dates', title: 'Resolve date mentions into calendar dates' },
@@ -157,13 +159,13 @@ async function renderResident(el) {
     const row = el.querySelector('#pal-resident');
     const passRow = el.querySelector('#pal-res-passes');
     if (!row || !passRow) return;
-    let res = {}, prompts = [], providers = [], metadata = {};
+    let res = {}, prompts = [], llm = { providers: [], metadata: {} };
     try {
         const [{ getPrompts }, { fetchLLMProviders }] = await Promise.all([
             import('../../shared/init-data.js'),
             import('../../shared/continuity-api.js'),
         ]);
-        const [r, p, llm] = await Promise.all([
+        const [r, p, l] = await Promise.all([
             palaceGet(`resident?scope=${encodeURIComponent(scope)}`),
             getPrompts().catch(() => null),
             fetchLLMProviders().catch(() => ({})),
@@ -172,8 +174,7 @@ async function renderResident(el) {
         prompts = ((p && p.list) || [])
             .map(x => typeof x === 'string' ? x : (x.name || ''))
             .filter(Boolean);
-        providers = (llm.providers || []).filter(x => x.enabled);
-        metadata = llm.metadata || {};
+        llm = { providers: l.providers || [], metadata: l.metadata || {} };
     } catch {
         row.querySelector('.palace-lib-status').textContent = 'unavailable';
         return;
@@ -196,52 +197,33 @@ async function renderResident(el) {
             <option value="">prompt: default</option>
             ${promptOpts.map(p => `<option value="${escAttr(p)}" ${p === res.prompt ? 'selected' : ''}>${escHtml(p)}</option>`).join('')}
         </select>
-        <select id="pal-res-provider" class="palace-select" title="Provider for this scope's librarian passes">
-            <option value="">provider: auto</option>
-            ${providers.map(pr => `<option value="${escAttr(pr.key)}" ${pr.key === res.provider ? 'selected' : ''}>${escHtml(pr.name || pr.key)}</option>`).join('')}
+        <select id="pal-res-provider" class="palace-select" title="Provider for this scope's librarian passes. Auto = the app's fallback order picks, and no model can be pinned.">
+            ${providerOptions(llm, res.provider || 'auto', { includeNone: false, autoLabel: 'provider: auto' })}
         </select>
-        <select id="pal-res-model" class="palace-select" title="Model for this scope's librarian passes"></select>`;
+        <select id="pal-res-model" class="palace-select" title="Model for this scope's librarian passes" style="display:none"></select>
+        <input id="pal-res-model-custom" class="palace-select" type="text" placeholder="model (blank = provider default)" title="Model for this scope's librarian passes — blank = the provider's own default" style="display:none">`;
 
+    // THE picker (shared/llm-picker.js): the same list and model rule as the
+    // chat sidebar — hidden on auto, a list for core providers, a free-text
+    // box for custom ones. The row stores '' for auto; the picker says 'auto'.
     const provSel = row.querySelector('#pal-res-provider');
     const modelSel = row.querySelector('#pal-res-model');
-    const updateModels = () => {
-        // Chat-sidebar pattern: core providers list model_options; custom
-        // providers have the model baked in; no provider = global default.
-        const key = provSel.value;
-        const pConfig = providers.find(x => x.key === key);
-        const opts = (metadata[key] || {}).model_options || {};
-        if (!key) {
-            modelSel.innerHTML = `<option value="">model: global default</option>`;
-            modelSel.disabled = true;
-            return;
-        }
-        if (pConfig && pConfig.is_core === false) {
-            modelSel.innerHTML = `<option value="">${escHtml(pConfig.model || '(provider model)')}</option>`;
-            modelSel.disabled = true;
-            return;
-        }
-        modelSel.disabled = false;
-        modelSel.innerHTML = `<option value="">provider default</option>`
-            + Object.entries(opts).map(([k, v]) =>
-                `<option value="${escAttr(k)}" ${k === res.model ? 'selected' : ''}>${escHtml(v)}</option>`).join('');
-        if (res.model && !opts[res.model]) {
-            modelSel.innerHTML += `<option value="${escAttr(res.model)}" selected>${escHtml(res.model)}</option>`;
-        }
-    };
-    updateModels();
+    const customInput = row.querySelector('#pal-res-model-custom');
+    const els = { select: modelSel, group: modelSel, custom: customInput, customGroup: customInput };
+    refreshModelControls(llm, els, provSel.value, res.model || '');
 
     row.querySelector('#pal-res-prompt').addEventListener('change',
         (e) => save({ prompt: e.target.value }));
     provSel.addEventListener('change', () => {
-        res.model = '';
-        updateModels();
-        save({ provider: provSel.value, model: '' });
+        refreshModelControls(llm, els, provSel.value, '');
+        save({ provider: provSel.value === 'auto' ? '' : provSel.value, model: '' });
     });
     modelSel.addEventListener('change', () => save({ model: modelSel.value }));
+    customInput.addEventListener('change', () => save({ model: customInput.value.trim() }));
 
     const passes = res.passes || {};
     passRow.innerHTML = `
-        <span class="palace-lib-title" title="Nightly librarian passes THIS scope opts into. Default off — the global Admin toggles gate these on top. Manual ▶ Run in Admin always works.">\u{1F9F9} Librarian</span>
+        <span class="palace-lib-title" title="Nightly librarian passes THIS scope opts into. Default off — the global toggles on Settings → Librarian gate these on top. Manual ▶ Run there always works.">\u{1F9F9} Librarian</span>
         ${RESIDENT_PASSES.map(p => `
             <span style="display:inline-flex;align-items:center;gap:6px" title="${escAttr(p.title)} — nightly opt-in for this scope">
                 <span class="ui-meta-text">${p.label}</span>
@@ -417,19 +399,22 @@ function fmtEventDate(d) {
 
 function upcomingCard(dash) {
     const items = dash?.upcoming || [];
-    const rows = items.map(u => `
+    const past = dash?.just_happened || [];
+    const line = u => `
         <div class="palace-ledger-row" title="${escAttr(`[${u.id}] ${u.preview}`)}">
             <span class="palace-ledger-ts">${u.recurring ? '↻ ' : ''}${escHtml(fmtEventDate(u.date))}</span>
             <span class="palace-ledger-sum">${escHtml(u.preview)}</span>
-        </div>`).join('');
+        </div>`;
+    const rows = items.map(line).join('');
     return `
         <div class="mind-mem-card palace-ledger">
             <div class="palace-self-card-head">
                 <span class="palace-self-title">\u{1F5D3} Upcoming Events</span>
                 <span class="palace-self-hint">${items.length ? `next ${items.length}` : ''}</span>
             </div>
-            <div class="palace-self-hint">Dates her memories point to — stamped the moment a memory is saved.</div>
-            ${rows || '<div class="mind-empty">Nothing on the calendar — mention a date in chat and it lands here.</div>'}
+            <div class="palace-self-hint">Plans she set with <code>when</code> on a memory, dates the librarian confirmed, and the sure ones from her own words (tomorrow, in 2 weeks, a full date ahead).</div>
+            ${rows || '<div class="mind-empty">Nothing planned — a memory saved with a <code>when</code> lands here.</div>'}
+            ${past.length ? `<div class="palace-self-hint" style="margin-top:8px">Just happened</div>${past.map(line).join('')}` : ''}
         </div>`;
 }
 
@@ -451,6 +436,7 @@ function ledgerLine(r) {
         <span class="palace-ledger-sum">${escHtml(r.summary)}</span>
         ${r.children ? `<button class="mind-btn-sm palace-ledger-kids" data-id="${r.id}" data-n="${r.children}">▸ ${r.children}</button>` : ''}
         ${r.actor !== 'ai' ? `<button class="mind-btn-sm palace-ledger-why" data-id="${r.id}" data-reason="${escAttr((r.detail || {}).reason || '')}" title="Add or edit the why — it lands next to this change in her ledger">✏</button>` : ''}
+        ${(r.actor === 'librarian' && r.action === 'pass') || r.action === 'unstamp' ? `<button class="mind-btn-sm palace-ledger-revert" data-id="${r.id}" title="Undo everything this run did — retirements come back, merges and splits unwind, ratings, dates, links and stripped date stamps go back to what they were">↶</button>` : ''}
     </div>`;
 }
 
@@ -503,6 +489,16 @@ async function renderLedger(el) {
             } catch (e) { ui.showToast(`Reason save failed: ${e.message}`, 'error'); }
         });
     });
+    box.querySelectorAll('.palace-ledger-revert').forEach(btn => {
+        btn.addEventListener('click', async () => {
+            if (!confirm('Undo everything this run did?\n\nRetired memories come back, merges and splits unwind, ratings, dates, links and stripped date stamps go back to what they were. The run stays in the ledger with a "reverted" line.')) return;
+            try {
+                const r = await palaceSend('maintenance', 'POST', { action: 'revert_run', scope, run_id: Number(btn.dataset.id) });
+                ui.showToast(`Reverted: ${r.restored} restored · ${r.retired} retired · ${r.ratings} ratings · ${r.dates} dates · ${r.links} links put back`, 'success');
+                renderLedger(el);
+            } catch (e) { ui.showToast(e.message, 'error'); }
+        });
+    });
     box.querySelectorAll('.palace-ledger-kids').forEach(btn => {
         btn.addEventListener('click', async () => {
             const row = btn.closest('.palace-ledger-row');
@@ -538,8 +534,8 @@ function dashboardCard(d) {
                 <span class="palace-self-hint">computed live — she reads, nothing writes</span>
             </div>
             <div class="palace-dash-grid">
-                ${stat(d.events, `memories <span class="palace-dash-sub">+${d.events_7d} wk · +${d.events_30d} mo</span>`)}
-                ${stat(d.per_day_30d, 'per day (30d)')}
+                ${stat(d.events, `memories <span class="palace-dash-sub">+${d.events_7d} wk · +${d.events_30d} mo${d.keyed ? ` · ${d.keyed} keyed` : ''}${d.retired ? ` · ${d.retired} retired` : ''}</span>`)}
+                ${stat(d.per_day_30d ?? '—', 'per day (30d)')}
                 ${stat(d.entities, 'entities')}
                 ${stat(d.knowledge, 'knowledge')}
                 ${stat(d.edges, 'connections')}
@@ -550,7 +546,7 @@ function dashboardCard(d) {
             <div class="palace-librarian-row" id="pal-resident">
                 <span class="palace-lib-title">\u{1FAAA} Resident</span>
                 <span class="palace-lib-status">loading…</span>
-                <button class="mind-btn-sm" id="pal-lib-admin" title="Run passes, migration, and rescue tools — the operator console">\u{1F6E0}️ Admin</button>
+                <button class="mind-btn-sm" id="pal-lib-admin" title="Settings, pass cards, maintenance and rescue tools">\u2699\uFE0F Settings</button>
             </div>
             <div class="palace-librarian-row" id="pal-res-passes"></div>
             <div class="palace-librarian-row" id="pal-res-ledger"></div>
@@ -568,7 +564,7 @@ async function refreshLibStatus(el, { poll = false } = {}) {
     } catch (e) { box.textContent = 'status unavailable'; return; }
     clearTimeout(_libTimer);
     if (st.enabled === false) {
-        box.textContent = 'disabled (alpha — enable in Settings → Plugins → Mind Palace)';
+        box.textContent = 'off — turn it on under Mind → Settings → Librarian';
         return;
     }
     if (st.running) {
@@ -583,7 +579,7 @@ async function refreshLibStatus(el, { poll = false } = {}) {
         softSheet();
     } else {
         // Resident's summary line — the most recent of the per-pass rows.
-        // Operating the passes lives in Mind → Admin.
+        // Operating the passes lives in Mind → Settings → Librarian.
         const mine = (st.scopes || [])
             .filter(s => s.scope === scope && s.last_pass)
             .sort((a, b) => (b.last_pass || '').localeCompare(a.last_pass || ''))[0];
@@ -596,7 +592,8 @@ async function refreshLibStatus(el, { poll = false } = {}) {
 function bindLibrarian(el) {
     el.querySelector('#pal-lib-admin')?.addEventListener('click', async () => {
         const { switchView } = await import('../../core/router.js');
-        window._mindScope = scope;   // Admin opens on the scope being viewed
+        window._mindScope = scope;   // Settings opens on the scope being viewed
+        location.hash = 'admin/librarian';
         switchView('admin');
     });
     refreshLibStatus(el);

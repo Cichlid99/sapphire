@@ -97,6 +97,22 @@ def _datetime_contribution() -> Optional[str]:
             return None
 
 
+def _idle_contribution(chat_name) -> Optional[str]:
+    """'Quiet here: 2 h 10 min since the last message.' or None."""
+    try:
+        floor = float(getattr(config, 'IDLE_NOTICE_MINUTES', 60) or 0)
+        if floor <= 0 or not chat_name:
+            return None
+        from core import idle
+        mins = idle.minutes(chat_name)
+        if mins is None or mins < floor:
+            return None
+        return f"Quiet here: {idle.words(mins)} since the last message in this chat."
+    except Exception as e:
+        logger.debug(f"[GHOST] idle line skipped: {e}")
+        return None
+
+
 def _spice_contribution() -> Optional[str]:
     """Build the active-spice line. None when no spice is set."""
     try:
@@ -114,6 +130,7 @@ def build_ghost_message(
     system,
     chat_settings: dict,
     user_input: str = "",
+    chat_name: Optional[str] = None,
 ) -> Optional[str]:
     """Build the ghost-message envelope for one LLM call.
 
@@ -125,6 +142,7 @@ def build_ghost_message(
     Args:
         system: VoiceChatSystem instance (for plugin hook metadata)
         chat_settings: current chat's settings dict (spice_enabled, inject_datetime)
+        chat_name: the chat this call is for (the idle line reads its clock)
         user_input: current user input — passed to the hook so plugins can
                     react to context, NOT for content fingerprinting (see
                     anti-pattern note in module docstring; store review
@@ -137,6 +155,13 @@ def build_ghost_message(
         dt_line = _datetime_contribution()
         if dt_line:
             contributions.append(("(core)", dt_line))
+
+    # Built-in: how long the chat was quiet before this message, once that is
+    # at least IDLE_NOTICE_MINUTES (0 = never). Per turn, after the history:
+    # it never touches the cached prefix.
+    idle_line = _idle_contribution(chat_name)
+    if idle_line:
+        contributions.append(("(core)", idle_line))
 
     # Built-in: spice — unless SPICE_DELIVERY routes it into the system prompt
     # instead (unattributed there; here it's labeled app context, which some
@@ -163,6 +188,10 @@ def build_ghost_message(
             metadata={"system": system},
             surface=_surface_for(chat_settings),   # F1: derived from mode when unstamped
         )
+        if chat_name:
+            # The chat this call is FOR (a task's target, a seat's chat), not
+            # the active one: privacy and per-chat plugin state resolve here.
+            ghost_event.chat_name = chat_name
         try:
             hook_runner.fire("ghost_inject", ghost_event)
         except Exception as e:
@@ -225,3 +254,58 @@ def is_ghost_message(content: str) -> bool:
     if not content or not isinstance(content, str):
         return False
     return content.startswith(_ENVELOPE_HEADER[:32])
+
+
+# --- the last ghost each chat actually sent (sidebar "Last ghost message") ---
+# In memory only, never on disk. Written at the real send sites (chat lane,
+# task lane), never by the prompt preview (that is a prediction). A private
+# chat is never kept; the route re-checks privacy at read time, so a chat
+# vaulted after its turn shows nothing. Vault lock wipes it all.
+import threading as _threading
+import time as _time
+
+_last_lock = _threading.Lock()
+_last: dict = {}            # chat -> (epoch, envelope text, '' = no ghost that turn)
+
+
+def _is_private(chat) -> bool:
+    """Fail closed: unknown chat or a resolver error counts as private."""
+    try:
+        resolver = hook_runner._privacy_resolver
+        if resolver is None:
+            return False
+        return bool(resolver(chat)[1])
+    except Exception:
+        return True
+
+
+def remember(chat, text) -> None:
+    if not chat:
+        return
+    private = _is_private(chat)
+    with _last_lock:
+        if private:
+            _last.pop(chat, None)
+        else:
+            _last[chat] = (_time.time(), text or "")
+
+
+def last(chat):
+    """(epoch, text) of this chat's last sent ghost, or None."""
+    if not chat or _is_private(chat):
+        return None
+    with _last_lock:
+        return _last.get(chat)
+
+
+def forget(chat, new_name=None) -> None:
+    """A chat cleared or deleted (it goes), or renamed (it moves)."""
+    with _last_lock:
+        v = _last.pop(chat, None)
+        if new_name and v:
+            _last[new_name] = v
+
+
+def forget_all() -> None:
+    with _last_lock:
+        _last.clear()

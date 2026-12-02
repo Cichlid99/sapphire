@@ -1,4 +1,5 @@
 # core/routes/tts.py - TTS, transcription, and upload routes
+import re
 import asyncio
 import io
 import os
@@ -12,6 +13,7 @@ from fastapi.responses import StreamingResponse
 import config
 from core.auth import require_login, check_endpoint_rate
 from core.api_fastapi import get_system
+from core.stt.providers.base import STTFailed
 from core.stt.utils import can_transcribe
 from core.tts.utils import validate_voice as _validate_tts_voice, default_voice as _tts_default_voice
 
@@ -107,11 +109,21 @@ async def handle_tts_speak(request: Request, _=Depends(require_login), system=De
         _voice = data.get('voice') or None
         if _voice:
             _voice = _validate_tts_voice(_voice)
-        audio_data = await asyncio.to_thread(
-            system.tts.generate_audio_data, text,
-            voice=_voice, speed=data.get('speed'), pitch=data.get('pitch'))
+        # The hooked door (render = gate + cleanup + pre_tts + synth), the one
+        # satellites use, so a plugin's skip_tts and Settings > Voice > Play
+        # speech here reach the browser's whole-blob playback too. A quiet
+        # reason is 204 (nothing to play, on purpose); the rest stay 503.
+        # Before 2026-10-17 this called the raw primitive and no hook ever
+        # saw the browser's speech.
+        from core.tts.tts_client import QUIET_REASONS
+        audio_data, kind = await asyncio.to_thread(
+            system.tts.render, text,
+            voice=_voice, speed=data.get('speed'), pitch=data.get('pitch'), plays_here=True)
         if not audio_data:
-            raise HTTPException(status_code=503, detail="TTS generation failed")
+            if kind in QUIET_REASONS:
+                from fastapi import Response
+                return Response(status_code=204)
+            raise HTTPException(status_code=503, detail=kind or "TTS generation failed")
 
         # Optional re-encoding for downstream consumers that can't decode the
         # provider's native format. Added 2026-05-21 — Unity / FMOD can't
@@ -133,15 +145,15 @@ async def handle_tts_speak(request: Request, _=Depends(require_login), system=De
                 if proc.returncode != 0:
                     err = (proc.stderr or b'').decode(errors='replace')[:300]
                     logger.error(f"ffmpeg transcode to {out_format} failed: {err}")
-                    raise HTTPException(status_code=503, detail=f"ffmpeg transcode failed: {err}")
+                    raise HTTPException(status_code=503, detail=f"Sapphire couldn't convert the voice audio for this device ({err[:120]}).")
                 audio_data = proc.stdout
             except subprocess.TimeoutExpired:
-                raise HTTPException(status_code=504, detail="ffmpeg transcode timeout")
+                raise HTTPException(status_code=504, detail="Converting the voice audio took too long. Try again.")
             except FileNotFoundError:
-                raise HTTPException(status_code=503, detail="ffmpeg not available on server")
+                raise HTTPException(status_code=503, detail="This needs ffmpeg, which isn't installed on the computer Sapphire runs on. Install ffmpeg, then restart Sapphire.")
         else:
-            content_type = getattr(system.tts, 'audio_content_type', 'audio/ogg')
-            ext = 'mp3' if 'mpeg' in content_type else 'ogg'
+            content_type = kind or getattr(system.tts, 'audio_content_type', 'audio/ogg')
+            ext = 'mp3' if 'mpeg' in content_type else 'wav' if 'wav' in content_type else 'ogg'
 
         return StreamingResponse(
             io.BytesIO(audio_data),
@@ -152,7 +164,6 @@ async def handle_tts_speak(request: Request, _=Depends(require_login), system=De
         raise HTTPException(status_code=400, detail="Invalid output_mode")
 
 
-@router.post("/api/tts/stream")
 def _gate_settings_for(system, chat):
     """Settings the TTS privacy gate should judge: the named chat's when the
     caller says which chat produced the text, else None (= the effective
@@ -167,6 +178,7 @@ def _gate_settings_for(system, chat):
         return {'private_chat': True}
 
 
+@router.post("/api/tts/stream")
 async def handle_tts_stream(request: Request, _=Depends(require_login), system=Depends(get_system)):
     """Streaming TTS for known text (Replay button, future re-synth flows).
 
@@ -174,22 +186,21 @@ async def handle_tts_stream(request: Request, _=Depends(require_login), system=D
     in the same format chat_streaming emits (tts_stream_start / tts_chunk /
     tts_stream_end). Frontend's existing event-bus subscribers play them.
 
-    Returns 503 when streaming is disabled OR provider lacks support — the
-    client should fall back to /api/tts (whole-blob) on either case.
+    With Settings > TTS "Stream speech" off, or an engine with no streaming
+    door, the same pump makes the text whole and then sends it: the events
+    and the plugin hooks are the same either way. 503 only with TTS off or
+    no engine (the client falls back to /api/tts).
     """
     import json
     check_endpoint_rate(request, 'tts', max_calls=30, window=60)
-
-    if not getattr(config, 'TTS_STREAMING_ENABLED', False):
-        raise HTTPException(status_code=503, detail="Streaming TTS disabled in settings")
 
     if not config.TTS_ENABLED:
         raise HTTPException(status_code=503, detail="TTS disabled")
 
     tts = getattr(system, 'tts', None)
     provider = getattr(tts, '_provider', None) if tts else None
-    if not provider or not getattr(provider, 'supports_streaming', False):
-        raise HTTPException(status_code=503, detail="Provider doesn't support streaming")
+    if not provider:
+        raise HTTPException(status_code=503, detail="No TTS engine")
 
     data = await request.json()
     text = (data.get('text') or '').strip()
@@ -200,13 +211,21 @@ async def handle_tts_stream(request: Request, _=Depends(require_login), system=D
     voice = (data.get('voice') or '').strip() or None
     if voice:
         voice = _validate_tts_voice(voice)
+
+    def _num(key, lo, hi):          # a seat's own speed/pitch (a chat room's voices); None = the live client's
+        try:
+            return min(hi, max(lo, float(data.get(key))))
+        except (TypeError, ValueError):
+            return None
+    speed, pitch = _num('speed', 0.5, 2.5), _num('pitch', 0.5, 1.5)
     # The producing chat, when the caller names one (a room's bound session)
     # — the pump's privacy gate judges it instead of the active chat (H3).
     gate_settings = _gate_settings_for(system, data.get('chat'))
 
     def generate():
         from core.tts.stream_pump import StreamingTTSPump
-        pump = StreamingTTSPump(system=system, voice_override=voice, chat_settings=gate_settings)
+        pump = StreamingTTSPump(system=system, voice_override=voice, speed_override=speed, pitch_override=pitch,
+                                chat_settings=gate_settings)
         try:
             # Whole text in one push — chunker splits at sentence boundaries.
             # The final sentence (no trailing uppercase) emerges from flush.
@@ -217,6 +236,11 @@ async def handle_tts_stream(request: Request, _=Depends(require_login), system=D
         except Exception as e:
             logger.error(f"[TTS-STREAM] generate failed: {e!r}", exc_info=True)
             yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        finally:
+            # The page went away mid-stream (GeneratorExit is no Exception): the
+            # engine stops and tts_stream_end(interrupted) reaches the avatars.
+            # A pump that finished is closed already: a no-op.
+            pump.cancel()
 
     return StreamingResponse(
         generate(),
@@ -306,7 +330,25 @@ async def tts_stop(request: Request, _=Depends(require_login), system=Depends(ge
         _body = {}
     _sid = _body.get("stream_id") if isinstance(_body, dict) else None
     _sid = str(_sid) if _sid else None
-    system.tts.stop()
+    # `chat_wide`: the person pressed stop meaning this chat's voice (the mic
+    # button, Stop). Without it - a tab switching chats, a Replay starting, a
+    # playback ending - only what this tab names and the speakers stop: an
+    # idle tab's housekeeping muted every pump on the active chat, a
+    # satellite mid-reply included, and cancelled conversation mode (hunt 21).
+    _wide = bool(_body.get("chat_wide")) if isinstance(_body, dict) else False
+    # `speakers: false`: a tab's housekeeping (switching chats, closing). It
+    # stops what that tab plays; the computer's speakers keep talking. They
+    # used to be cut on every call, so opening another chat silenced her.
+    _speakers = _body.get("speakers", True) is not False if isinstance(_body, dict) else True
+    if _speakers:
+        system.tts.stop()
+        # A persona speaking through the MCP door plays on this machine too, on
+        # its own stream: the same button ends it.
+        try:
+            from core.audio import playback
+            playback.stop()
+        except Exception:
+            pass
     # Phase I isolation: this button belongs to the WEB UI — everything it stops
     # must be scoped to the operator's surface. Unscoped, it muted ALL streams,
     # cancelled ALL generation, and flushed the singleton driver's sink — which
@@ -332,6 +374,8 @@ async def tts_stop(request: Request, _=Depends(require_login), system=Depends(ge
             # Precise: the browser named the pump it's hearing. Phone-call
             # chats stay excluded — their pumps never reach a browser.
             system.llm_chat.stop_tts_streams(stream_id=_sid, exclude_chats=_ext)
+        elif not _wide:
+            pass
         elif _active and _active in _ext:
             logger.info(f"[TTS-STOP] '{_active}' belongs to a live phone call — web stop leaves it alone")
         else:
@@ -340,10 +384,25 @@ async def tts_stop(request: Request, _=Depends(require_login), system=Depends(ge
             system.llm_chat.stop_tts_streams(chat_name=_active, exclude_chats=(None if _active else _ext))
     except Exception:
         pass
+    # Any pump by the id the browser named (a Replay, the FlashHead app page's
+    # Speak, a room seat: not only chat turns), and every plugin that plays her
+    # voice itself: a reply made whole is over at the pump before it's heard,
+    # so tts_stream_end never told a face to stop (2026-11-10).
+    if _sid or (_wide and not (_active and _active in _ext)):     # a live call's voice is the phone's, never the web's to stop
+        from core.tts import stream_pump
+        if _sid:
+            stream_pump.stop_stream(_sid)
+        try:
+            from core.hooks import hook_runner, HookEvent
+            if hook_runner.has_handlers("tts_stop"):
+                hook_runner.fire("tts_stop", HookEvent(config=config, metadata={
+                    "stream_id": _sid, "chat_wide": _wide, "chat": _active, "system": system}))
+        except Exception as e:
+            logger.warning(f"[TTS-STOP] tts_stop hook failed: {e!r}")
     # Conversation mode plays through a separate sink and the LLM may still be
     # streaming — but ONLY when the conversation is the operator's own
     # (local/browser: driver._chat_name None). A phone call's driver is off-limits.
-    if getattr(system, "conversation_mode_enabled", False):
+    if _wide and getattr(system, "conversation_mode_enabled", False):
         mgr = getattr(system, "_conversation_manager", None)
         drv = getattr(mgr, "driver", None)
         if drv is not None and getattr(drv, "_chat_name", None) is None:
@@ -360,14 +419,25 @@ async def tts_stop(request: Request, _=Depends(require_login), system=Depends(ge
     return {"status": "success"}
 
 
+_TTS_TEST_PHRASE = "Testing, one two three."
+
+
+def _bare(reason):
+    """A reason without its status-code lead ("HTTP 500 Synthesis failed: x" -> "Synthesis failed: x")."""
+    return re.sub(r'^HTTP \d{3}\s*', '', str(reason)).strip() or str(reason)
+
+
 @router.post("/api/tts/test")
 async def test_tts(request: Request, _=Depends(require_login), system=Depends(get_system)):
-    """Test current TTS provider availability."""
+    """Test the current TTS provider: reachable, then a real short synthesis
+    through the path chat uses. A health ping alone passed while every
+    sentence failed (user report 2026-10-15)."""
     import time
     prov_name = getattr(config, 'TTS_PROVIDER', 'none')
     provider = getattr(system.tts, 'provider', None)
     if not provider:
-        return {"success": False, "provider": prov_name, "error": "No TTS provider loaded"}
+        return {"success": False, "provider": prov_name,
+                "error": "No voice engine is loaded. Pick one in Settings › TTS."}
     t0 = time.time()
     try:
         # Force fresh validation for explicit test (bypass cache)
@@ -375,12 +445,29 @@ async def test_tts(request: Request, _=Depends(require_login), system=Depends(ge
             provider._validated = None
         available = await asyncio.to_thread(provider.is_available)
     except Exception as e:
-        return {"success": False, "provider": prov_name, "error": str(e)}
+        logger.warning(f"[TTS] test: health check raised: {e!r}")
+        return {"success": False, "provider": prov_name, "error": f"The voice engine isn't answering ({e})."}
     elapsed = round((time.time() - t0) * 1000)
     if not available:
-        error = getattr(provider, '_last_error', None) or "Provider not available"
+        # the health check's own words first (kokoro._health_why); a stale
+        # sentence failure's raw text only when there are none
+        why = getattr(provider, '_health_why', None) or getattr(provider, '_last_error', None)
+        error = (f"The voice engine isn't answering: {why}." if why
+                 else "The voice engine isn't answering. Check it in Settings › TTS.")
         return {"success": False, "provider": prov_name, "error": error, "ms": elapsed}
-    return {"success": True, "provider": prov_name, "ms": elapsed}
+    t1 = time.time()
+    try:
+        audio = await asyncio.to_thread(system.tts.generate_audio_data, _TTS_TEST_PHRASE)
+    except Exception as e:
+        return {"success": False, "provider": prov_name, "ms": elapsed,
+                "error": f"The voice engine answered, but couldn't make speech ({_bare(e)})."}
+    synth_ms = round((time.time() - t1) * 1000)
+    if not audio:
+        reason = getattr(provider, '_last_error', None) or "it sent back no audio"
+        return {"success": False, "provider": prov_name, "ms": elapsed, "synth_ms": synth_ms,
+                "error": f"The voice engine answered, but couldn't make speech ({_bare(reason)})."}
+    return {"success": True, "provider": prov_name, "ms": elapsed, "synth_ms": synth_ms, "bytes": len(audio),
+            "served_by": getattr(provider, 'served_by', None)}     # Kokoro: primary or its fallback, and why
 
 
 @router.get("/api/tts/voices")
@@ -453,6 +540,9 @@ async def handle_transcribe(request: Request, audio: UploadFile = File(...), _=D
             raise HTTPException(status_code=413, detail="Audio file too large (max 25MB)")
         with open(temp_path, 'wb') as f:
             f.write(contents)
+        # stt_audio: plugins read the voice while Whisper reads the words.
+        from core.stt.utterance import heard
+        utterance = await asyncio.to_thread(heard, contents, lane='browser')
         try:
             transcribed_text = await asyncio.wait_for(
                 asyncio.to_thread(system.whisper_client.transcribe_file, temp_path),
@@ -460,12 +550,14 @@ async def handle_transcribe(request: Request, audio: UploadFile = File(...), _=D
             )
         except asyncio.TimeoutError:
             logger.warning("Transcription timed out (90s) — model may be too slow on CPU")
-            raise HTTPException(status_code=504, detail="Transcription timed out — try a smaller model or lower beam size in STT settings")
+            raise HTTPException(status_code=504, detail="Turning speech into text took too long. Try a smaller model or a lower beam size in Settings › STT.")
     except HTTPException:
         raise
+    except STTFailed as e:
+        raise HTTPException(status_code=503, detail=f"Speech-to-text failed, this isn't your mic: {e}")
     except Exception as e:
         logger.error(f"Transcription error: {e}")
-        raise HTTPException(status_code=500, detail="Failed to process audio")
+        raise HTTPException(status_code=500, detail="Sapphire couldn't turn that recording into text. Try again.")
     finally:
         system.web_active_dec()
         try:
@@ -474,7 +566,9 @@ async def handle_transcribe(request: Request, audio: UploadFile = File(...), _=D
         except Exception:
             pass
     if transcribed_text is None:
-        raise HTTPException(status_code=500, detail="Transcription failed — check STT provider logs")
+        # None = nothing usable heard (silence, or the hallucination filter): a how-to, not a crash.
+        # An engine failure raised STTFailed above and never gets here.
+        raise HTTPException(status_code=422, detail="Didn't catch any words. Hold the mic button while you talk, a little closer to the mic.")
 
     # post_stt hook — mirror wakeword pipeline. Plugins that correct /
     # translate / normalize transcription need to see ALL STT input, not
@@ -485,7 +579,7 @@ async def handle_transcribe(request: Request, audio: UploadFile = File(...), _=D
         if hook_runner.has_handlers("post_stt"):
             import config as _cfg
             stt_event = HookEvent(input=transcribed_text, config=_cfg,
-                                  metadata={"system": system})
+                                  metadata={"system": system, "utterance": utterance})
             hook_runner.fire("post_stt", stt_event)
             transcribed_text = stt_event.input
     except Exception as e:

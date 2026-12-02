@@ -2,6 +2,10 @@
 import * as ui from './ui.js';
 import * as api from './api.js';
 import { dispatch, on as busOn, Events } from './core/event-bus.js';
+import { stripThink } from './shared/think.js';
+import { splitParagraphs } from './shared/prose.js';
+import { responseError } from './shared/fetch.js';
+import { micAudio, micWhy } from './shared/mic-words.js';
 
 let audioContext, mediaStream, sourceNode, processorNode;
 let audioChunks = [];
@@ -17,7 +21,7 @@ const TTS_CACHE_MAX = 10;
 let localTtsPlaying = false;
 
 // Recording settings - match what Whisper expects
-const SAMPLE_RATE = 16000;
+export const SAMPLE_RATE = 16000;
 const NUM_CHANNELS = 1;
 
 // Volume state
@@ -29,12 +33,14 @@ export const setVolume = (val) => {
     volume = Math.max(0, Math.min(1, val));
     if (player) player.volume = muted ? 0 : volume;
     if (_ttsStreamPlayer) _ttsStreamPlayer.volume = muted ? 0 : volume;
+    _gain();
 };
 
 export const setMuted = (val) => {
     muted = val;
     if (player) player.volume = muted ? 0 : volume;
     if (_ttsStreamPlayer) _ttsStreamPlayer.volume = muted ? 0 : volume;
+    _gain();
 };
 
 export const getVolume = () => volume;
@@ -58,9 +64,9 @@ export const stopLocalTtsPoll = () => {
     localTtsPlaying = false;
 };
 
-export const stopLocalTts = async (streamId = null) => {
+export const stopLocalTts = async (streamId = null, chatWide = false, speakers = true) => {
     try {
-        await api.stopLocalTts(streamId);
+        await api.stopLocalTts(streamId, chatWide, speakers);
         localTtsPlaying = false;
     } catch {}
     // Re-check server state after a delay to catch races where TTS
@@ -103,12 +109,18 @@ const _stopLegacyPlayer = () => {
     cleanup();
 };
 
-export const stop = (force = false) => {
+// chatWide: the person pressed stop meaning this chat's voice (the mic
+// button, Stop) - the server then mutes this chat's pumps too. Every other
+// caller stops only what this tab plays and the speakers (hunt 21).
+export const stop = (force = false, chatWide = false) => {
     if (isStreaming && !force) return;
     // Name the pump we're hearing BEFORE the queue teardown moves it to
     // _stoppedStreamId — the server mutes exactly that pump, never the next
     // turn that's still thinking. 2026-09-08.
     const sid = _currentStreamId;
+    // the text stream in flight (Replay, a chat room's line) is cut too: its start
+    // could land after Stop, clear the stop guard and play the whole line (2026-11-04)
+    if (_textCtrl) { try { _textCtrl.abort(); } catch {} _textCtrl = null; }
     _stopLegacyPlayer();
     // Tear down the streaming-TTS chunk queue too — Stop must cut both
     // legacy playback (full-blob) and the new per-chunk queue.
@@ -116,7 +128,13 @@ export const stop = (force = false) => {
     isStreaming = false;
     // Always tell server to stop TTS — even if we don't think it's playing yet.
     // Server stop is idempotent and prevents races where TTS starts after our check.
-    stopLocalTts(sid);
+    // force = somebody asked for quiet (Stop, Replay, a barge-in). Without it
+    // this is housekeeping (a chat switch, the page closing): the tab's own
+    // audio stops, the computer's speakers are left alone.
+    stopLocalTts(sid, chatWide, force);
+    // the person meant "quiet": a chat room's reading queue hears it and goes
+    // quiet too, instead of taking the stop as the end of a line (2026-11-04)
+    if (chatWide) dispatch('tts_user_stop', {});
 };
 
 export const isTtsPlaying = () => isStreaming;
@@ -128,20 +146,16 @@ export const playText = async (txt, cacheKey = null, voiceOpts = null) => {
     isStreaming = true;
     ttsCtrl = new AbortController();
 
-    // Remove think blocks (both formats + orphaned)
-    let clean = txt;
-    clean = clean.replace(/<(?:seed:)?think>.*?<\/(?:seed:think|seed:cot_budget_reflect|think)>\s*/gs, '');
-
-    const orphans = [...clean.matchAll(/<\/(?:seed:think|seed:cot_budget_reflect|think)>/g)];
-    if (orphans.length > 0) {
-        const last = orphans[orphans.length - 1];
-        clean = clean.substring(last.index + last[0].length);
-    }
+    // Thinking out (shared/think.js, the twin of core/think.py)
+    let clean = stripThink(txt);
 
     // Filter paragraphs
-    const paras = clean.split(/\n\s*\n/).filter(p => {
+    const paras = splitParagraphs(clean).filter(p => {
         const t = p.trim();
-        return !t.match(/^[🧧🌁🧠💾🧠⚠️]/);
+        // whole emoji, not a class: without /u the class held lone surrogate
+        // halves shared by nearly every emoji, so a reply opening with 😊 or 💙
+        // was filtered out and never spoken (UI scout, 2026-11-12)
+        return !/^(?:🧧|🌁|🧠|💾|⚠️)/u.test(t);
     });
 
     clean = paras.join('\n\n').trim().replace(/^---\s*$/gm, '').trim();
@@ -163,6 +177,12 @@ export const playText = async (txt, cacheKey = null, voiceOpts = null) => {
             ui.updateStatus('Playing cached TTS...');
         } else {
             blob = await api.fetchAudio(clean, ttsCtrl.signal, voiceOpts);
+            if (blob === null) {
+                // 204: not voiced here (a plugin took it, or Settings > Voice >
+                // Play speech here is off). Quiet finish, nothing to cache.
+                if (mine()) { isStreaming = false; ui.hideStatus(); }
+                return;
+            }
             // Cache if key provided
             if (cacheKey !== null) {
                 // LRU eviction
@@ -206,7 +226,7 @@ export const playText = async (txt, cacheKey = null, voiceOpts = null) => {
             isStreaming = false;
             ui.hideStatus();
             cleanup();
-            ui.showToast('Audio playback failed — check TTS provider', 'error');
+            ui.showToast("Sapphire's voice couldn't play. Try Test in Settings › TTS.", 'error');
         };
 
         await player.play();
@@ -232,11 +252,11 @@ export const playText = async (txt, cacheKey = null, voiceOpts = null) => {
             ui.showToast('Browser blocked audio — click anywhere on the page, then try again.', 'warning');
         } else if (msg.includes('not audio')) {
             console.warn('[TTS] whole-blob fallback got non-audio response:', msg);
-            ui.showToast('TTS response was not playable audio — check TTS provider / proxy.', 'error');
+            ui.showToast("Sapphire's voice sent something that isn't audio. Try Test in Settings › TTS; a proxy or browser shield can cause this.", 'error');
         } else if (cls.includes('AbortError')) {
-            ui.showToast('Audio playback failed — check system audio output or browser autoplay permissions.', 'warning');
+            ui.showToast("Sapphire's voice couldn't play. Check your speakers, or click the page and try again.", 'warning');
         } else {
-            ui.showToast(`Audio error: ${msg}`, 'error');
+            ui.showToast(`Sapphire's voice couldn't play${msg ? ` (${msg})` : ''}. Try Test in Settings › TTS.`, 'error');
         }
     }
 };
@@ -248,7 +268,7 @@ export const replayTts = async (idx) => {
     if (!msg) return;
     const content = msg.querySelector('.message-content');
     if (!content) return;
-    const prose = extractProseForTts(content);
+    const prose = ui.extractProseText(content);   // the one extractor (ui-parsing)
     if (!prose) return;
 
     // Try the streaming TTS endpoint first. Falls back to /api/tts whole-blob
@@ -265,24 +285,34 @@ export const replayTts = async (idx) => {
 };
 
 /** Stream a known text via /api/tts/stream → SSE → existing playback queue.
- * Returns true if at least one chunk arrived, false if the endpoint was
- * unavailable (503) so the caller can fall back. Other errors throw. */
+ * Returns true if the server ran the stream (a chunk arrived, or the turn
+ * ended with none: a plugin took the audio, or Play speech here is off),
+ * false if the endpoint was unavailable (503) so the caller can fall back.
+ * A ran-but-silent stream must NOT fall back: the whole-blob path would
+ * fire the TTS hooks a second time for the same text. Other errors throw. */
 // `chat`: the chat that produced the text (a room's bound session). The
 // server's privacy gate judges THAT chat instead of the operator's active
 // one — a private room speaking through a public active chat used to reach
 // a cloud TTS provider (broadsword H3). Omit for the operator's own chat.
-export const playTextStreaming = async (text, voice = null, chat = null) => {
+// `opts`: { speed, pitch } for this text only (a chat-room seat's own), else the live client's.
+let _textCtrl = null;          // playTextStreaming's fetch in flight: stop() aborts it
+
+export const playTextStreaming = async (text, voice = null, chat = null, opts = null) => {
     stop(true);  // clear any current playback before starting new stream
+    const ctrl = _textCtrl = new AbortController();
 
     const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
     let res;
     try {
         res = await fetch('/api/tts/stream', {
+            signal: ctrl.signal,
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-            body: JSON.stringify({ text, ...(voice ? { voice } : {}), ...(chat ? { chat } : {}) }),
+            body: JSON.stringify({ text, ...(voice ? { voice } : {}), ...(chat ? { chat } : {}),
+                                   ...(opts?.speed ? { speed: opts.speed } : {}), ...(opts?.pitch ? { pitch: opts.pitch } : {}) }),
         });
     } catch (e) {
+        if (ctrl.signal.aborted) return true;      // stopped: it ran, nothing to fall back to
         throw new Error(`network: ${e.message}`);
     }
 
@@ -292,9 +322,7 @@ export const playTextStreaming = async (text, voice = null, chat = null) => {
         return false;
     }
     if (!res.ok) {
-        let detail = '';
-        try { detail = (await res.json()).detail || ''; } catch {}
-        throw new Error(`HTTP ${res.status}${detail ? ': ' + detail : ''}`);
+        throw await responseError(res);
     }
     const ct = res.headers.get('content-type') || '';
     if (!ct.startsWith('text/event-stream')) {
@@ -306,6 +334,7 @@ export const playTextStreaming = async (text, voice = null, chat = null) => {
     const decoder = new TextDecoder();
     let buffer = '';
     let sawChunk = false;
+    let sawEnd = false;
     try {
         while (true) {
             const { done, value } = await reader.read();
@@ -328,6 +357,7 @@ export const playTextStreaming = async (text, voice = null, chat = null) => {
                     sawChunk = true;
                 } else if (data.type === 'tts_stream_end') {
                     endTtsStream(data);
+                    sawEnd = true;
                 } else if (data.type === 'notice') {
                     // Dropped-chunks notice from the brain pump. Route
                     // through the same 'chat_notice' bus event that chat-
@@ -345,18 +375,16 @@ export const playTextStreaming = async (text, voice = null, chat = null) => {
                 }
             }
         }
+    } catch (e) {
+        if (ctrl.signal.aborted) return true;      // stopped mid-stream: the same
+        throw e;
     } finally {
         try { await reader.cancel(); } catch {}
+        if (_textCtrl === ctrl) _textCtrl = null;
     }
-    return sawChunk;
+    return sawChunk || sawEnd;
 };
 
-// Extract prose text for TTS (mirrors ui.extractProseText logic)
-const extractProseForTts = (el) => {
-    const clone = el.cloneNode(true);
-    clone.querySelectorAll('details, .tool-block, .message-metadata, pre, code').forEach(e => e.remove());
-    return clone.textContent.trim();
-};
 
 // Clear TTS cache (call on chat switch/history reload)
 export const clearTtsCache = () => {
@@ -366,9 +394,9 @@ export const clearTtsCache = () => {
 // ---------------------------------------------------------------------------
 // Streaming TTS playback (v2.7.0)
 //
-// Brain-side chunker emits per-sentence OGG blobs over SSE; we queue + play
-// them in order via short-lived Audio elements. Each chunk is independently
-// decodable. Pause-between-chunks honors the brain's `pause_after_ms`.
+// Brain-side chunker emits per-sentence OGG blobs over SSE; we queue them and
+// play them in order, gapless on Web Audio (see "Gapless playback" below).
+// Each chunk is independently decodable.
 // ---------------------------------------------------------------------------
 let _ttsStreamGen = 0;       // generation counter — bumped by stop() to invalidate stale chunks
 let _ttsStreamActive = false;
@@ -496,7 +524,7 @@ const _ttsStreamCleanupCurrent = () => {
 // Emits the always-on one-line "black box" summary, and — only when chunks
 // arrived but none actually produced sound — dumps the per-chunk failure
 // detail and shows the user a toast. Idempotent: consumes _ttsStats so a
-// second caller (endTtsStream vs _ttsStreamPlayNext, whichever lands second)
+// second caller (endTtsStream vs _pump, whichever lands second)
 // is a no-op.
 const _ttsStreamMaybeWarnSilent = () => {
     const s = _ttsStats;
@@ -522,37 +550,242 @@ const _ttsStreamMaybeWarnSilent = () => {
     }
 };
 
-let _ttsStreamCurrent = null;  // {audio, url, blob, pause_after_ms, index, text, boundary}
+let _ttsStreamCurrent = null;  // the item an <audio> element is playing: {audio, url, blob, ...}
 
-const _ttsStreamPlayNext = (gen) => {
-    if (gen !== _ttsStreamGen) return;        // stopped + restarted under us
-    if (!_ttsStreamActive) return;
-    if (_ttsStreamQueue.length === 0) {
-        // Queue empty: either we're done (end marker received) or waiting.
-        if (_ttsStreamEnded) {
-            _ttsStreamMaybeWarnSilent();
-            _ttsStreamActive = false;
-            _ttsStreamCleanupCurrent();
-            isStreaming = false;
-        } else {
-            // Slow CPU: queue drained before next chunk arrived. Null the
-            // player so enqueueTtsChunk can detect idle state and restart
-            // playback when new audio arrives. 2026-05-20.
-            _ttsStreamCleanupCurrent();
+// ---------------------------------------------------------------------------
+// Gapless playback (2026-11-10). Each chunk is decoded the moment it arrives
+// (decodeAudioData) and scheduled on one AudioContext exactly where the one
+// before it ends, so a sentence or segment boundary costs no time: starting an
+// <audio> element per chunk lost ~20-300 ms at every one, more on slow
+// machines. The chunker's `pause_after_ms` is scheduled silence between
+// CHUNKS; segments of one chunk run on without it.
+//
+// Where Web Audio can't play a chunk (no gesture on this page yet, a browser
+// that can't decode Ogg/Opus, a context that stops advancing) that chunk and
+// the rest of the page play through the <audio> element player below, the
+// player this replaced, so no browser does worse than before.
+// ---------------------------------------------------------------------------
+const LEAD_S = 0.03;          // headroom for a chunk started from idle
+let _pctx = null, _pgain = null;
+let _webAudioBroken = false;  // a decode or a stall failed: elements for this page
+let _scheduled = [];          // items on the context, in play order
+let _cursor = 0;              // context time the scheduled audio ends
+let _endWall = 0;             // performance.now() when the last audio ended
+let _lastIndex = null;        // chunk index heard last, and the pause it asked for
+let _lastPause = 0;
+let _waitTimer = null;        // an element chunk waiting out its pause
+let _decodeFails = 0;         // decode failures in a row
+let _idleTimer = null;
+
+function _gain() {
+    if (_pgain) _pgain.gain.value = muted ? 0 : volume;
+}
+
+// The voice's context, or null for elements. Made only once the page has had
+// a gesture (sticky activation), so it starts running; suspended when idle
+// and resumed on the next chunk (allowed after a gesture).
+// WebKit (iPhone, iPad, Safari) keeps the element player: its Web Audio
+// obeys the ring/silent switch where <audio> doesn't (a silent voice nothing
+// detects), its Ogg/Opus decoding is new (18.4), and setting the page's
+// audio session to "playback" could fight the mic in conversation mode.
+const _webkitSession = !!navigator.audioSession;
+
+const _playCtx = () => {
+    if (_webAudioBroken || _webkitSession) return null;
+    if (!_pctx) {
+        if (navigator.userActivation && !navigator.userActivation.hasBeenActive) return null;
+        try {
+            _pctx = new AudioContext();
+            _pgain = _pctx.createGain();
+            _pgain.connect(_pctx.destination);
+            _gain();
+        } catch (e) {
+            console.warn('[TTS-STREAM] no AudioContext, using <audio> elements:', e?.message);
+            _webAudioBroken = true;
+            return null;
         }
+    }
+    if (_pctx.state === 'closed') { _webAudioBroken = true; return null; }
+    if (_pctx.state !== 'running') _pctx.resume().catch(() => {});
+    return _pctx;
+};
+// Made inside a gesture so it starts running (pointerdown is one only for a
+// mouse; a touch activates on pointerup/touchend/click), then left to idle:
+// a click mid-silence wakes nothing, the next chunk resumes it.
+for (const ev of ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']) {
+    window.addEventListener(ev, () => {
+        if (_pctx || _webAudioBroken || _webkitSession) return;
+        if (_playCtx()) _armIdle();
+    }, true);
+}
+
+// Suspend the context after 10 s with nothing to play: a running one keeps
+// the output device open (a Bluetooth headset streaming, a USB DAC awake).
+const _armIdle = () => {
+    clearTimeout(_idleTimer);
+    _idleTimer = setTimeout(() => {
+        if (!_busy() && !_ttsStreamActive && _pctx?.state === 'running') _pctx.suspend().catch(() => {});
+    }, 10000);
+};
+
+const _busy = () => _scheduled.length > 0 || !!_ttsStreamCurrent;
+
+// A chunk the element player will take: its <audio> is built now so it
+// preloads while earlier audio plays. false = undecodable (counted, skipped).
+const _toElement = (item) => {
+    item.buffer = null;
+    item.useEl = true;
+    try {
+        item.url = URL.createObjectURL(item.blob);
+        item.audio = new Audio(item.url);
+        item.audio.preload = 'auto';
+        // No explicit .load(): Chromium (incl. Brave) can read it as a load
+        // restart and reject the later play() with AbortError. 2026-05-26.
+        if (_ttsStats && !item.counted) _ttsStats.decoded++;
+        item.counted = true;
+        return true;
+    } catch (e) {
+        if (item.url) { try { URL.revokeObjectURL(item.url); } catch {} }
+        item.dead = true;
+        if (_ttsStats) {
+            _ttsStats.failed++;
+            _ttsStats.fails.push({ idx: item.index, outcome: 'decode-error', detail: e?.message });
+        }
+        return false;
+    }
+};
+
+const _release = (item) => {
+    clearTimeout(item.watch);
+    if (item.src) { try { item.src.disconnect(); } catch {} }
+    item.src = null;
+    item.buffer = null;
+};
+
+const _finish = () => {
+    _ttsStreamMaybeWarnSilent();
+    _ttsStreamActive = false;
+    _ttsStreamCleanupCurrent();
+    isStreaming = false;
+    _armIdle();
+};
+
+// Play what's ready, in order. Called on every arrival, decode, and end.
+const _pump = (gen) => {
+    if (gen !== _ttsStreamGen || !_ttsStreamActive || _ttsStreamCurrent || _waitTimer) return;
+    while (_ttsStreamQueue.length) {
+        const item = _ttsStreamQueue[0];
+        if (item.dead) { _ttsStreamQueue.shift(); continue; }
+        if (!item.buffer && !item.useEl) return;          // still decoding: order holds
+        const gap = (_lastIndex !== null && item.index !== _lastIndex) ? _lastPause : 0;
+        if (item.buffer) {
+            const ctx = _playCtx();
+            if (ctx) {
+                _ttsStreamQueue.shift();
+                _schedule(item, ctx, gap);
+                continue;
+            }
+            if (!_toElement(item)) continue;              // context gone: element
+        }
+        if (_scheduled.length) return;                    // after the scheduled audio
+        const wait = gap - (performance.now() - _endWall);
+        if (wait > 1) {
+            _waitTimer = setTimeout(() => { _waitTimer = null; _pump(gen); }, wait);
+            return;
+        }
+        _ttsStreamQueue.shift();
+        _lastIndex = item.index;
+        _lastPause = item.pause_after_ms;
+        _elPlay(item, gen);
         return;
     }
-    const item = _ttsStreamQueue.shift();
+    if (!_busy() && _ttsStreamEnded) _finish();
+};
+
+const _schedule = (item, ctx, gapMs) => {
+    const now = ctx.currentTime;
+    const start = _scheduled.length
+        ? Math.max(_cursor + gapMs / 1000, now)
+        : now + Math.max(LEAD_S, (gapMs - (performance.now() - _endWall)) / 1000);
+    const src = ctx.createBufferSource();
+    src.buffer = item.buffer;
+    src.connect(_pgain);
+    item.src = src;
+    item.startAt = start;
+    item.endAt = start + item.buffer.duration;
+    _cursor = item.endAt;
+    _lastIndex = item.index;
+    _lastPause = item.pause_after_ms;
+    _scheduled.push(item);
+    clearTimeout(_idleTimer);
+    src.onended = () => {
+        const mine = _scheduled.includes(item);
+        _scheduled = _scheduled.filter(x => x !== item);
+        _release(item);
+        if (!mine) return;
+        _recordChunk(item, 'played');
+        _endWall = performance.now();
+        _pump(_ttsStreamGen);
+    };
+    // A context that stops advancing (a lost output device, a suspended tab)
+    // never ends its sources. Past this chunk's end plus 3 s, everything still
+    // scheduled goes back to the queue for the element player, unless the
+    // context is moving and just started late (a sink or Bluetooth headset
+    // slow to wake): then wait for the end again.
+    const watch = (ms) => setTimeout(() => {
+        if (!_scheduled.includes(item)) return;
+        const t = ctx.currentTime;
+        if (ctx.state === 'running' && t > now + 0.05 && t < item.endAt + 1) {
+            item.watch = watch((item.endAt - t) * 1000 + 3000);
+            return;
+        }
+        console.warn(`[TTS-STREAM] audio context stalled (${ctx.state}, t=${ctx.currentTime.toFixed(2)}); ` +
+                     '<audio> elements from here on');
+        _webAudioBroken = true;
+        const stuck = _scheduled;
+        _scheduled = [];
+        for (const x of stuck) {
+            if (x.src) { x.src.onended = null; try { x.src.stop(); } catch {} }
+            _release(x);
+            _toElement(x);
+        }
+        _lastIndex = null;
+        _ttsStreamQueue.unshift(...stuck);
+        _pump(_ttsStreamGen);
+    }, ms);
+    item.watch = watch((item.endAt - now) * 1000 + 3000);
+    src.start(start);
+};
+
+/** Where this tab's voice is right now, for anything that follows it (her
+ * avatar's mouth). Read-only: never touches playback. Streamed chunk ->
+ * {stream_id, index, seg, t}; the whole-blob lane -> {legacy: true, t}; silent -> null. */
+export const speechClock = () => {
+    const item = _ttsStreamCurrent;
+    if (item?.audio && !item.audio.paused && _ttsStreamPlayer === item.audio) {
+        return { stream_id: _currentStreamId, index: item.index, seg: item.seg || 0, t: item.audio.currentTime };
+    }
+    if (_scheduled.length && _pctx) {
+        const t = _pctx.currentTime - (_pctx.outputLatency || 0);   // what the speakers play now
+        const on = _scheduled.find(x => x.startAt <= t && t < x.endAt);
+        if (on) return { stream_id: _currentStreamId, index: on.index, seg: on.seg || 0, t: t - on.startAt };
+    }
+    if (player && !player.paused) return { legacy: true, t: player.currentTime };
+    return null;
+};
+
+// The element player: one <audio> per chunk, the fallback lane.
+const _elDone = (gen) => {
+    if (gen !== _ttsStreamGen) return;        // stopped + restarted under us
     _ttsStreamCleanupCurrent();
+    _endWall = performance.now();
+    _pump(gen);
+};
+
+const _elPlay = (item, gen) => {
     _ttsStreamCurrent = item;
     _ttsStreamPlayer = item.audio;
     _ttsStreamUrl = item.url;
-    if (!_ttsStreamPlayer) {
-        // Defensive — should have been pre-built on enqueue
-        console.warn('[TTS-STREAM] item missing audio element, skipping');
-        _ttsStreamPlayNext(gen);
-        return;
-    }
     _ttsStreamPlayer.volume = muted ? 0 : volume;
     // Real-progress detection: 'timeupdate' fires as currentTime advances
     // during actual playback. The FIRST advance past 0 is the only in-browser
@@ -573,19 +806,14 @@ const _ttsStreamPlayNext = (gen) => {
         // without ever progressing = silent.
         if (item.audio && item.audio.currentTime > 0) _recordChunk(item, 'played');
         else _recordChunk(item, 'silent-ended', _audioDiag(item.audio));
-        const pause = item.pause_after_ms || 0;
-        if (pause > 0) {
-            setTimeout(() => _ttsStreamPlayNext(gen), pause);
-        } else {
-            _ttsStreamPlayNext(gen);
-        }
+        _elDone(gen);
     };
     _ttsStreamPlayer.onerror = () => {
         // error.code 4 = MEDIA_ERR_SRC_NOT_SUPPORTED = codec/decode failure
         // (the OGG/Opus-on-hardened-Brave signature).
         _recordChunk(item, 'media-error', _audioDiag(item.audio));
         // Don't surface to user — keep draining queue
-        _ttsStreamPlayNext(gen);
+        _elDone(gen);
     };
     // Track when play() actually resolves (= in the media stack) so
     // _disposeItem can safely abort it later without rejecting a pending
@@ -607,10 +835,9 @@ const _ttsStreamPlayNext = (gen) => {
         // element never progresses (currentTime stuck at 0) AND never fires
         // ended/error within a generous window, it's the silent class the other
         // tags can't see: duration=0 / no decodable data / decoder refused
-        // without firing error / dead OS sink / tab-muted. That case otherwise
-        // produces a totally silent turn with ZERO log — the worst no-audio
-        // report to debug. Record it with diagnostics and advance so a dead
-        // chunk can't also hang the queue. 2026-05-28.
+        // without firing error / dead OS sink / tab-muted. Record it with
+        // diagnostics and advance so a dead chunk can't also hang the queue.
+        // 2026-05-28.
         const a = item.audio;
         const stallMs = (a && Number.isFinite(a.duration) && a.duration > 0)
             ? a.duration * 1000 + 1500
@@ -624,7 +851,7 @@ const _ttsStreamPlayNext = (gen) => {
                 // Detach handlers so a late ended/error can't double-advance.
                 item.audio.onended = null;
                 item.audio.onerror = null;
-                _ttsStreamPlayNext(gen);
+                _elDone(gen);
             }
         }, stallMs);
     }).catch(err => {
@@ -636,19 +863,13 @@ const _ttsStreamPlayNext = (gen) => {
         else if (err?.name === 'AbortError') tag = 'aborted';
         _recordChunk(item, tag, (err?.name || '') + ' ' + (err?.message || '') +
                      (item.audio ? ' ' + _audioDiag(item.audio) : ''));
-        _ttsStreamPlayNext(gen);
+        _elDone(gen);
     });
 };
 
-/** Called by api.js SSE handler on `tts_chunk` events.
- *
- * The Audio element is built HERE (not when the chunk is popped to play),
- * so the browser starts preloading/decoding while the previous chunk is
- * still playing. By the time we hit play() the OGG is ready — eliminates
- * the per-chunk Audio() startup gap that was stacking with the intentional
- * pause_after_ms to make speech feel laggy on faster machines.
- */
-export const enqueueTtsChunk = ({ audio_b64, content_type, index, boundary, pause_after_ms, text, stream_id }) => {
+/** Called by api.js SSE handler on `tts_chunk` events. Decoding starts at
+ * once, so a chunk is ready to play the instant the one before it ends. */
+export const enqueueTtsChunk = ({ audio_b64, content_type, index, seg, boundary, pause_after_ms, text, stream_id }) => {
     if (!audio_b64) return;
     // Drop stragglers from a stream the user just stopped (left-button "stop TTS").
     // Without this, chunks already in flight replay a beat after stop ("pump refill") —
@@ -666,45 +887,46 @@ export const enqueueTtsChunk = ({ audio_b64, content_type, index, boundary, paus
     }
     if (!_ttsStats) _ttsStats = _newTtsStats();  // defensive: chunk before start
     _ttsStats.received++;
-    // Decode + Audio() build can throw on bad base64 or unsupported codec —
-    // a failed chunk is counted in the black-box and skipped, never queued.
-    let blob, url, audio;
+    let blob;
     try {
         blob = _b64ToBlob(audio_b64, content_type);
-        url = URL.createObjectURL(blob);
-        audio = new Audio(url);
-        audio.preload = 'auto';   // hint browser to start decoding immediately
-        // `new Audio(url)` already starts loading; explicit `.load()` after
-        // construction can be interpreted by Chromium (incl. Brave) as a
-        // load-restart, leaving subsequent .play() in a state that rejects
-        // with "AbortError: interrupted by new load request" in some
-        // environments. Dropped 2026-05-26 user-report scouting party.
     } catch (e) {
         console.warn('[TTS-STREAM] chunk decode failed, skipping', { index, err: e?.message });
-        if (_ttsStats) {
-            _ttsStats.failed++;
-            _ttsStats.fails.push({ idx: index, outcome: 'decode-error', detail: e?.message });
-        }
-        if (url) { try { URL.revokeObjectURL(url); } catch {} }
+        _ttsStats.failed++;
+        _ttsStats.fails.push({ idx: index, outcome: 'decode-error', detail: e?.message });
         return;
     }
-    if (_ttsStats) _ttsStats.decoded++;
-    _ttsStreamQueue.push({
-        audio, url, blob,
-        pause_after_ms: pause_after_ms || 0,
-        index, text, boundary,
-    });
+    const item = { blob, pause_after_ms: pause_after_ms || 0, index, seg: seg || 0, text, boundary };
+    const gen = _ttsStreamGen;
+    const ctx = _playCtx();
+    if (ctx) {
+        blob.arrayBuffer().then(ab => ctx.decodeAudioData(ab)).then(buf => {
+            if (gen !== _ttsStreamGen || item.useEl) return;
+            item.buffer = buf;
+            item.counted = true;
+            _decodeFails = 0;
+            if (_ttsStats) _ttsStats.decoded++;
+            _pump(gen);
+        }).catch(e => {
+            if (gen !== _ttsStreamGen || item.useEl) return;
+            // One bad chunk plays on an element; two in a row = this browser
+            // can't decode them: elements for the rest of the page.
+            if (++_decodeFails >= 2) _webAudioBroken = true;
+            console.warn(`[TTS-STREAM] Web Audio could not decode a chunk (${e?.message}); ` +
+                         (_webAudioBroken ? '<audio> elements from here on' : 'this one plays on <audio>'));
+            _toElement(item);
+            _pump(gen);
+        });
+    } else if (!_toElement(item)) {
+        return;
+    }
+    _ttsStreamQueue.push(item);
     if (!_ttsStreamActive) {
         _ttsStreamActive = true;
         _ttsStreamEnded = false;
         isStreaming = true;
-        _ttsStreamPlayNext(_ttsStreamGen);
-    } else if (!_ttsStreamPlayer) {
-        // Consumer stalled on empty queue (slow CPU / Kokoro couldn't keep
-        // up) — _ttsStreamPlayNext nulled the player when it found nothing
-        // to play. Wake it back up now that new audio has arrived. 2026-05-20.
-        _ttsStreamPlayNext(_ttsStreamGen);
     }
+    _pump(gen);
 };
 
 /** Called by api.js SSE handler on `tts_stream_start`.
@@ -718,7 +940,7 @@ export const startTtsStream = (data = {}) => {
     // "two voices" overlap. 2026-09-08.
     _stopLegacyPlayer();
     if (_currentStreamId && newId && newId !== _currentStreamId &&
-        (_ttsStreamActive || _ttsStreamQueue.length > 0 || _ttsStreamPlayer)) {
+        (_ttsStreamActive || _ttsStreamQueue.length > 0 || _busy())) {
         // A NEW stream is starting while a different one is still active.
         // Preempt: tear down old playback so the new turn doesn't audio-bleed.
         console.log('[TTS-STREAM] new stream', newId, 'preempting', _currentStreamId);
@@ -726,10 +948,16 @@ export const startTtsStream = (data = {}) => {
     }
     _currentStreamId = newId;
     _stoppedStreamId = null;   // fresh stream — clear any prior stop guard
+    // Not preempted (no stream ids) but an element or its pause timer still
+    // live: their callbacks carry the old gen and would never advance the
+    // new stream, leaving it wedged. End them with the old turn.
+    if (_waitTimer) { clearTimeout(_waitTimer); _waitTimer = null; }
+    if (_ttsStreamCurrent) _ttsStreamCleanupCurrent();
     _ttsStreamGen += 1;
     _ttsStreamQueue = [];
     _ttsStreamEnded = false;
     _ttsStreamAnyPlayed = false;
+    _lastIndex = null;         // a new turn's indexes start over
     _ttsStats = _newTtsStats();  // fresh black-box for this turn
     // The pump is live from its first push — that's the mic ⏹'s real
     // lifetime, not the first decoded chunk. On a slow CPU the gap between
@@ -746,19 +974,15 @@ export const endTtsStream = (data = {}) => {
     if (data.stream_id && _currentStreamId && data.stream_id !== _currentStreamId) {
         return;
     }
+    // ...and the end of the stream just stopped: its stats were dropped with it, and a
+    // stop in its first second read as "chunks couldn't play" (2026-11-04)
+    if (data.stream_id && data.stream_id === _stoppedStreamId) return;
     _ttsStreamEnded = true;
-    // Unconditional cleanup of streaming-state flags. The old version only
-    // cleaned up if `_ttsStreamActive` was true, but a stream that emitted
-    // zero successful chunks (e.g. all synth failed, or plugin muted all)
-    // never set _ttsStreamActive, so the "speaking" indicators stayed
-    // dirty until the next stream. Cleanup is idempotent — safe to run
-    // even when the player is still draining. 2026-05-18 herring-table #11.
-    if (_ttsStreamQueue.length === 0 && !_ttsStreamPlayer) {
-        _ttsStreamMaybeWarnSilent();
-        _ttsStreamActive = false;
-        isStreaming = false;
-        _ttsStreamCleanupCurrent();
-    }
+    // Unconditional cleanup of streaming-state flags: a stream that emitted
+    // zero playable chunks never set _ttsStreamActive, and the "speaking"
+    // indicators stayed dirty until the next stream. Idempotent — safe while
+    // the player is still draining. 2026-05-18 herring-table #11.
+    if (_ttsStreamQueue.length === 0 && !_busy()) _finish();
 };
 
 const _ttsStreamStop = () => {
@@ -767,12 +991,21 @@ const _ttsStreamStop = () => {
     // URLs and decoded buffers that should be released immediately.
     for (const item of _ttsStreamQueue) _disposeItem(item);
     _ttsStreamQueue = [];
+    for (const item of _scheduled) {
+        if (item.src) { item.src.onended = null; try { item.src.stop(); } catch {} }
+        _release(item);
+    }
+    _scheduled = [];
+    _lastIndex = null;
+    if (_waitTimer) { clearTimeout(_waitTimer); _waitTimer = null; }
     _ttsStreamEnded = true;
     _ttsStreamActive = false;
     _ttsStreamAnyPlayed = false;
     _stoppedStreamId = _currentStreamId || _stoppedStreamId;  // drop its in-flight stragglers
+    _ttsStats = null;         // a stopped stream is not a silent one: no "couldn't play" toast for it
     _currentStreamId = null;  // herring #5 — no stream is current after stop
     _ttsStreamCleanupCurrent();
+    _armIdle();
 };
 
 // Subscribe to SSE-relayed streaming-TTS events at module load.
@@ -786,7 +1019,7 @@ busOn('tts_stream_end', (data) => endTtsStream(data || {}));
  * @param {number} sampleRate - Sample rate in Hz
  * @returns {Blob} WAV file blob
  */
-function encodeWAV(samples, sampleRate) {
+export function encodeWAV(samples, sampleRate) {
     const buffer = new ArrayBuffer(44 + samples.length * 2);
     const view = new DataView(buffer);
     
@@ -829,7 +1062,7 @@ function encodeWAV(samples, sampleRate) {
  * @param {number} targetSampleRate - Target sample rate
  * @returns {Float32Array} Downsampled buffer
  */
-function downsample(buffer, sourceSampleRate, targetSampleRate) {
+export function downsample(buffer, sourceSampleRate, targetSampleRate) {
     if (sourceSampleRate === targetSampleRate) {
         return buffer;
     }
@@ -852,12 +1085,12 @@ function downsample(buffer, sourceSampleRate, targetSampleRate) {
 const startRec = async () => {
     try {
         mediaStream = await navigator.mediaDevices.getUserMedia({ 
-            audio: {
+            audio: micAudio({
                 channelCount: 1,
                 sampleRate: { ideal: SAMPLE_RATE },
                 echoCancellation: true,
                 noiseSuppression: true
-            } 
+            })
         });
         
         // Create audio context (browser may give us a different sample rate)
@@ -883,10 +1116,7 @@ const startRec = async () => {
         return true;
     } catch (e) {
         console.error('Mic access error:', e);
-        const msg = e.name === 'NotFoundError' || e.message?.includes('not be found')
-            ? 'No microphone found. Check your audio device.'
-            : 'Mic access denied';
-        alert(msg);
+        ui.showToast(await micWhy(e), 'error');
         return false;
     }
 };
@@ -985,8 +1215,8 @@ export const handleRelease = async (btn, triggerSendFn) => {
 
                 if (!text || !text.trim()) {
                     const msg = response.quiet
-                        ? 'No audio received — check browser mic selection'
-                        : 'No speech detected';
+                        ? "Sapphire got silence. Check which mic the browser is using (the icon left of the address)."
+                        : "Didn't catch any words. Hold the mic button while you talk.";
                     ui.updateStatus(msg);
                     setTimeout(() => ui.hideStatus(), 3000);
                     return null;
@@ -998,10 +1228,9 @@ export const handleRelease = async (btn, triggerSendFn) => {
 
             } catch (e) {
                 console.error('Transcription failed:', e);
-                const msg = e.message?.includes('disabled') || e.message?.includes('not initialized')
-                    ? e.message : 'Transcription failed';
-                ui.updateStatus(msg);
-                setTimeout(() => ui.hideStatus(), 2000);
+                // the server's reason (privacy gate, timeout, not ready) is the message
+                ui.hideStatus();
+                ui.showToast(e.message || "Sapphire couldn't turn that recording into text. Try again.", 'error');
                 return null;
             }
         }

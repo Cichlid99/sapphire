@@ -12,10 +12,11 @@ Handles:
 This is the default provider and your 99% use case.
 """
 
-import hashlib
 import json
 import logging
+import re
 import threading
+import time
 from typing import Dict, Any, List, Optional, Generator
 
 from openai import OpenAI
@@ -78,15 +79,62 @@ except Exception:
 # on EVERY streaming call to an endpoint that refused it).
 OPTIONAL_PARAMS = ('presence_penalty', 'frequency_penalty', 'repeat_penalty',
                    'top_k', 'stream_options')
+# The disable-thinking switches _inject_thinking_control adds. NOT optional
+# params: learning one there stripped the real values too (Fireworks'
+# 'medium', the user's own extra_body) until restart. A refused switch is
+# learned in _REFUSED_SWITCHES instead and only stops being injected
+# (ultrareview 2026-11-08).
+THINKING_SWITCHES = ('reasoning_effort', 'chat_template_kwargs')
+# Continue (a trailing assistant row): llama.cpp resumes it on its own; vLLM
+# and SGLang only with these, else they close the row and answer fresh.
+# Injected and unlearned like the thinking switches (_inject_continue).
+CONTINUE_FLAGS = {'continue_final_message': True, 'add_generation_prompt': False}
+_SWITCHES_KEY = '_thinking_switches'      # rides request kwargs to _create, never sent
 # Not in the OpenAI SDK's signature — passing them as kwargs is a TypeError,
 # so they ride extra_body (LM Studio / llama.cpp honor them there).
-EXTRA_BODY_PARAMS = ('repeat_penalty', 'top_k')
+EXTRA_BODY_PARAMS = ('repeat_penalty', 'top_k',
+                     # local-server samplers someone adds by hand (hunt 20: a
+                     # min_p as a kwarg raised TypeError on every turn)
+                     'min_p', 'typical_p', 'repetition_penalty', 'tfs_z',
+                     'mirostat', 'mirostat_tau', 'mirostat_eta')
 PENALTY_PARAMS = ('presence_penalty', 'frequency_penalty', 'repeat_penalty', 'top_k')
 
 
 # endpoint|model → optional params that endpoint refused (learn-once, lives
 # until restart — the toast says so). See OpenAICompatProvider.__init__.
 _REJECTED_PARAMS: Dict[str, set] = {}
+# endpoint|model → disable-thinking switches that endpoint refused (same life).
+_REFUSED_SWITCHES: Dict[str, set] = {}
+# endpoint|model → does a Continue really resume there (continues_reply; same life).
+_CONTINUES: Dict[str, bool] = {}
+_PROBE_SAID = 'Counting: one, two, three, four,'
+
+# endpoint → (model its server named, trusted_until): a provider with no model
+# set asks once a minute, never per turn. Misses are never kept.
+_FOUND_MODEL: Dict[str, tuple] = {}
+_FOUND_TTL = 60.0
+# (server root, model) → (tokens it holds for one request | None, trusted_until).
+# A reload in LM Studio can change it, so it is asked again each minute.
+_WINDOW: Dict[tuple, tuple] = {}
+_LAST_WINDOW: Dict[tuple, int] = {}          # the last window a server really reported, per (root, model)
+_LAN_NAMES = ('.local', '.lan', '.home', '.home.arpa', '.internal', '.ts.net')
+
+
+def near_host(base_url) -> bool:
+    """This machine, the LAN or Tailscale: a server the person runs, never a
+    cloud API. One test for the window probe (context_window) and Continue
+    (resolve.continues_in_place)."""
+    from urllib.parse import urlparse
+    import ipaddress
+    host = (urlparse(base_url or '').hostname or '').lower()
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip in ipaddress.ip_network('100.64.0.0/10')   # + Tailscale
+    except ValueError:
+        return host == 'localhost' or '.' not in host or host.endswith(_LAN_NAMES)
+_NOT_CHAT = re.compile(r'embed|rerank|whisper|tts|moderation', re.I)
 
 
 def _notify(message: str, severity: str = 'warning') -> None:
@@ -99,6 +147,15 @@ def _notify(message: str, severity: str = 'warning') -> None:
         pass
 
 
+def _join_user(a, b):
+    """Two user contents as one: strings join with a blank line; a multimodal
+    list on either side keeps every part."""
+    if isinstance(a, str) and isinstance(b, str):
+        return f"{a}\n\n{b}".strip()
+    parts = lambda c: c if isinstance(c, list) else ([{"type": "text", "text": c}] if c else [])
+    return parts(a) + parts(b)
+
+
 class OpenAICompatProvider(BaseProvider):
     """
     Provider for OpenAI-compatible APIs.
@@ -107,7 +164,14 @@ class OpenAICompatProvider(BaseProvider):
     - POST /v1/chat/completions
     - GET /v1/models (for health check)
     """
-    
+
+    # A subclass that speaks its own thinking switch (Gemini) sets this, so the
+    # family dispatch in _inject_thinking_control stays out of its way.
+    OWNS_THINKING_SWITCH = False
+    # Send a tool call's provider-opaque `extra_content` back to the endpoint.
+    # Off by default: strict endpoints 400 on fields they don't know.
+    REPLAYS_TOOL_EXTRA = False
+
     def __init__(self, llm_config: Dict[str, Any], request_timeout: float = 240.0):
         super().__init__(llm_config, request_timeout)
         
@@ -118,18 +182,17 @@ class OpenAICompatProvider(BaseProvider):
             http_client=_shared_http_client(self.base_url),
         )
 
-        # Fireworks prompt caching: stable session ID for replica affinity
-        if 'fireworks.ai' in (self.base_url or '').lower():
-            key_hash = hashlib.sha256((self.api_key or '').encode()).hexdigest()[:12]
-            self._fireworks_session_id = f"sapphire-{key_hash}"
-        else:
-            self._fireworks_session_id = None
+        # Session affinity (Fireworks `user`, OpenCode `x-opencode-session`, …)
+        # is config now: `{session}` in extra_body / extra_headers, filled per
+        # request by BaseProvider.fill. The Fireworks host-sniff that used to
+        # live here retired 2026-09-25 (settings_manager migrates old configs).
 
         # Optional params this endpoint has refused (learn-once, see OPTIONAL_PARAMS).
         # Process-lifetime memory keyed by endpoint+model: the provider object is
         # rebuilt from config EVERY turn, so a per-instance set forgot the lesson
         # immediately — every turn paid 400 → retry → toast (scout F1, 2026-09-20).
         self._rejected_params: set = _REJECTED_PARAMS.setdefault(f"{self.base_url}|{self.model}", set())
+        self._refused_switches: set = _REFUSED_SWITCHES.setdefault(f"{self.base_url}|{self.model}", set())
 
         logger.info(f"OpenAI-compat provider initialized: {self.base_url}")
     
@@ -251,7 +314,7 @@ class OpenAICompatProvider(BaseProvider):
                 timeout=self.request_timeout,
                 http_client=_shared_http_client(corrected),
             )
-            test_client.models.list(timeout=self.health_check_timeout)
+            test_client.models.list(timeout=self.health_check_timeout, **self._hdr_kwargs())
         except Exception:
             return False
         logger.info(f"Auto-corrected base_url: {self.base_url} -> {corrected}")
@@ -274,12 +337,16 @@ class OpenAICompatProvider(BaseProvider):
         - any other status (500, 429, …) → reachable; the completion is the
           judge (Fireworks' /models 500 must not mark a working box dead).
         - connection/DNS/timeout → /v1 auto-correct, else dead.
+        One try, no SDK retries: a probe that waits 3x its budget plus backoff
+        is a stall, not a verdict.
         """
         try:
-            self._client.models.list(timeout=self.health_check_timeout)
+            self._client.with_options(max_retries=0).models.list(
+                timeout=self.health_check_timeout, **self._hdr_kwargs())
             return True
         except Exception as e:
             status = http_status(e)
+            self.last_health_error = type(e).__name__ + (f" HTTP {status}" if status else "")
             if status in AUTH_DEAD_STATUSES:
                 logger.info(f"Health check: {self.base_url} /models answered {status} — key refused, provider skipped")
                 return False
@@ -291,10 +358,131 @@ class OpenAICompatProvider(BaseProvider):
             logger.debug(f"Health check failed for {self.base_url}: {e}")
             return self._try_v1_autocorrect()
 
-    def list_models(self) -> Optional[list]:
-        """Discover available models via /v1/models endpoint."""
+    def ensure_model(self, fetch: bool = True) -> bool:
+        """A provider with no model set (the stock LM Studio entry, any box
+        with auto_discover_models) names the model its server serves, so a
+        blank model never goes out on the wire (Teri, 2026-10-23: Auto sent
+        model "" to LM Studio while her pinned chat sent a real one). LM
+        Studio is asked what is LOADED on every fetch, never guessed: it
+        JIT-loads whatever name it is sent, so a stale or alphabetical pick
+        loads the wrong model (2026-10-26: nothing loaded -> "altworld_..."
+        won on the letter a, failed to load, the game room checked forever).
+        Nothing loaded = False with `no_model` set to the words. Other
+        servers: the first chat model /v1/models offers. fetch=False only
+        uses what was found in the last minute."""
+        if self.model:
+            return True
+        key, now = self.base_url.rstrip('/'), time.time()
+        hit = _FOUND_MODEL.get(key)
+        model = hit[0] if hit and now < hit[1] else ''
+        if fetch:
+            loaded = self._loaded_model()
+            if loaded is not None:       # LM Studio: what's loaded now, or nothing
+                model = loaded
+                self.no_model = '' if loaded else 'has no model loaded. Load one in LM Studio, or set a model on its card in Settings › LLM.'
+            elif not model:
+                model = next((m['id'] for m in (self.list_models() or []) if not _NOT_CHAT.search(m['id'])), '')
+            if model:
+                if not hit or hit[0] != model:
+                    logger.info(f"{self.base_url} has no model set: using '{model}', the one its server serves")
+                _FOUND_MODEL[key] = (model, now + _FOUND_TTL)
+            else:
+                _FOUND_MODEL.pop(key, None)
+        if not model:
+            return False
+        self.model = model
+        self._rejected_params = _REJECTED_PARAMS.setdefault(f"{self.base_url}|{model}", set())
+        self._refused_switches = _REFUSED_SWITCHES.setdefault(f"{self.base_url}|{model}", set())
+        return True
+
+    def context_window(self) -> Optional[int]:
+        """The tokens this server holds for one request (prompt + reply), as
+        it says itself: LM Studio's loaded_context_length (/api/v0/models),
+        llama.cpp's per-slot n_ctx (/props), Ollama's context_length
+        (/api/ps). Asked of a local or LAN server only, once a minute; None =
+        unknown (a cloud API, a server that doesn't say), and the app's own
+        Context Limit stands alone. core/chat/budget.py reads it."""
+        if not (near_host(self.base_url) or self.config.get('is_local')):
+            return None
+        root = re.sub(r'/v1/?$', '', self.base_url.rstrip('/'))
+        key, now = (root, self.model or ''), time.time()
+        hit = _WINDOW.get(key)
+        if hit and now < hit[1]:
+            return hit[0]
+        found = None
+        client = _shared_http_client(self.base_url)
+        hdrs = {'Authorization': f'Bearer {self.api_key}'} if self.api_key else {}
+
+        def ask(path):
+            try:
+                r = client.get(f"{root}{path}", headers=hdrs, timeout=1.5)
+                return r.json() if r.status_code == 200 else None
+            except Exception:
+                return None
+
+        def tokens(v):
+            try:
+                n = int(v)
+                return n if n > 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        lms = ask('/api/v0/models')
+        if isinstance(lms, dict) and isinstance(lms.get('data'), list):
+            loaded = [m for m in lms['data'] if isinstance(m, dict) and m.get('state') == 'loaded'
+                      and m.get('type') in ('llm', 'vlm')]
+            pick = next((m for m in loaded if m.get('id') == self.model), loaded[0] if loaded and not self.model else None)
+            found = tokens(pick.get('loaded_context_length')) if pick else None
+        else:
+            props = ask('/props')
+            if isinstance(props, dict):
+                found = tokens((props.get('default_generation_settings') or {}).get('n_ctx') or props.get('n_ctx'))
+            else:
+                ps = ask('/api/ps')
+                if isinstance(ps, dict) and isinstance(ps.get('models'), list):
+                    tag = lambda n: str(n or '') if ':' in str(n or '') else f"{n}:latest"   # Ollama: llama3 = llama3:latest
+                    pick = next((m for m in ps['models'] if isinstance(m, dict)
+                                 and tag(self.model) in (tag(m.get('name')), tag(m.get('model')))), None)
+                    found = tokens(pick.get('context_length')) if pick else None
+        if found is None and _LAST_WINDOW.get(key):
+            found = _LAST_WINDOW[key]      # unloaded while idle: it reloads as it was, so the last real answer stands
+        elif found:
+            _LAST_WINDOW[key] = found
+        if found != (hit[0] if hit else None):
+            logger.info(f"[CONTEXT] {root} ({self.model or 'its loaded model'}) holds {found or 'an unknown number of'} tokens per request")
+        _WINDOW[key] = (found, now + (_FOUND_TTL if found else 10.0))      # a miss is asked again soon
+        return found
+
+    def forget_window(self):
+        """The server refused a request as too long: ask its window afresh next time."""
+        root = re.sub(r'/v1/?$', '', (self.base_url or '').rstrip('/'))
+        _WINDOW.pop((root, self.model or ''), None)
+
+    def _loaded_model(self):
+        """LM Studio's native list (/api/v0/models: type + state per model):
+        the first chat model that is loaded, '' when none is. None from any
+        other server (no such list)."""
+        root = re.sub(r'/v1/?$', '', self.base_url.rstrip('/'))
         try:
-            response = self._client.models.list(timeout=self.health_check_timeout)
+            hdrs = {'Authorization': f'Bearer {self.api_key}'} if self.api_key else {}
+            r = _shared_http_client(self.base_url).get(
+                f"{root}/api/v0/models", headers=hdrs, timeout=max(self.health_check_timeout, 1.0))
+            data = r.json().get('data') if r.status_code == 200 else None
+            if not isinstance(data, list):
+                return None
+            for m in data:
+                if m.get('state') == 'loaded' and m.get('type') in ('llm', 'vlm'):
+                    return str(m.get('id') or '')
+            return ''
+        except Exception:
+            return None
+
+    def list_models(self) -> Optional[list]:
+        """Discover available models via /v1/models endpoint (one try: a
+        dead box answers 'none' now, not after the SDK's retries)."""
+        try:
+            response = self._client.with_options(max_retries=0).models.list(
+                timeout=self.health_check_timeout, **self._hdr_kwargs())
             models = []
             for m in response.data:
                 models.append({
@@ -395,33 +583,56 @@ class OpenAICompatProvider(BaseProvider):
             named = ['stream_options']
         return named
 
+    @staticmethod
+    def _drop_switch(kwargs: Dict[str, Any], name: str) -> None:
+        if name == 'reasoning_effort':
+            kwargs.pop(name, None)
+        eb = kwargs.get('extra_body')
+        if isinstance(eb, dict):
+            eb.pop(name, None)
+            if not eb:
+                kwargs.pop('extra_body', None)
+
     def _create(self, request_kwargs: Dict[str, Any]):
-        """chat.completions.create with learn-once stripping of refused
-        optional params: strip what this endpoint already refused, try,
-        and on a refusal naming an optional param remember it, warn once
-        (log + toast), retry once without it."""
+        """chat.completions.create with learn-once stripping. A refusal that
+        names an optional param the user set: remember it, warn once (log +
+        toast), retry without it. One that names a disable-thinking switch
+        this request injected: stop injecting it for this endpoint, retry.
+        A strict server refuses one name per error, so it retries while
+        each refusal names something new (at most 3 tries)."""
+        switches = set(request_kwargs.pop(_SWITCHES_KEY, None) or ())
+        request_kwargs.update(self._hdr_kwargs())   # extra_headers ({session}/{version}), if configured
         self._strip_rejected(request_kwargs)
-        try:
-            return retry_on_rate_limit(self._client.chat.completions.create, **request_kwargs)
-        except Exception as e:
-            bad = self._params_named(e, request_kwargs)
-            if not bad:
-                from core.socks_proxy import maybe_llm_proxy_hint
-                maybe_llm_proxy_hint(self.config.get('display_name') or self.provider_name, str(e))
-                raise
-            self._rejected_params.update(bad)
-            self._strip_rejected(request_kwargs)
-            where = self.config.get('display_name') or self.provider_name
-            msg = (f"{where} ({self.model}) rejected {', '.join(bad)} — sent without it from "
-                   f"now on (until restart). Clear it under Settings › LLM › {where} to stop this.")
-            logger.warning(f"[OPENAI-COMPAT] {msg} | {e}")
-            _notify(msg)
+        where = self.config.get('display_name') or self.provider_name
+        for attempt in range(3):
             try:
                 return retry_on_rate_limit(self._client.chat.completions.create, **request_kwargs)
-            except Exception as e2:
-                from core.socks_proxy import maybe_llm_proxy_hint
-                maybe_llm_proxy_hint(self.config.get('display_name') or self.provider_name, str(e2))
-                raise
+            except Exception as e:
+                text = f"{e} {getattr(e, 'body', '') or ''}".lower()
+                bad = self._params_named(e, request_kwargs)
+                sw = [n for n in sorted(switches) if n in text]
+                if not (bad or sw) and http_status(e) == 400 and ('thinking' in text or 'reasoning' in text):
+                    # a refusal that names no field: Ollama's 'model "x" does
+                    # not support thinking' for a model that never thinks
+                    sw = [n for n in sorted(switches) if n in THINKING_SWITCHES]
+                if not (bad or sw) or attempt == 2:
+                    from core.socks_proxy import maybe_llm_proxy_hint
+                    maybe_llm_proxy_hint(where, str(e))
+                    raise
+                if bad:
+                    self._rejected_params.update(bad)
+                    self._strip_rejected(request_kwargs)
+                    msg = (f"{where} ({self.model}) rejected {', '.join(bad)} — sent without it from "
+                           f"now on (until restart). Clear it under Settings › LLM › {where} to stop this.")
+                    logger.warning(f"[OPENAI-COMPAT] {msg} | {e}")
+                    _notify(msg)
+                for n in sw:
+                    switches.discard(n)
+                    self._refused_switches.add(n)
+                    self._drop_switch(request_kwargs, n)
+                if sw:
+                    logger.info(f"[OPENAI-COMPAT] {where} ({self.model}) refuses "
+                                f"{', '.join(sw)} — not sent again (until restart)")
     
     def _sanitize_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
@@ -481,8 +692,8 @@ class OpenAICompatProvider(BaseProvider):
                             elif block.get('type') == 'image':
                                 # Internal: {"type": "image", "data": "...", "media_type": "..."}
                                 # OpenAI:   {"type": "image_url", "image_url": {"url": "data:...;base64,..."}}
-                                media_type = block.get('media_type', 'image/jpeg')
-                                data = block.get('data', '')
+                                from core.images import wire_safe
+                                data, media_type = wire_safe(block.get('data', ''), block.get('media_type', 'image/jpeg'))
                                 openai_content.append({
                                     "type": "image_url",
                                     "image_url": {"url": f"data:{media_type};base64,{data}"}
@@ -566,6 +777,8 @@ class OpenAICompatProvider(BaseProvider):
                                 'arguments': args
                             }
                         }
+                        if self.REPLAYS_TOOL_EXTRA and isinstance(tc.get('extra_content'), dict):
+                            normalized_tc['extra_content'] = tc['extra_content']
                         normalized_calls.append(normalized_tc)
                 if normalized_calls:
                     clean_msg['tool_calls'] = normalized_calls
@@ -591,6 +804,16 @@ class OpenAICompatProvider(BaseProvider):
             # Only the official endpoint; other hosts ignore the field.
             if self._is_deepseek_official() and msg.get('thinking'):
                 clean_msg['reasoning_content'] = msg['thinking']
+
+            # Two user rows in a row (a ghost line, a retry after a failed
+            # turn whose error row the history hides, a task appending its cue)
+            # become one: Gemma/Mistral chat templates in LM Studio, Ollama and
+            # llama.cpp refuse a conversation whose roles don't alternate.
+            prev = clean[-1] if clean else None
+            if (role == 'user' and prev is not None and prev['role'] == 'user'
+                    and not prev.get('name') and not clean_msg.get('name')):
+                prev['content'] = _join_user(prev['content'], clean_msg['content'])
+                continue
 
             clean.append(clean_msg)
 
@@ -644,16 +867,26 @@ class OpenAICompatProvider(BaseProvider):
                 f"internally to satisfy provider stream-required contract; "
                 f"caller still receives a single LLMResponse."
             )
-            final = None
+            final, thinking = None, None
             for event in self.chat_completion_stream(messages, tools=tools,
                                                      generation_params=generation_params):
                 if event.get("type") == "done":
-                    final = event.get("response")
+                    final, thinking = event.get("response"), event.get("thinking")
             if final is None:
                 raise ValueError(
                     "Internal stream-accumulate produced no 'done' event — "
                     "provider may have closed the stream without finishing."
                 )
+            # The same response _parse_response makes: the reasoning rides as
+            # `thinking` (DeepSeek official 400s round 2 of a tool loop
+            # without it) and wrapped ahead of real content (GLM-style tool
+            # calls in the reasoning stay findable). Dropped since the 8192
+            # default sent every background lane here (hunt 19).
+            if thinking:
+                final.thinking = thinking
+                if final.content and not final.content_is_reasoning:
+                    from core import think as _think
+                    final.content = _think.wrap(thinking, final.content)
             return final
 
         # Sanitize messages - only keep fields the OpenAI API understands
@@ -667,10 +900,6 @@ class OpenAICompatProvider(BaseProvider):
             "messages": clean_messages,
             **params
         }
-
-        # Fireworks: session affinity for prompt caching
-        if self._fireworks_session_id:
-            request_kwargs["user"] = self._fireworks_session_id
 
         # Add reasoning_effort for Fireworks reasoning models
         if self._is_fireworks_reasoning_model():
@@ -686,6 +915,7 @@ class OpenAICompatProvider(BaseProvider):
         # Thinking control (universal, family-gated) + raw extra_body passthrough.
         self._inject_thinking_control(
             request_kwargs, want_disable=(generation_params or {}).get('disable_thinking', False))
+        self._inject_continue(request_kwargs)
 
         response = self._create(request_kwargs)
 
@@ -694,11 +924,11 @@ class OpenAICompatProvider(BaseProvider):
     def _inject_thinking_control(self, kwargs: dict, want_disable: bool = False) -> None:
         """Merge thinking-control + a raw extra_body passthrough into the request.
 
-        Universal, best-effort, per-provider "disable thinking" (replaces the old
-        Qwen-only /no_think trick). Family-GATED: a model's own off-switch is sent
-        ONLY to that family, so a strict endpoint never sees a param it 400s on.
-        Unknown models are a logged no-op — the user's raw `extra_body` config is the
-        escape hatch for those. OFF path (no flag, no extra_body config) leaves kwargs
+        Universal, best-effort, per-provider "disable thinking". Cloud families
+        with their own off-switch (Fireworks, DeepSeek, GLM) get exactly that;
+        every other server gets the shared open-server switches (see below), with
+        learn-once stripping as the net for a strict endpoint. The user's raw
+        `extra_body` config still wins. OFF path (no flag, no extra_body config) leaves kwargs
         untouched → byte-identical to a no-op.
 
         "Disable" comes from any of: the per-provider `disable_thinking` config (the
@@ -706,23 +936,28 @@ class OpenAICompatProvider(BaseProvider):
         prefill), or the legacy `disable_thinking_qwen` flag (migrated transparently).
         """
         cfg = self.config
-        disable = (want_disable or cfg.get('disable_thinking', False)
-                   or cfg.get('disable_thinking_qwen', False))
+        disable = not self.OWNS_THINKING_SWITCH and (
+            want_disable or cfg.get('disable_thinking', False)
+            or cfg.get('disable_thinking_qwen', False))
         raw = cfg.get('extra_body')
         if not (disable or raw):
             return                                    # OFF path — leave kwargs untouched
 
         extra = dict(kwargs.get('extra_body') or {})
+        injected = []
 
         if disable:
             model = (self.model or '').lower()
             base = (self.base_url or '').lower()
+            refused = getattr(self, '_refused_switches', set())
             if self._is_fireworks_reasoning_model():
                 # Fireworks disables reasoning via the top-level `reasoning_effort`
                 # param (none/false), NOT extra_body — its schema is strict and 400s
                 # on unknown fields like `thinking` / `chat_template_kwargs`. This
                 # overrides the "medium" default set in build_request_kwargs.
-                kwargs['reasoning_effort'] = 'none'
+                if 'reasoning_effort' not in refused:
+                    kwargs['reasoning_effort'] = 'none'
+                    injected.append('reasoning_effort')
                 fam = 'fireworks'
             elif 'api.deepseek.com' in base:
                 extra['thinking'] = {'type': 'disabled'}          # DeepSeek V4 official (on by default)
@@ -730,22 +965,33 @@ class OpenAICompatProvider(BaseProvider):
             elif model.startswith('glm') or any(h in base for h in ('z.ai', 'bigmodel', 'zhipu')):
                 extra['thinking'] = {'type': 'disabled'}          # GLM / Z.AI convention
                 fam = 'glm'
-            elif 'qwen' in model:
-                ctk = dict(extra.get('chat_template_kwargs') or {})
-                ctk['enable_thinking'] = False                    # Qwen 3 (vLLM / LM Studio)
-                extra['chat_template_kwargs'] = ctk
-                fam = 'qwen'
             else:
-                fam = None                                        # unknown → don't guess (avoid 400)
-            if fam:
-                logger.info(f"[OPENAI-COMPAT] disable_thinking ({fam}) → {self.model}")
-            else:
-                logger.info(f"[OPENAI-COMPAT] disable_thinking requested but no known switch "
-                            f"for {self.model}; set extra_body manually if it's a reasoning model")
+                # Everyone else gets the two switches the open servers share,
+                # whatever the model is called (the old `'qwen' in model` gate
+                # made the box a no-op for any other alias). Proven on
+                # llama-server b12198, 2026-11-08: either one alone stops
+                # Qwen3.5 thinking, and unknown fields are ignored.
+                #   reasoning_effort "none": llama.cpp, Ollama's /v1, OpenAI-style APIs
+                #   chat_template_kwargs:    llama.cpp --jinja, vLLM, SGLang (Qwen,
+                #                            GLM templates read enable_thinking;
+                #                            DeepSeek V3.1, Granite read thinking)
+                # A strict endpoint that refuses one stops getting it (_create,
+                # _REFUSED_SWITCHES). LM Studio ignores both: its switch is the
+                # load-time "Enable Thinking" toggle.
+                if 'reasoning_effort' not in refused:
+                    kwargs['reasoning_effort'] = 'none'
+                    injected.append('reasoning_effort')
+                if 'chat_template_kwargs' not in refused:
+                    ctk = dict(extra.get('chat_template_kwargs') or {})
+                    ctk.update(enable_thinking=False, thinking=False)
+                    extra['chat_template_kwargs'] = ctk
+                    injected.append('chat_template_kwargs')
+                fam = 'universal'
+            logger.info(f"[OPENAI-COMPAT] disable_thinking ({fam}) → {self.model}")
 
         if raw:
             try:
-                rb = raw if isinstance(raw, dict) else json.loads(raw)
+                rb = self.fill(raw if isinstance(raw, dict) else json.loads(raw))   # {session}/{version}
                 if isinstance(rb, dict):
                     extra.update(rb)                              # user's raw extra_body wins
                 else:
@@ -755,6 +1001,65 @@ class OpenAICompatProvider(BaseProvider):
 
         if extra:
             kwargs['extra_body'] = extra
+        # The user's own raw value is theirs, not a switch to unlearn.
+        user_keys = self._raw_keys(raw) if raw else set()
+        mine = [n for n in injected if n not in user_keys]
+        if mine:
+            kwargs[_SWITCHES_KEY] = mine
+
+    def _inject_continue(self, kwargs: dict) -> None:
+        """A request ending in an assistant row (Continue, a prefill) gets
+        CONTINUE_FLAGS, unless the user's own extra_body sets them or this
+        endpoint refused them."""
+        msgs = kwargs.get('messages') or []
+        last = msgs[-1] if msgs else {}
+        if last.get('role') != 'assistant' or last.get('tool_calls') or not last.get('content'):
+            return
+        extra = dict(kwargs.get('extra_body') or {})
+        refused = getattr(self, '_refused_switches', set())
+        mine = [k for k in CONTINUE_FLAGS if k not in refused and k not in extra]
+        if mine:
+            extra.update({k: CONTINUE_FLAGS[k] for k in mine})
+            kwargs['extra_body'] = extra
+            kwargs[_SWITCHES_KEY] = list(kwargs.get(_SWITCHES_KEY) or []) + mine
+
+    def continues_reply(self) -> Optional[bool]:
+        """Does a Continue really resume a reply on this server? Asked once per
+        endpoint and model (until restart) with an 8-word count: a server that
+        answers it fresh would splice a new reply onto the old one, so the
+        stream refuses Continue there with words. None = no evidence (an
+        error, a model that only thought): Continue goes ahead and fails on
+        its own words if it must."""
+        key = f"{self.base_url}|{self.model}"
+        if key in _CONTINUES:
+            return _CONTINUES[key]
+        kw = {'model': self.model, 'max_tokens': 12, 'temperature': 0, 'timeout': 60,
+              'messages': [{'role': 'user', 'content': 'Count from one to ten in words, separated by commas.'},
+                           {'role': 'assistant', 'content': _PROBE_SAID}]}
+        self._inject_thinking_control(kw, want_disable=True)
+        self._inject_continue(kw)
+        try:
+            text = self._create(kw).choices[0].message.content or ''
+        except Exception as e:
+            logger.info(f"[CONTINUE] couldn't ask {self.base_url} whether it continues a reply: {e}")
+            return None
+        text = re.sub(r'(?s)<think>.*?(</think>|$)', '', text).strip()
+        if text.startswith(_PROBE_SAID):          # llama.cpp echoes the prefill when not streaming
+            text = text[len(_PROBE_SAID):]
+        text = text.lstrip(' ,').lower()
+        if not text:
+            return None
+        _CONTINUES[key] = ok = text.startswith('five')
+        logger.info(f"[CONTINUE] {self.base_url} ({self.model}) {'resumes' if ok else 'answers fresh to'} "
+                    f"a Continue: {text[:40]!r}")
+        return ok
+
+    def _raw_keys(self, raw) -> set:
+        try:
+            rb = raw if isinstance(raw, dict) else json.loads(raw)
+            return set(rb) if isinstance(rb, dict) else set()
+        except (ValueError, TypeError):
+            return set()
 
     def chat_completion_stream(
         self,
@@ -796,10 +1101,6 @@ class OpenAICompatProvider(BaseProvider):
             **params
         }
 
-        # Fireworks: session affinity for prompt caching
-        if self._fireworks_session_id:
-            request_kwargs["user"] = self._fireworks_session_id
-
         # Add reasoning_effort for Fireworks reasoning models to enable thinking output
         if self._is_fireworks_reasoning_model():
             request_kwargs["reasoning_effort"] = params.get("reasoning_effort", "medium")
@@ -815,6 +1116,7 @@ class OpenAICompatProvider(BaseProvider):
         # Thinking control (universal, family-gated) + raw extra_body — streaming path too.
         self._inject_thinking_control(
             request_kwargs, want_disable=(generation_params or {}).get('disable_thinking', False))
+        self._inject_continue(request_kwargs)
 
         logger.info(f"[OPENAI-COMPAT] Request params: model={request_kwargs.get('model')}, tools={len(request_kwargs.get('tools', []))}")
 
@@ -856,6 +1158,10 @@ class OpenAICompatProvider(BaseProvider):
                         usage["cache_read_tokens"] = cached
                         usage["prompt_tokens"] = max(0, usage["prompt_tokens"] - cached)
                         logger.info(f"[CACHE] Stream usage: {cached} cached of {usage['prompt_tokens'] + cached} prompt tokens")
+                _ctd = getattr(chunk.usage, 'completion_tokens_details', None)
+                _rt = getattr(_ctd, 'reasoning_tokens', None) if _ctd else None
+                if _rt:
+                    usage["reasoning_tokens"] = int(_rt)
 
             if not chunk.choices:
                 continue
@@ -891,7 +1197,16 @@ class OpenAICompatProvider(BaseProvider):
             # Tool call chunks
             if delta.tool_calls:
                 for tc_delta in delta.tool_calls:
-                    idx = tc_delta.index if tc_delta.index is not None else 0
+                    idx = tc_delta.index
+                    if idx is None:
+                        # No index (Gemini streams each parallel call whole): a new
+                        # id is a new call, no id continues the last. Defaulting to
+                        # 0 glued Paris+Rome into one call, '{..}{..}' → '{}'.
+                        ids = [a["id"] for a in tool_calls_acc]
+                        if tc_delta.id in ids:
+                            idx = ids.index(tc_delta.id)
+                        else:
+                            idx = len(ids) if (tc_delta.id or not ids) else len(ids) - 1
 
                     # Expand list if needed
                     while len(tool_calls_acc) <= idx:
@@ -900,25 +1215,32 @@ class OpenAICompatProvider(BaseProvider):
                             "name": "",
                             "arguments": ""
                         })
-                    
+
                     if tc_delta.id:
                         tool_calls_acc[idx]["id"] = tc_delta.id
                     if tc_delta.function and tc_delta.function.name:
                         tool_calls_acc[idx]["name"] = tc_delta.function.name
                     if tc_delta.function and tc_delta.function.arguments:
                         tool_calls_acc[idx]["arguments"] += tc_delta.function.arguments
-                    
-                    yield {
+                    extra = (getattr(tc_delta, 'model_extra', None) or {}).get('extra_content')
+                    if isinstance(extra, dict):
+                        tool_calls_acc[idx]["extra_content"] = extra
+
+                    event = {
                         "type": "tool_call",
                         "index": idx,
                         "id": tool_calls_acc[idx]["id"],
                         "name": tool_calls_acc[idx]["name"],
                         "arguments": tool_calls_acc[idx]["arguments"]
                     }
-        
+                    if tool_calls_acc[idx].get("extra_content"):
+                        event["extra_content"] = tool_calls_acc[idx]["extra_content"]
+                    yield event
+
         # Build final response
         final_tool_calls = [
-            ToolCall(id=tc["id"], name=tc["name"], arguments=tc["arguments"])
+            ToolCall(id=tc["id"], name=tc["name"], arguments=tc["arguments"],
+                     extra_content=tc.get("extra_content"))
             for tc in tool_calls_acc
             if tc["id"] and tc["name"]
         ]
@@ -926,15 +1248,18 @@ class OpenAICompatProvider(BaseProvider):
         # If no visible content but we have thinking, use thinking as content
         # This handles providers that put the full response in reasoning_content
         # (e.g., DashScope Qwen3 thinking mode)
+        content_is_reasoning = False
         if not full_content and full_thinking:
             logger.info(f"[REASONING] No content but have thinking ({len(full_thinking)} chars) — using as content")
             full_content = full_thinking
+            content_is_reasoning = True
 
         final_response = LLMResponse(
             content=full_content if full_content else None,
             tool_calls=final_tool_calls,
             finish_reason=finish_reason,
-            usage=usage
+            usage=usage,
+            content_is_reasoning=content_is_reasoning,
         )
 
         done_event = {"type": "done", "response": final_response}
@@ -953,15 +1278,18 @@ class OpenAICompatProvider(BaseProvider):
         # Check for reasoning_content (Fireworks reasoning models)
         # Prepend as <think> tags to match streaming behavior
         reasoning = getattr(message, 'reasoning_content', None)
+        content_is_reasoning = False
         if reasoning:
             logger.info(f"[REASONING] Non-stream response has reasoning_content ({len(reasoning)} chars)")
             content = message.content or ""
             if content:
-                message_content = f"<think>{reasoning}</think>\n\n{content}"
+                from core import think as _think
+                message_content = _think.wrap(reasoning, content)
             else:
                 # No visible content — use reasoning as the response
                 # (some providers put everything in reasoning_content)
                 message_content = reasoning
+                content_is_reasoning = True
         else:
             message_content = message.content
 
@@ -969,10 +1297,12 @@ class OpenAICompatProvider(BaseProvider):
         tool_calls = []
         if message.tool_calls:
             for tc in message.tool_calls:
+                extra = (getattr(tc, 'model_extra', None) or {}).get('extra_content')
                 tool_calls.append(ToolCall(
                     id=tc.id,
                     name=tc.function.name,
-                    arguments=tc.function.arguments
+                    arguments=tc.function.arguments,
+                    extra_content=extra if isinstance(extra, dict) else None,
                 ))
         
         # Parse usage if present
@@ -991,6 +1321,10 @@ class OpenAICompatProvider(BaseProvider):
                 if cached > 0:
                     usage["cache_read_tokens"] = cached
                     usage["prompt_tokens"] = max(0, usage["prompt_tokens"] - cached)
+            _ctd = getattr(response.usage, 'completion_tokens_details', None)
+            _rt = getattr(_ctd, 'reasoning_tokens', None) if _ctd else None
+            if _rt:
+                usage["reasoning_tokens"] = int(_rt)
 
         return LLMResponse(
             content=message_content,
@@ -998,4 +1332,5 @@ class OpenAICompatProvider(BaseProvider):
             finish_reason=choice.finish_reason,
             usage=usage,
             thinking=reasoning,  # raw reasoning_content for DeepSeek round-trip
+            content_is_reasoning=content_is_reasoning,
         )

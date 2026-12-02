@@ -139,14 +139,53 @@ def _is_cert_expired():
         with open(CERT_FILE, "rb") as f:
             cert = x509.load_pem_x509_certificate(f.read())
 
+        try:
+            not_after = cert.not_valid_after_utc
+        except AttributeError:      # cryptography < 42 (requirements allow 41)
+            not_after = cert.not_valid_after.replace(tzinfo=timezone.utc)
         now = datetime.now(timezone.utc)
         # Consider expired if less than 30 days remaining
-        if cert.not_valid_after_utc < now + timedelta(days=30):
-            return True
-        return False
+        return not_after < now + timedelta(days=30)
+    except ValueError as e:
+        # Unparseable: it can't serve anyway, so a new one it is.
+        logger.warning(f"SSL certificate unreadable ({e}), regenerating")
+        return True
     except Exception as e:
-        logger.warning(f"Could not check cert expiry: {e}")
-        return True  # Regenerate if we can't read it
+        # Devices pin this cert: a new one cuts off every board until a USB
+        # reflash. Only a confirmed expiry (or garbage) may replace it.
+        logger.warning(f"Could not check cert expiry ({e}) - keeping it")
+        return False
+
+
+def cert_pem():
+    """The certificate as PEM text, for a device that pins it. '' when
+    SSL is off or there is no certificate yet."""
+    import config
+    if not getattr(config, 'WEB_UI_SSL_ADHOC', False):
+        return ''
+    try:
+        return CERT_FILE.read_text(encoding='utf-8')
+    except OSError:
+        return ''
+
+
+def spki_pin():
+    """The certificate's key as Chromium's SPKI pin (base64 sha256), or None.
+    `--ignore-certificate-errors-spki-list=<pin>` makes a Chromium trust this
+    one self-signed cert and nothing else - never ignore_https_errors."""
+    try:
+        import base64
+        import hashlib
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+        if not CERT_FILE.exists():
+            return None
+        key = x509.load_pem_x509_certificate(CERT_FILE.read_bytes()).public_key()
+        der = key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        return base64.b64encode(hashlib.sha256(der).digest()).decode()
+    except Exception as e:
+        logger.warning(f"[SSL] the certificate could not be pinned: {e}")
+        return None
 
 
 def get_cert_info():

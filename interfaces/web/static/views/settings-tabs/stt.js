@@ -1,6 +1,9 @@
 // settings-tabs/stt.js - Speech-to-text provider settings + VAD tuning
-import { renderProviderTab, attachProviderListeners, mergeRegistryProviders } from '../../shared/provider-selector.js';
+import { renderProviderTab, renderProviderCompact, attachProviderListeners, mergeRegistryProviders, providerSignature } from '../../shared/provider-selector.js';
 import { editableFocused } from '../../shared/dom-guard.js';
+import { gpuNotice } from '../../shared/gpu-notice.js';
+import { escapeHtml } from '../../shared/modal.js';
+import { browserMicHtml, attachBrowserMic } from '../../shared/browser-mic.js';
 
 let _mergedConfig = null;
 
@@ -48,33 +51,30 @@ const tabConfig = {
 // No type coercion in parseValue. No polling-overrides-user-state. The bug
 // class is structurally eliminated.
 
+const VAD_BADGE = '<span id="vad-status-badge" style="margin-left:12px;font-size:0.7em;opacity:0.8;font-weight:normal">checking…</span>';
+const VAD_TEST = `
+        <div class="settings-field" style="margin-top:16px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.08)">
+            <button id="vad-test-btn" type="button" style="padding:6px 14px">Test my voice (5s)</button>
+            <div id="vad-test-result" style="margin-top:10px;font-family:monospace;font-size:0.9em;opacity:0.85"></div>
+        </div>`;
+const CLASSIC_KEYS = [
+    'RECORDER_BACKGROUND_PERCENTILE',
+    'RECORDER_SILENCE_THRESHOLD',
+    'RECORDER_NOISE_MULTIPLIER',
+    'RECORDER_LEVEL_HISTORY_SIZE',
+];
+
 function renderVADSection(ctx) {
     if (window.__managed) return '';   // hosted/Docker — no local mic
 
     // Render Silero enable checkbox via the canonical renderInput path so
     // pendingChanges and the generic change handler work natively.
     const sileroToggleHtml = ctx.renderFields(['STT_VAD_ENABLED']);
-
-    const testButtonHtml = `
-        <div class="settings-field" style="margin-top:16px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.08)">
-            <button id="vad-test-btn" type="button" style="padding:6px 14px">Test my voice (5s)</button>
-            <div id="vad-test-result" style="margin-top:10px;font-family:monospace;font-size:0.9em;opacity:0.85"></div>
-        </div>`;
-
     const sileroFields = ctx.renderFields(['STT_VAD_SPEECH_THRESHOLD']);
-
-    const classicKeys = [
-        'RECORDER_BACKGROUND_PERCENTILE',
-        'RECORDER_SILENCE_THRESHOLD',
-        'RECORDER_NOISE_MULTIPLIER',
-        'RECORDER_LEVEL_HISTORY_SIZE',
-    ];
 
     return `
         <div style="margin-top:28px;padding-top:8px;border-top:2px solid rgba(255,255,255,0.12)">
-            <h3 style="margin:8px 0 12px 0">Voice Activity Detection
-                <span id="vad-status-badge" style="margin-left:12px;font-size:0.7em;opacity:0.8;font-weight:normal">checking…</span>
-            </h3>
+            <h3 style="margin:8px 0 12px 0">Voice Activity Detection ${VAD_BADGE}</h3>
             <div class="settings-accordion" data-accordion="stt-silero">
                 <div class="settings-accordion-header" data-accordion-toggle="stt-silero">
                     <span class="accordion-arrow">▼</span>
@@ -83,12 +83,20 @@ function renderVADSection(ctx) {
                 <div class="settings-accordion-body" data-accordion-body="stt-silero">
                     ${sileroToggleHtml}
                     ${sileroFields}
-                    ${testButtonHtml}
+                    ${VAD_TEST}
                 </div>
             </div>
-            ${ctx.renderAccordion('stt-classic', classicKeys, 'Classic VAD (fallback engine — used when Silero is off or unavailable)')}
+            ${ctx.renderAccordion('stt-classic', CLASSIC_KEYS, 'Classic VAD (fallback engine — used when Silero is off or unavailable)')}
         </div>
     `;
+}
+
+// The setup wizard's fold (2026-10-24): the same controls, flat, under "Advanced".
+// Silero is not its own section there: with local STT it is all but required.
+function renderVADFold(ctx) {
+    if (window.__managed) return '';
+    return `<h4 class="setup-fold-head">Voice activity detection ${VAD_BADGE}</h4>`
+        + ctx.renderFields(['STT_VAD_ENABLED', 'STT_VAD_SPEECH_THRESHOLD', ...CLASSIC_KEYS]) + VAD_TEST;
 }
 
 // ── Status badge polling ─────────────────────────────────────────────────────
@@ -109,7 +117,7 @@ async function updateVadStatusBadge(el) {
         badge.textContent = label;
         badge.style.color = color;
     } catch (e) {
-        badge.textContent = '? status check failed';
+        badge.textContent = "? couldn't check — reload the page";
         badge.style.color = '#e07060';
     }
 }
@@ -133,7 +141,7 @@ function attachVadTestListener(el) {
             });
             const data = await resp.json();
             if (!data.ok) {
-                resultEl.innerHTML = `<span style="color:#e07060">✗ ${data.error || 'test failed'}</span>`;
+                resultEl.innerHTML = `<span style="color:#e07060">✗ ${escapeHtml(data.error || "The test didn't finish.")}</span>`;
             } else {
                 const colorMap = { comfortable: '#5fd17a', marginal: '#e0c068', too_high: '#e07060' };
                 const color = colorMap[data.verdict] || '#fff';
@@ -145,7 +153,7 @@ function attachVadTestListener(el) {
                     <div style="margin-top:6px;color:${color}">${data.suggestion}</div>`;
             }
         } catch (e) {
-            resultEl.innerHTML = `<span style="color:#e07060">✗ test request failed: ${e.message}</span>`;
+            resultEl.innerHTML = `<span style="color:#e07060">✗ ${escapeHtml(e.message)}</span>`;
         } finally {
             btn.disabled = false;
             btn.textContent = originalLabel;
@@ -161,7 +169,12 @@ export default {
 
     render(ctx) {
         const cfg = _mergedConfig || tabConfig;
-        return renderProviderTab(cfg, ctx) + renderVADSection(ctx);
+        const gpu = ctx.settings.STT_PROVIDER === 'faster_whisper' ? '<div id="stt-gpu-notice" class="gpu-notice"></div>' : '';
+        // The setup wizard (2026-10-24): the cards, one Advanced fold (VAD inside).
+        // Managed hides the Audio tab, and there the browser is the only mic.
+        const mic = window.__managed ? browserMicHtml() : '';
+        if (ctx.wizard) return gpu + renderProviderCompact(cfg, ctx, { fold: renderVADFold(ctx) }) + mic;
+        return gpu + renderProviderTab(cfg, ctx) + renderVADSection(ctx) + mic;
     },
 
     async attachListeners(ctx, el) {
@@ -169,14 +182,14 @@ export default {
             // What the first paint already showed: repaint only when the merge
             // CHANGES the provider set. A dropdown-change re-entry re-awaited
             // the merge and repainted an identical set one RTT later (D2#7).
-            const painted = Object.keys((_mergedConfig || tabConfig).providers).join();
+            const painted = providerSignature(_mergedConfig || tabConfig);
             _mergedConfig = await mergeRegistryProviders(tabConfig);
             // The await landed one RTT after the first paint (DOM-refresh hunt
             // 2026-09-08): `el` is the PERSISTENT #settings-content, so if the
             // user switched tabs meanwhile this painted STT over that tab; if
             // they started typing an API key, the second paint ate it.
             if (ctx.isTabActive?.(this.id) === false) return;
-            if (Object.keys(_mergedConfig.providers).join() !== painted
+            if (providerSignature(_mergedConfig) !== painted
                 && !editableFocused(el)) {
                 const body = el.querySelector('.settings-tab-body') || el;
                 body.innerHTML = this.render(ctx);
@@ -188,6 +201,8 @@ export default {
         // the generic tab render and the VAD section, badge poll and test
         // button vanished until the tab was re-entered (D2#2, 2026-09-08).
         attachProviderListeners(cfg, ctx, el, this);
+        gpuNotice(el, '#stt-gpu-notice', { whisper: true });
+        attachBrowserMic(el);
 
         // VAD wiring — badge polling + test button only. The checkbox is
         // bound by the generic data-key path, no manual handlers here.
@@ -209,5 +224,12 @@ export default {
             }
             updateVadStatusBadge(el);
         }, 5000);
+    },
+
+    // The host's unmount (shared/settings-host.js): a shell that detaches this
+    // tab's element (the setup wizard, on a step change) stops the badge poll
+    // here, since the self-check above only fires once the badge is gone.
+    detach(el) {
+        if (el._vadTimer) { clearInterval(el._vadTimer); el._vadTimer = null; }
     }
 };

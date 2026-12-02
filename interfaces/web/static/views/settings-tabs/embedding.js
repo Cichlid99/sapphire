@@ -1,7 +1,9 @@
 // settings-tabs/embedding.js - Embedding provider settings
-import { renderProviderTab, attachProviderListeners, mergeRegistryProviders } from '../../shared/provider-selector.js';
+import { renderProviderTab, attachProviderListeners, mergeRegistryProviders, providerSignature } from '../../shared/provider-selector.js';
 import { editableFocused } from '../../shared/dom-guard.js';
 import { on as onBusEvent, Events as BusEvents } from '../../core/event-bus.js';
+import { responseError } from '../../shared/fetch.js';
+import { escapeHtml } from '../../shared/modal.js';
 
 // Merged config cache — populated by attachListeners on first render so the
 // dropdown includes plugin-registered embedders (e.g. embedder-minilm). Mirrors
@@ -29,11 +31,13 @@ async function loadIntegrityStatus(el) {
         const mem = t.memories || {};
         const know = t.knowledge_entries || {};
         const people = t.people || {};
-        const matching = (mem.matching_active || 0) + (know.matching_active || 0) + (people.matching_active || 0);
+        const palace = t.palace_chunks || {};      // Mind Palace re-embeds its own rows in the background
+        const matching = (mem.matching_active || 0) + (know.matching_active || 0) + (people.matching_active || 0) + (palace.matching_active || 0);
         const legacy = (mem.legacy_unstamped || 0) + (know.legacy_unstamped || 0) + (people.legacy_unstamped || 0);
         const other = (mem.other_stamps || 0) + (know.other_stamps || 0) + (people.other_stamps || 0);
-        const orphaned = legacy + other;
-        const total = matching + orphaned;
+        const palaceStale = (palace.legacy_unstamped || 0) + (palace.other_stamps || 0);
+        const orphaned = legacy + other;           // the Re-embed button walks the classic tables only
+        const total = matching + orphaned + palaceStale;
         if (total === 0) {
             box.innerHTML = `No stored vectors yet. Saving memories will use <code>${active.provider || 'none'}</code>.`;
             if (reembedBtn) reembedBtn.disabled = true;
@@ -53,11 +57,16 @@ async function loadIntegrityStatus(el) {
                 `&nbsp;&nbsp;• <span style="color:var(--color-warning,#f59e0b)">${other.toLocaleString()} rows stamped with a different provider</span> — invisible until re-embedded`
             );
         }
+        if (palaceStale > 0) {
+            rows.push(
+                `&nbsp;&nbsp;• <span style="color:var(--color-warning,#f59e0b)">${palaceStale.toLocaleString()} Mind Palace rows not under this provider</span> — the palace re-embeds them in the background after its next search`
+            );
+        }
         box.innerHTML = rows.join('<br>');
         // Re-embed button enabled iff there's something orphaned to process.
         if (reembedBtn) reembedBtn.disabled = orphaned === 0;
     } catch (e) {
-        box.innerHTML = `Integrity check failed: ${e.message}`;
+        box.innerHTML = `Integrity check failed: ${escapeHtml(e.message)}`;
     }
 }
 
@@ -115,8 +124,7 @@ function wireReembedControls(el) {
             const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
             const res = await fetch('/api/embedding/reembed', { method: 'POST', headers: { 'X-CSRF-Token': csrf } });
             if (!res.ok) {
-                const err = await res.json().catch(() => ({}));
-                throw new Error(err.detail || `HTTP ${res.status}`);
+                throw await responseError(res);
             }
             // Immediate optimistic state; SSE events will update progress
             _renderReembedProgress(el, { running: true, total: 0, done: 0 });
@@ -227,18 +235,6 @@ export default {
                             value="${ctx.getValue('MEMORY_DEDUP_THRESHOLD') ?? 0.92}" step="0.01" min="0.70" max="0.99">
                     </div>
                 </div>
-                <div class="setting-row" data-key="VISION_MATCH_THRESHOLD">
-                    <div class="setting-label">
-                        <div class="setting-label-row">
-                            <label>Vision Match Threshold</label>
-                            <span class="help-icon" title="Minimum similarity for a photo to match a text search (0.05–0.90). Cross-modal scores run lower than text-vs-text, so raise this gradually if photo results flood searches — too high and photos vanish from search entirely.">?</span>
-                        </div>
-                    </div>
-                    <div class="setting-input">
-                        <input type="number" id="setting-VISION_MATCH_THRESHOLD" data-key="VISION_MATCH_THRESHOLD"
-                            value="${ctx.getValue('VISION_MATCH_THRESHOLD') ?? 0.05}" step="0.01" min="0.05" max="0.90">
-                    </div>
-                </div>
             </div>`;
         return html;
     },
@@ -247,14 +243,14 @@ export default {
         // Re-fetch plugin providers each time (plugins may have been toggled
         // since last visit). If the merge pulls in new keys, re-render so the
         // dropdown reflects them before we attach any listeners.
-        const painted = Object.keys((_mergedConfig || tabConfig).providers).join();
+        const painted = providerSignature(_mergedConfig || tabConfig);
         _mergedConfig = await mergeRegistryProviders(tabConfig);
         // ...only if the merge CHANGED the set the first paint showed (D2#7),
         // and never when the user switched tabs during the await (el is the
         // persistent #settings-content) or is typing in the first paint
         // (DOM-refresh hunt 2026-09-08).
         if (ctx.isTabActive?.(this.id) === false) return;
-        if (Object.keys(_mergedConfig.providers).join() !== painted
+        if (providerSignature(_mergedConfig) !== painted
             && !editableFocused(el)) {
             const body = el.querySelector('.settings-tab-body') || el;
             body.innerHTML = this.render(ctx);

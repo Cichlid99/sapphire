@@ -6,33 +6,21 @@ import uuid
 from typing import Dict, Any, Optional, List
 
 from .llm_providers import LLMResponse
-from .llm_providers.base import BaseProvider
+from .llm_providers.base import BaseProvider, LENGTH_FINISH
 
 logger = logging.getLogger(__name__)
 
 
 def filter_to_thinking_only(content: str) -> str:
-    """
-    Extract only <think> tags, removing all other content.
-    Used for assistant messages with tool_calls to prevent premature responses.
-    """
-    if not content:
-        return ""
-    
-    think_pattern = r'<(?:seed:)?think[^>]*>.*?</(?:seed:)?think[^>]*>'
-    think_matches = re.findall(think_pattern, content, re.DOTALL | re.IGNORECASE)
-    
-    filtered = "\n\n".join(think_matches) if think_matches else ""
-    
-    # If no think tags but there's content, wrap FULL content (don't truncate!)
-    if not filtered and content:
-        filtered = f"<think>{content.strip()}</think>"
-        logger.info(f"No think tags found, wrapped full content in think block")
-    
-    if filtered != content:
-        logger.info(f"Stripped prose: {len(content)} -> {len(filtered)} chars")
-    
+    """Thinking only, prose gone: the stored form of an assistant message that
+    called a tool (its prose is a promise the tool result repeats). A reply
+    with no thinking is wrapped whole, never cut. core.think does the reading."""
+    from core import think
+    filtered = think.only(content)
+    if filtered != (content or ''):
+        logger.info(f"Stripped prose: {len(content or '')} -> {len(filtered)} chars")
     return filtered
+
 
 def strip_ui_markers(content: str, keep_img: bool = False) -> str:
     """
@@ -54,26 +42,42 @@ def strip_ui_markers(content: str, keep_img: bool = False) -> str:
     if not content:
         return content
 
-    # Pattern to match <<TYPE::data>> markers. The GALLERY marker (tile list a
-    # tool appends for the browser — see shared/gallery-marker.js) is UI-only
-    # too: the model already has the numbered URL list above it. It rides the
-    # keep_img rule for the same reason IMG does. 2026-09-09.
-    if keep_img:
-        marker_pattern = r'<<(?!IMG::)[A-Z]+::[^>]+>>\s*'
-    else:
-        marker_pattern = r'<<[A-Z]+::[^>]+>>\s*|<!--GALLERY:[\[{][^\n]*[\]}]-->\s*'
+    # The one list of browser-only markers (GALLERY tile strip, FILES row, ASK
+    # card, <<X::id>>) lives in core/ui_markers.py; keep_img keeps the ones a
+    # history-less lane must persist for the browser.
+    from core.ui_markers import UI_MARKER_RE, UI_MARKER_KEEP_IMG_RE
+    marker_pattern = UI_MARKER_KEEP_IMG_RE if keep_img else UI_MARKER_RE
 
     # Remove all markers
-    clean = re.sub(marker_pattern, '', content)
-    
+    clean = marker_pattern.sub('', content)
+
     # Log if we stripped anything
     if clean != content:
-        markers_found = re.findall(marker_pattern, content)
+        markers_found = marker_pattern.findall(content)
         logger.info(f"[CLEANUP] Stripped {len(markers_found)} UI markers from tool result for LLM context")
         for marker in markers_found:
             logger.debug(f"   - {marker.strip()[:120]}")
     
     return clean.strip()
+
+
+def bad_args_result(finish=None) -> str:
+    """The tool result for arguments that don't parse. A reply cut off at
+    max_tokens mid-arguments is its own cause: name it, or the model resends
+    the same too-long call and dies the same way."""
+    if finish in LENGTH_FINISH:
+        return ("Error: this tool call was cut off. The reply hit its max_tokens limit while "
+                "writing the arguments, so the tool did not run. Send less per call "
+                "(split large content across several calls).")
+    return "Error: Invalid JSON arguments."
+
+
+def cut_call(tool_call, tool_calls, finish) -> bool:
+    """The response's last tool call, empty-argued, on a max_tokens finish: the
+    cut landed right after its name, so '' is not a no-arg call. Running it
+    with defaults is the permissive-defaults hazard; it is a cut-off call."""
+    return (finish in LENGTH_FINISH and bool(tool_calls) and tool_call is tool_calls[-1]
+            and tool_call.get("function", {}).get("arguments") in ("", None))
 
 
 def wrap_tool_result(tool_call_id: str, function_name: str, result: str) -> Dict[str, Any]:
@@ -245,7 +249,7 @@ def _extract_tool_images(result, history=None, provider=None, function_name=None
         supports_vision = bool(provider and getattr(provider, 'supports_images', False))
         logger.info(f"[VISION-DEBUG] tool returned {len(result['images'])} image(s); "
                     f"provider={type(provider).__name__ if provider else None} "
-                    f"supports_vision={supports_vision} → {'LLM sees them' if supports_vision else 'CLIP fallback'}")
+                    f"supports_vision={supports_vision} → {'LLM sees them' if supports_vision else 'described (Settings › Images)'}")
         # Save images to DB and embed markers in text
         # Images with display_only=True are saved for user gallery but not sent to LLM
         llm_images = []
@@ -265,19 +269,22 @@ def _extract_tool_images(result, history=None, provider=None, function_name=None
                 # vision. display_only images are deliberately hidden; describing
                 # them defeats the point, and CLIP's subject-blind guesses read as
                 # "wrong image" to literal models → regeneration loops. 2026-08-09.
-                hidden_to_vibe.append(img)
+                hidden_to_vibe.append((img, img_id))
         if hidden_to_vibe:
-            # Generate a CLIP-based atmospheric description so the model still
-            # gets the "vibe" of what was captured/produced.
+            # Describe the image in words so the model still gets it — CLIP vibe or
+            # a vision provider, Settings › Images › Image describer (core.image_describe).
             vibe_parts = []
-            for img in hidden_to_vibe:
+            for img, stored_id in hidden_to_vibe:
                 try:
                     import base64 as _b64
-                    from core import vibes as _vibes
+                    from core import image_describe
                     raw = _b64.b64decode(img["data"])
-                    vibe_parts.append(_vibes.describe(raw))
+                    # A stored image keeps its description on its own row (one
+                    # describe per image, ever); a history-less lane just describes.
+                    vibe_parts.append(image_describe.for_image(stored_id, raw, store=history) if stored_id
+                                      else image_describe.describe(raw))
                 except Exception as e:
-                    logger.warning(f"[VIBES] failed to describe image: {e}")
+                    logger.warning(f"[DESCRIBE] failed to describe image: {e}")
             if vibe_parts:
                 text = (text + "\n\n" + "\n\n".join(vibe_parts)).strip()
             elif not supports_vision:
@@ -472,7 +479,7 @@ class ToolCallingEngine:
 
         return None
 
-    def execute_tool_calls(self, tool_calls, messages, history, provider: BaseProvider = None, scopes=None, allowed_tools=None, executor_snapshot=None, loop_counts=None, image_sink=None):
+    def execute_tool_calls(self, tool_calls, messages, history, provider: BaseProvider = None, scopes=None, allowed_tools=None, executor_snapshot=None, loop_counts=None, image_sink=None, finish=None):
         """
         Execute tool calls and add results to messages array AND history.
 
@@ -506,11 +513,15 @@ class ToolCallingEngine:
             # arguments='' (not '{}') when a tool has no params. Streaming got
             # this guard 2026-05-15; the engine copy never did, so agent-lane
             # no-arg calls failed with "Invalid JSON arguments". 2026-08-17.
-            try:
-                function_args = json.loads(raw_args) if raw_args not in ("", None) else {}
-            except json.JSONDecodeError:
-                logger.error(f"Failed to parse tool arguments: {raw_args!r}")
-                error_result = "Error: Invalid JSON arguments."
+            function_args = None
+            if not cut_call(tool_call, tool_calls, finish):
+                try:
+                    function_args = json.loads(raw_args) if raw_args not in ("", None) else {}
+                except json.JSONDecodeError:
+                    pass
+            if not isinstance(function_args, dict):
+                logger.error(f"Failed to parse tool arguments (finish={finish}): {raw_args!r}")
+                error_result = bad_args_result(finish)
                 # Loop-warn goes to the LLM message only — history keeps the raw error
                 # (else the warning persists and replays every future turn).
                 llm_result = error_result + self.function_manager.loop_warn_suffix(function_name, loop_counts)
@@ -522,14 +533,15 @@ class ToolCallingEngine:
                 messages.append(wrapped_msg)
 
                 if history:
-                    history.add_tool_result(tool_call["id"], function_name, error_result)
+                    history.add_tool_result(tool_call["id"], function_name, error_result, error=True)
+                tools_executed += 1     # a round the model gets back, not a hallucinated name
                 continue
 
             try:
-                function_result = self.function_manager.execute_function(function_name, function_args, scopes=scopes, allowed_tools=allowed_tools, executor_snapshot=executor_snapshot)
+                function_result, tool_ok = self.function_manager.execute_function(function_name, function_args, scopes=scopes, allowed_tools=allowed_tools, executor_snapshot=executor_snapshot, with_success=True)
             except Exception as tool_error:
                 logger.error(f"Tool execution failed for {function_name}: {tool_error}", exc_info=True)
-                function_result = f"Tool '{function_name}' failed: {str(tool_error)}"
+                function_result, tool_ok = f"Tool '{function_name}' failed: {str(tool_error)}", False
 
             # Extract images if tool returned structured result
             result_str, images = _extract_tool_images(function_result, history or image_sink, provider, function_name)
@@ -554,7 +566,7 @@ class ToolCallingEngine:
 
             if history:
                 logger.info(f"[SAVE] Saving tool result for: {function_name}")
-                history.add_tool_result(tool_call["id"], function_name, result_str, inputs=function_args)
+                history.add_tool_result(tool_call["id"], function_name, result_str, inputs=function_args, error=not tool_ok)
             else:
                 logger.debug(f"[ISOLATED] No history manager, skipping save for: {function_name}")
 
@@ -574,7 +586,9 @@ class ToolCallingEngine:
             history: History manager to save to
             provider: Optional provider for format_tool_result (Claude compatibility)
         
-        Returns tool call ID.
+        Returns (tool_call_id, tool_images, result_str, ok): result_str is the
+        browser's copy (history's form, UI markers kept); ok is the tool's own
+        verdict (function_manager with_success), never a sniff of its text.
         """
         tool_call_id = f"call_{uuid.uuid4().hex[:8]}"
         function_name = function_call_data["function_call"]["name"]
@@ -622,10 +636,10 @@ class ToolCallingEngine:
                 function_args = {}
 
         try:
-            function_result = self.function_manager.execute_function(function_name, function_args, scopes=scopes, allowed_tools=allowed_tools, executor_snapshot=executor_snapshot)
+            function_result, tool_ok = self.function_manager.execute_function(function_name, function_args, scopes=scopes, allowed_tools=allowed_tools, executor_snapshot=executor_snapshot, with_success=True)
         except Exception as tool_error:
             logger.error(f"Text-based tool failed for {function_name}: {tool_error}")
-            function_result = f"Tool '{function_name}' failed: {str(tool_error)}"
+            function_result, tool_ok = f"Tool '{function_name}' failed: {str(tool_error)}", False
 
         result_str, tool_images = _extract_tool_images(function_result, history or image_sink, provider, function_name)
         if tool_images:
@@ -642,9 +656,9 @@ class ToolCallingEngine:
         messages.append(wrapped_msg)
 
         if history:
-            history.add_tool_result(tool_call_id, function_name, result_str, inputs=function_args)
+            history.add_tool_result(tool_call_id, function_name, result_str, inputs=function_args, error=not tool_ok)
         else:
             logger.debug(f"[ISOLATED] No history manager, skipping save for: {function_name}")
 
         logger.info(f"[OK] Executed text-based tool: {function_name}")
-        return tool_call_id, tool_images
+        return tool_call_id, tool_images, result_str, tool_ok

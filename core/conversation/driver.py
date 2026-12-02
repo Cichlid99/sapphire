@@ -10,9 +10,10 @@ Bridges the pure-logic ConversationEngine to Sapphire's streaming pipeline:
 Routing voice through chat_stream (instead of the blocking chat()) is what makes
 the reply stream to the UI AND makes the LLM cancellable for real barge-in.
 
-NOTE: local audio depends on TTS streaming being enabled (chat_stream's pump only
-emits tts_chunk events then). With it off, the UI still streams but she's silent —
-a fallback (tts.speak final) is a later add. STT/stream/sink are injectable for tests.
+With Settings > TTS "Stream speech" off the pump makes the reply whole and then
+emits the same tts_chunk events, so she speaks once the reply is finished (a phone
+call's sentence split streams whatever the switch says). STT/stream/sink are
+injectable for tests.
 """
 import difflib
 import logging
@@ -140,11 +141,16 @@ class ConversationDriver:
             # / cadence turn mid-sentence (broadsword H9 ×2). Resolve the
             # active chat for the operator's own driver; if even that fails,
             # at least spare the external (phone) chats like the web routes do.
-            chat = self._chat_name
+            # The chat the live turn actually runs in, first: with a room open,
+            # the landing chat is the room while the turn ran in the Chat
+            # view's chat - the cancel found no stream, her LLM kept going and
+            # the old answer resumed after the person spoke over it (hunt 21).
+            chat = self._chat_name or getattr(self, '_turn_chat', None)
             exclude = None
             if chat is None:
                 try:
-                    chat = self.system.llm_chat.session_manager.get_active_chat_name()
+                    from core.chat.history import landing_chat
+                    chat = landing_chat(self.system.llm_chat.session_manager)   # a chat room open on the screen, else the active chat
                 except Exception:
                     chat = None
                 if chat is None:
@@ -205,6 +211,15 @@ class ConversationDriver:
         my_gen = None
         _foreign = False
         try:
+            # stt_audio: plugins read the voice while Whisper reads the words.
+            # Skipped when Discord's per-speaker bridge already holds the text
+            # (pcm is a second of placeholder silence then). A call carries
+            # someone else's voice: its own lane, so plugins can tell.
+            utterance = None
+            if not getattr(self, '_discord_pending_text', None):
+                from core.stt.utterance import heard
+                utterance = heard(pcm, rate=self.sample_rate, chat=self._chat_name,
+                                  lane='call' if self._chat_name else 'conversation')
             text = self._transcribe_fn(pcm)
             if not (text and text.strip()):
                 logger.info("[CONV] turn: no usable speech, skipping")
@@ -218,7 +233,11 @@ class ConversationDriver:
             if hook_runner.has_handlers("post_stt"):
                 import config as _config
                 stt_event = HookEvent(input=text, config=_config,
-                                      metadata={"system": self.system})
+                                      metadata={"system": self.system, "utterance": utterance})
+                if self._chat_name:
+                    # A call's own chat, not whatever the UI has open: privacy
+                    # is resolved for the chat this turn runs in.
+                    stt_event.chat_name = self._chat_name
                 hook_runner.fire("post_stt", stt_event)
                 text = stt_event.input
                 if not (text and text.strip()):
@@ -250,44 +269,82 @@ class ConversationDriver:
             publish(Events.VOICE_TURN_START, {"message_id": message_id, "user_text": text,
                                               "chat": self._chat_name, "foreign": _foreign})
 
-            stream, sid, chat = self.system.llm_chat.begin_stream(self._chat_name)
-            if self._tts_split:
-                # Phone surface: force the sentence-split pump so the first
-                # sentence synthesizes while the rest still generates. Inert
-                # when TTS streaming is globally off (pump stays disabled).
-                stream.tts_split_override = self._tts_split
-            if self._llm_timeout > 0:
-                # One silent regen if the provider never sends a first token
-                # before the read timeout — the caller only hears the tick.
-                stream.timeout_retry = 1
-                stream.on_timeout_retry = self._retry_cue
-            try:
-                armed = False    # barge-in stays blocked until AUDIO actually flows
-                for event in stream.chat_stream(text):
-                    et = event.get("type") if isinstance(event, dict) else None
-                    # D1: arm only on tts_chunk (real audio), NOT "content". Thinking
-                    # is streamed as <think>-wrapped content events with no audio, so
-                    # arming on content let a caller's talk-pause-talk cadence cancel a
-                    # reasoning model's turn during its silent thinking phase.
-                    if not armed and et == "tts_chunk":
-                        pulse_stop.set()          # her voice takes over from the pulse
-                        self.engine.arm_barge()   # she's speaking now — interruptible
-                        armed = True
-                    if et == "content":
-                        publish(Events.VOICE_TURN_CHUNK,
-                                {"message_id": message_id, "text": event.get("text", ""),
-                                 "chat": self._chat_name, "foreign": _foreign})
-                    elif et == "tts_chunk":
-                        sink.feed_chunk(event)
-                    elif et == "error":
-                        # chat_stream signals some faults as yielded events, not
-                        # raises (e.g. private-prompt block). Surface them like
-                        # any other turn failure instead of ending in silence.
-                        raise RuntimeError(event.get("text") or "stream error event")
-                    if getattr(stream, "cancel_flag", False):
-                        break
-            finally:
-                self.system.llm_chat.end_stream(sid, chat)
+            def _body():
+                # Inbox (2026-10-06): this runs when it is the chat's turn, on
+                # the inbox's drainer thread in this caller's context, and
+                # exclusive — it used to begin a NON-exclusive stream that
+                # could land on top of a live turn in the same chat.
+                # A newer utterance superseded this one while it waited in line
+                # (the caller said "hello?" twice): its turn is moot — running it
+                # would feed a stale reply into the newer turn's sink (2026-10-07).
+                if my_gen != self._turn_gen:
+                    logger.info("[CONV] queued utterance superseded before it ran — skipped")
+                    return
+                # The chat this utterance was queued on, not whatever is active
+                # when the line reaches it: a bound rail's own chat, else the
+                # active chat AT QUEUE TIME (pinned only if the pointer moved).
+                target = self._chat_name or self.system.llm_chat.queued_target(_queue_chat)
+                stream, sid, chat = self.system.llm_chat.begin_stream(target, exclusive=True)
+                self._turn_chat = chat                  # what a barge-in cancels
+                if self._tts_split:
+                    # Phone surface: force the sentence-split pump so the first
+                    # sentence synthesizes while the rest still generates, whatever
+                    # the global streaming switch says (dead air on a call otherwise).
+                    stream.tts_split_override = self._tts_split
+                if self._chat_name:
+                    # A phone call or a bot's channel is elsewhere: Settings >
+                    # Voice > Play speech here does not govern this stream.
+                    stream.tts_plays_here = False
+                if self._llm_timeout > 0:
+                    # One silent regen if the provider never sends a first token
+                    # before the read timeout — the caller only hears the tick.
+                    stream.timeout_retry = 1
+                    stream.on_timeout_retry = self._retry_cue
+                try:
+                    armed = False    # barge-in stays blocked until AUDIO actually flows
+                    # Play speech here off on the local/browser sink: no audio
+                    # will come this turn. The pulse covers the wait for her
+                    # first token and stops there; nothing to barge into, so
+                    # the turn stays unarmed and ends on its own. 2026-10-17.
+                    from core.tts.tts_client import local_playback_on
+                    muted_here = not self._chat_name and not local_playback_on()
+                    for event in stream.chat_stream(text):
+                        et = event.get("type") if isinstance(event, dict) else None
+                        # D1: arm only on tts_chunk (real audio), NOT "content". Thinking
+                        # is streamed as <think>-wrapped content events with no audio, so
+                        # arming on content let a caller's talk-pause-talk cadence cancel a
+                        # reasoning model's turn during its silent thinking phase.
+                        if not armed and et == "tts_chunk":
+                            pulse_stop.set()          # her voice takes over from the pulse
+                            self.engine.arm_barge()   # she's speaking now — interruptible
+                            armed = True
+                        if muted_here and et == "content" and not pulse_stop.is_set():
+                            pulse_stop.set()          # she answered; the answer plays elsewhere
+                        if et == "content":
+                            publish(Events.VOICE_TURN_CHUNK,
+                                    {"message_id": message_id, "text": event.get("text", ""),
+                                     "chat": self._chat_name, "foreign": _foreign})
+                        elif et == "tts_chunk":
+                            sink.feed_chunk(event)
+                        elif et == "error":
+                            # chat_stream signals some faults as yielded events, not
+                            # raises (e.g. private-prompt block). Surface them like
+                            # any other turn failure instead of ending in silence.
+                            raise RuntimeError(event.get("text") or "stream error event")
+                        if getattr(stream, "cancel_flag", False):
+                            break
+                finally:
+                    self.system.llm_chat.end_stream(sid, chat)
+                    if getattr(self, '_turn_chat', None) == chat:
+                        self._turn_chat = None
+
+            from core.chat import inbox
+            _queue_chat = self._chat_name or _active or ''
+            if _queue_chat:
+                # (a bound rail's own chat, else the active chat right now)
+                inbox.turn(_queue_chat, _body, source='conversation', lane='now', text=text)
+            else:
+                _body()
         except Exception as e:
             logger.error(f"[CONV] streaming turn failed: {e}")
             # Spoken failure cue: a dead provider must not read as a hung line.

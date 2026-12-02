@@ -2,7 +2,7 @@
 import { getInitData, refreshInitData } from '../shared/init-data.js';
 import { uploadAvatar, checkAvatar } from '../shared/settings-api.js';
 import { avatarUrl } from '../shared/persona-api.js';
-import { fetchWithTimeout } from '../shared/fetch.js';
+import { fetchWithTimeout, errWords } from '../shared/fetch.js';
 import { setupModalClose } from '../shared/modal.js';
 import * as ui from '../ui.js';
 
@@ -55,10 +55,12 @@ export function initUserProfile() {
     }
 
     // Set initial state from cached init data
-    loadInitial();
+    refreshProfileBadge();
 }
 
-async function loadInitial() {
+// Paint the nav badge from init data: boot, and whenever the name may have
+// changed elsewhere (the setup wizard's You step, main.js fullResync).
+export async function refreshProfileBadge() {
     try {
         const data = await getInitData();
         currentUsername = data.settings?.DEFAULT_USERNAME || 'Human Protagonist';
@@ -119,7 +121,7 @@ async function openModal() {
         modal.style.display = '';
     } catch (e) {
         console.warn('[Profile] Failed to open:', e);
-        ui.showToast('Failed to load profile', 'error');
+        ui.showToast(`Couldn't load profile. ${errWords(e, 'Try again.')}`, 'error');
     }
 }
 
@@ -151,7 +153,8 @@ async function saveUsername() {
         updateInitialBadge(name, avatarCheck.exists ? avatarCheck.path : null);
         refreshInitData();
     } catch (e) {
-        console.warn('[Profile] Save username failed:', e);
+        usernameInput.value = currentUsername;
+        ui.showToast(`Name not saved: ${e.message}`, 'error');
     }
 }
 
@@ -191,7 +194,7 @@ async function saveTimezone() {
         });
         refreshInitData();
     } catch (e) {
-        console.warn('[Profile] Save timezone failed:', e);
+        ui.showToast(`Time zone not saved: ${e.message}`, 'error');
     }
 }
 
@@ -210,6 +213,6 @@ async function saveDefaultPersona() {
         }
         refreshInitData();
     } catch (e) {
-        console.warn('[Profile] Save default persona failed:', e);
+        ui.showToast(`Default persona not saved: ${e.message}`, 'error');
     }
 }

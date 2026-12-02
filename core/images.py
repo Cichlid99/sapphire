@@ -29,6 +29,7 @@ import io
 import json
 import logging
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -155,7 +156,20 @@ def _session_manager():
     return get_system().llm_chat.session_manager
 
 
+_EXT = re.compile(r'\.(jpe?g|png|webp|gif)$', re.I)
+
+
 def _chat_image(image_id) -> Resolved:
+    try:
+        return _chat_image_as(image_id)
+    except ImageError:
+        bare = _EXT.sub('', image_id)
+        if bare == image_id:
+            raise
+        return _chat_image_as(bare)                # img:1ae699735605.jpg: the id with a file ending tacked on (2026-10-16)
+
+
+def _chat_image_as(image_id) -> Resolved:
     row = None
     try:
         row = _session_manager().get_tool_image(image_id)
@@ -176,6 +190,11 @@ def _scope():
 
 
 def _library():
+    from core.plugin_loader import plugin_loader
+    if not plugin_loader.switched_on('mindpalace'):
+        # Importing the palace with its switch off ran its registrations
+        # under the other engine (migration hunt 2026-11-01, D1).
+        raise ImageError("doc:N pictures live in Mind Palace, which is off")
     from plugins.mindpalace.tools import library
     return library
 
@@ -315,7 +334,8 @@ def gallery(title, entries, *, view=True):
             continue
         item.update({k: e[k] or '' for k in ('full', 'title', 'page') if k in e})
         items.append(item)
-    marker = "<!--GALLERY:" + json.dumps({'title': title, 'items': items}) + "-->"
+    from core.ui_markers import widget
+    marker = widget('GALLERY', {'title': title, 'items': items})
     if not view:
         return [], marker
     if len(entries) == 1:
@@ -331,6 +351,24 @@ def gallery(title, entries, *, view=True):
 
 
 # ── contract ─────────────────────────────────────────────────────────────────
+
+def wire_safe(data: str, media_type: str) -> tuple:
+    """(base64, media type) an OpenAI-shaped server can decode. LM Studio refuses WebP
+    with "'url' field must be a base64 encoded image", while JPEG, PNG and GIF pass, and
+    the stored image stays as it came. Unreadable data goes on as it is: the server's
+    refusal says more than a guess here would."""
+    if 'webp' not in str(media_type).lower():
+        return data, media_type
+    try:
+        img = _open(base64.b64decode(data))
+        alpha = img.mode in ('RGBA', 'LA', 'P') and img.convert('RGBA').getextrema()[3][0] < 255
+        out = io.BytesIO()
+        img.convert('RGBA').save(out, 'PNG') if alpha else img.convert('RGB').save(out, 'JPEG', quality=90)
+        return base64.b64encode(out.getvalue()).decode('ascii'), 'image/png' if alpha else 'image/jpeg'
+    except Exception as e:
+        logger.warning(f"[IMAGES] couldn't convert a WebP for the wire: {e}")
+        return data, media_type
+
 
 def result(text, images=(), display_only=False) -> dict:
     """The tool-return contract. `images` = raw bytes (jpeg/png/…)."""

@@ -3,7 +3,11 @@
 import { fetchAIConfigData, renderAIConfig, wireAIConfig, readAIConfig } from './ai-config.js';
 import { renderCronTrigger, wireCronTrigger, readCronTrigger } from './trigger-cron.js';
 import { renderEventTrigger, wireEventTrigger, readEventTrigger } from './trigger-event.js';
-import { setupModalClose } from '../modal.js';
+import { fetchDevices, renderDeviceAction, wireDeviceAction, readDeviceAction } from './device-action.js';
+import { setupModalClose, escapeHtml } from '../modal.js';
+// One quote-safe escaper (modal.js): these copies didn't escape quotes, and
+// two of them fill value="..." (2026-10-27).
+const _esc = (str) => (str ? escapeHtml(String(str)) : '');
 
 const EMOJI_PICKS = [
     '\u2764\uFE0F', '\uD83E\uDE77', '\uD83E\uDDE1', '\uD83D\uDC9B', '\uD83D\uDC9A', '\uD83D\uDC99', '\uD83D\uDC9C',
@@ -22,6 +26,7 @@ const TYPE_CONFIG = {
     daemon:    { label: 'Daemon', blurb: 'Daemons respond to external events \u2014 a Discord message, a sensor alert, or any event source plugin.', trigger: 'event', hasEmoji: true },
     webhook:   { label: 'Webhook', blurb: 'Webhooks listen for HTTP requests and trigger Sapphire when called from external services.', trigger: 'event', hasEmoji: false },
 };
+const IDLE_CONFIG = { label: 'Idle Heartbeat', blurb: 'Idle Heartbeats wake Sapphire once you have been quiet a while - her own nudge to check in. Put {quiet} in the message to tell her how long.', trigger: 'cron', hasEmoji: true };
 
 /**
  * Open the unified trigger editor modal
@@ -32,24 +37,31 @@ const TYPE_CONFIG = {
 export async function openTriggerEditor(task, type, callbacks = {}) {
     document.querySelector('.sched-editor-overlay')?.remove();
 
-    const config = TYPE_CONFIG[type];
-    if (!config) { console.error('Unknown trigger type:', type); return; }
-
     const isEdit = !!task;
     const t = task || {};
+    // An Idle Heartbeat: a heartbeat that waits for the person's quiet
+    const isIdle = type === 'heartbeat' && (!!callbacks.idle || (t.idle_minutes || 0) > 0);
+    const config = isIdle ? IDLE_CONFIG : TYPE_CONFIG[type];
+    if (!config) { console.error('Unknown trigger type:', type); return; }
 
     // Set defaults for new items
     if (!isEdit) {
+        if (isIdle) {
+            t.idle_minutes = 60; t.idle_backoff = true; t.emoji = t.emoji || '\uD83D\uDCA4';
+            t.initial_message = t.initial_message || "It's been quiet for {quiet}. Check in if it feels right.";
+        }
         if (type === 'heartbeat') { t.tts_enabled = false; t.emoji = t.emoji || '\u2764\uFE0F'; }
         if (type === 'daemon') { t.emoji = t.emoji || '\uD83D\uDCE1'; }
     }
 
-    // Fetch AI config data
-    const aiData = await fetchAIConfigData();
+    // Fetch AI config data (+ the device list: a Task may run a device action instead of a chat)
+    const canDevice = type === 'task';
+    const [aiData, devices] = await Promise.all([fetchAIConfigData(), canDevice ? fetchDevices() : []]);
+    const runsDevice = canDevice && !!(t.device_action && t.device_action.device);
 
     // Build trigger section
     const triggerHTML = config.trigger === 'cron'
-        ? renderCronTrigger(t, { isHeartbeat: type === 'heartbeat' })
+        ? renderCronTrigger(t, { isHeartbeat: type === 'heartbeat', isIdle })
         : renderEventTrigger(t, { type });
 
     // Build AI config section
@@ -63,7 +75,7 @@ export async function openTriggerEditor(task, type, callbacks = {}) {
             <div class="sched-editor-header">
                 ${config.hasEmoji ? `
                 <div class="sched-hb-emoji-wrap" id="sched-hb-emoji-wrap">
-                    <span class="sched-hb-emoji-btn" id="sched-hb-emoji-btn" title="Pick emoji">${t.emoji || '\u2764\uFE0F'}</span>
+                    <span class="sched-hb-emoji-btn" id="sched-hb-emoji-btn" title="Pick emoji">${_esc(t.emoji) || '\u2764\uFE0F'}</span>
                 </div>` : ''}
                 <h3>${isEdit ? 'Edit' : 'New'} ${config.label}</h3>
                 <div style="flex:1"></div>
@@ -77,14 +89,23 @@ export async function openTriggerEditor(task, type, callbacks = {}) {
                     <label>${config.label} Name</label>
                     <input type="text" id="ed-name" value="${_esc(t.name || '')}" placeholder="${_placeholderForType(type)}">
                 </div>
+                ${canDevice ? `
+                <div class="sched-field sched-runs">
+                    <label>Runs</label>
+                    <label><input type="radio" name="ed-runs" value="chat" ${runsDevice ? '' : 'checked'}> Chat <span class="text-muted">— Sapphire gets a message</span></label>
+                    <label><input type="radio" name="ed-runs" value="device" ${runsDevice ? 'checked' : ''}> Device <span class="text-muted">— one device action, no AI</span></label>
+                </div>` : ''}
+                <div id="ed-chat-block" ${runsDevice ? 'style="display:none"' : ''}>
                 <div class="sched-field">
                     <label>${_messageLabel(type)} <span class="help-tip" data-tip="${_messageTip(type)}">?</span></label>
                     <textarea id="ed-message" rows="2" placeholder="${_messageHintForType(type)}">${_esc(t.initial_message || '')}</textarea>
                 </div>
+                </div>
+                ${canDevice ? `<div id="ed-device-block" ${runsDevice ? '' : 'style="display:none"'}>${renderDeviceAction(t, devices)}</div>` : ''}
 
                 ${triggerHTML}
                 ${config.trigger === 'event' ? '<hr class="sched-divider" style="margin-top:20px">' : ''}
-                ${aiHTML}
+                <div id="ed-ai-block" ${runsDevice ? 'style="display:none"' : ''}>${aiHTML}</div>
             </div>
             <div class="sched-editor-footer">
                 <button class="btn-sm" data-action="close">Cancel</button>
@@ -143,12 +164,32 @@ export async function openTriggerEditor(task, type, callbacks = {}) {
     // Wire AI config
     wireAIConfig(modal, t, aiData);
 
+    // Chat / Device radio: the device side hides the message + AI accordions
+    const runsAs = () => modal.querySelector('input[name="ed-runs"]:checked')?.value || 'chat';
+    if (canDevice) {
+        wireDeviceAction(modal, t);
+        modal.querySelectorAll('input[name="ed-runs"]').forEach(r => r.addEventListener('change', () => {
+            const dev = runsAs() === 'device';
+            modal.querySelector('#ed-chat-block').style.display = dev ? 'none' : '';
+            modal.querySelector('#ed-ai-block').style.display = dev ? 'none' : '';
+            modal.querySelector('#ed-device-block').style.display = dev ? '' : 'none';
+        }));
+    }
+
     // Save
     modal.querySelector('#ed-save')?.addEventListener('click', async () => {
         const name = modal.querySelector('#ed-name')?.value?.trim();
         if (!name) { alert('Name is required'); return; }
 
-        const aiConfig = readAIConfig(modal);
+        const device = canDevice && runsAs() === 'device';
+        let deviceAction = {};
+        if (device) {
+            deviceAction = readDeviceAction(modal);
+            if (!deviceAction.device || !deviceAction.capability || !deviceAction.action) {
+                alert('Pick a device, a capability and an action'); return;
+            }
+        }
+        const aiConfig = device ? {} : readAIConfig(modal);
 
         let triggerConfig;
         if (config.trigger === 'cron') {
@@ -162,7 +203,8 @@ export async function openTriggerEditor(task, type, callbacks = {}) {
         const data = {
             name,
             type,
-            initial_message: modal.querySelector('#ed-message')?.value?.trim() || '',
+            initial_message: device ? '' : (modal.querySelector('#ed-message')?.value?.trim() || ''),
+            ...(canDevice ? { device_action: deviceAction } : {}),
             heartbeat: type === 'heartbeat',  // backward compat
             emoji: selectedEmoji || t.emoji || '',
             ...triggerConfig,
@@ -243,9 +285,3 @@ function _messageHintForType(type) {
     }
 }
 
-function _esc(str) {
-    if (!str) return '';
-    const div = document.createElement('div');
-    div.textContent = str;
-    return div.innerHTML;
-}

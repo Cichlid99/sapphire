@@ -25,6 +25,7 @@ def _compat(model='m', base_url='https://x.invalid/v1'):
     p.base_url, p.model, p.config, p.api_key = base_url, model, {}, 'k'
     p.request_timeout, p.health_check_timeout = 5.0, 1.0
     p._client = MagicMock()
+    p._client.with_options.return_value = p._client     # the probe runs on a no-retry view of the same client
     return p
 
 
@@ -167,7 +168,11 @@ def test_custom_edit_form_exposes_the_health_timeout():
 
 def test_drag_reorder_writes_the_tab_snapshot():
     drag = LLM_JS[LLM_JS.index('initProviderDragDrop('):]
-    assert "ctx.commit('LLM_FALLBACK_ORDER', order)" in drag[:600]   # U1 (b): via the commit helper now
+    # U1 (b): via the commit helper; 2026-11-08 it commits the order the
+    # server STORED (merged with providers this page never drew)
+    assert "_commitOrder(ctx, await updateFallbackOrder(order), order)" in drag[:600]
+    helper = LLM_JS[LLM_JS.index('function _commitOrder('):][:400]
+    assert "ctx.commit('LLM_FALLBACK_ORDER', stored)" in helper
 
 
 def test_preset_switch_clears_the_typed_key():
@@ -182,7 +187,6 @@ def test_preset_switch_clears_the_typed_key():
 # ═════════════════════════════════════════════════════════════════════════════
 
 LLM_PROVIDERS_JS = (ROOT / 'interfaces/web/static/shared/llm-providers.js').read_text(encoding='utf-8')
-WIZARD_JS = (ROOT / 'interfaces/web/static/core-ui/setup-wizard/tabs/llm.js').read_text(encoding='utf-8')
 CHAT_MANAGE_JS = (ROOT / 'interfaces/web/static/views/chat-manage.js').read_text(encoding='utf-8')
 
 
@@ -248,12 +252,8 @@ def test_core_openai_card_has_no_dead_disable_thinking_toggle():      # U15
     assert "const isOpenAITemplate = config.template === 'openai';" in LLM_PROVIDERS_JS
 
 
-def test_wizard_puts_fail_loudly():                                    # U9
-    assert "import { showToast } from '../../../shared/toast.js';" in WIZARD_JS
-    assert WIZARD_JS.count('await updateProvider(') == 2 and WIZARD_JS.count('} catch (err) {') >= 2
-    assert 'if (!settings.LLM_PROVIDERS) settings.LLM_PROVIDERS = {};' in WIZARD_JS.split('// Config field changes')[1]
-
-
 def test_compress_modal_forgets_providers_on_change():                # U6
-    assert "eventBus.on(eventBus.Events.SETTINGS_CHANGED" in CHAT_MANAGE_JS
-    assert "_llmCache = null;" in CHAT_MANAGE_JS.split('eventBus.Events.SETTINGS_CHANGED')[1][:200]
+    # No roster to forget: the shared dialog reads providers every time it opens.
+    modal = (ROOT / 'interfaces/web/static/shared/compress-modal.js').read_text(encoding='utf-8')
+    assert "fetch('/api/llm/providers')" in modal.split('openCompressModal')[1]
+    assert '_llmCache' not in CHAT_MANAGE_JS and '_llmCache' not in modal

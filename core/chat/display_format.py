@@ -8,6 +8,7 @@ specific route file that consumes it. The single producer is the GET
 frontend's `parseContent` in `interfaces/web/static/ui-parsing.js`.
 """
 from typing import Any, Dict, List
+from core.chat.llm_errors import is_error_row
 
 
 def format_messages_for_display(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -51,6 +52,11 @@ def format_messages_for_display(messages: List[Dict[str, Any]]) -> List[Dict[str
             result["metadata"] = block["metadata"]
         if block.get("persona"):
             result["persona"] = block["persona"]
+        if block.get("speaker"):
+            result["speaker"] = block["speaker"]
+            result["name"] = block.get("name")
+        if block.get("compressed"):
+            result["compressed"] = True
         return result
 
     for msg in messages:
@@ -110,6 +116,9 @@ def format_messages_for_display(messages: List[Dict[str, Any]]) -> List[Dict[str
             }
             if msg.get("persona"):
                 user_msg["persona"] = msg["persona"]
+            if msg.get("speaker"):
+                user_msg["speaker"] = msg["speaker"]
+                user_msg["name"] = msg.get("name")
 
             if isinstance(content, list):
                 text_parts: List[str] = []
@@ -148,12 +157,43 @@ def format_messages_for_display(messages: List[Dict[str, Any]]) -> List[Dict[str
             display_messages.append(user_msg)
 
         elif role == "assistant":
+            # A room (core/rooms.py, 2026-10-11): a line from a different
+            # speaker is a bubble of its own, with its own face and name -
+            # the roll-up folded every bot of a round into one bubble.
+            if current_block is not None and msg.get("speaker") \
+                    and current_block.get("speaker") != msg.get("speaker"):
+                display_messages.append(finalize_block(current_block))
+                current_block = None
+            # A failed turn's row is a bubble of its own: folded in, its
+            # metadata took over the block and painted the tool step before
+            # it (real results) as the failure.
+            if current_block is not None and is_error_row(msg):
+                display_messages.append(finalize_block(current_block))
+                current_block = None
             if current_block is None:
                 current_block = {
                     "role": "assistant",
                     "parts": [],
                     "timestamp": msg.get("timestamp"),
                 }
+                if msg.get("speaker"):
+                    current_block["speaker"] = msg["speaker"]
+                    current_block["name"] = msg.get("name")
+
+            # A room line's footnote (core/rooms.py, 2026-10-12): the tools the
+            # seat used that turn, before her words like a chat's own tool rows.
+            # A local seat's carry inputs and results (they ran here); a guest's
+            # are names only (they ran on her box, where the results stay). No
+            # tool_call_id: the x button would try to remove a row that is not here.
+            for t in msg.get("tools") or []:
+                if not isinstance(t, dict) or not t.get("name"):
+                    continue
+                part = {"type": "tool_result", "name": t["name"], "tool_call_id": None,
+                        "result": t["result"] if t.get("result") is not None
+                        else "(ran on her machine; the result stays there)"}
+                if isinstance(t.get("args"), dict) and t["args"]:
+                    part["inputs"] = t["args"]
+                current_block["parts"].append(part)
 
             content = msg.get("content", "")
             if content:
@@ -167,6 +207,9 @@ def format_messages_for_display(messages: List[Dict[str, Any]]) -> List[Dict[str
 
             if msg.get("persona") and "persona" not in current_block:
                 current_block["persona"] = msg["persona"]
+
+            if msg.get("compressed"):
+                current_block["compressed"] = True
 
             if msg.get("tool_calls"):
                 for tc in msg.get("tool_calls", []):
@@ -194,6 +237,8 @@ def format_messages_for_display(messages: List[Dict[str, Any]]) -> List[Dict[str
 
             if "tool_inputs" in msg:
                 tool_part["inputs"] = msg["tool_inputs"]
+            if msg.get("tool_error"):
+                tool_part["error"] = True      # drawn red after the swap too (ui-parsing buildToolResult)
 
             current_block["parts"].append(tool_part)
 

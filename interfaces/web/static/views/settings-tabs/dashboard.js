@@ -6,6 +6,7 @@
 import * as ui from '../../ui.js';
 import { listStorePlugins } from '../../shared/store-api.js';
 import { isSafeHref } from '../../shared/url-safety.js';
+import { responseError } from '../../shared/fetch.js';
 
 let updateStatus = null;
 
@@ -164,6 +165,11 @@ export default {
         checkForUpdate(el);
         loadComponentStatus(el);
         loadPluginSpotlight(el);
+        // an open page follows the daily refresh: ask again each hour, and stop once this page is gone
+        if (!el._spotTimer) el._spotTimer = setInterval(() => {
+            if (el.isConnected) loadPluginSpotlight(el);
+            else { clearInterval(el._spotTimer); el._spotTimer = null; }
+        }, 60 * 60_000);
         loadMetrics(el, ctx);
         loadMissingDeps(el, ctx);
         checkLastUpdateResult();
@@ -367,7 +373,7 @@ let _panelRegistry = [];
 async function _fetchUserPanels() {
     try {
         const res = await fetch('/api/dashboard/widgets');
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) throw await responseError(res);
         const data = await res.json();
         return data.panels || [];
     } catch (e) {
@@ -394,8 +400,7 @@ async function _saveUserPanels(panels) {
         body,
     });
     if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.detail || `HTTP ${res.status}`);
+        throw await responseError(res);
     }
 }
 
@@ -554,7 +559,8 @@ async function _persistOrder(el) {
 }
 
 async function _deletePanel(instance_id) {
-    const el = _editEl || document.querySelector('[data-view="settings"]') || document;
+    // `[data-view="settings"]` matched the NAV RAIL item, never the view (found 2026-10-22)
+    const el = _editEl || document.getElementById('view-settings') || document;
     const panels = await _fetchUserPanels();
     const next = panels.filter(p => p.instance_id !== instance_id);
     if (next.length === panels.length) return;
@@ -743,7 +749,7 @@ async function openWidgetSettings(el, instance_id) {
 
 
 async function _resizePanel(instance_id, size) {
-    const el = _editEl || document.querySelector('[data-view="settings"]') || document;
+    const el = _editEl || document.getElementById('view-settings') || document;
     const panels = await _fetchUserPanels();
     const target = panels.find(p => p.instance_id === instance_id);
     if (!target || target.size === size) return;
@@ -782,11 +788,10 @@ async function mountPanels(el) {
         toast: (msg, kind) => ui.showToast(msg, kind),
         listStorePlugins,
         pollForRestart: () => setTimeout(() => pollForRestart(), 2000),
+        // Bubbles to whichever shell holds the tab (the Settings page's root, or the
+        // setup view); the old lookup by `.settings-view` class found nothing elsewhere.
         navigateSettingsTab: (tab) => {
-            const settingsView = el.closest('.settings-view') || el.closest('[data-view="settings"]');
-            if (settingsView) {
-                settingsView.dispatchEvent(new CustomEvent('settings-navigate', { detail: { tab }, bubbles: true }));
-            }
+            el.dispatchEvent(new CustomEvent('settings-navigate', { detail: { tab }, bubbles: true }));
         },
         openWidgetSettings: (instance_id) => openWidgetSettings(el, instance_id),
     };
@@ -1055,7 +1060,7 @@ async function loadSystemInfo(el) {
     const nameEl = el.querySelector('#dash-hero-name');
     try {
         const res = await fetch('/api/dashboard/system-info');
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!res.ok) throw await responseError(res);
         const d = await res.json();
         if (typeof d.disk_pct === 'number') {
             _moodSignals.diskPct = d.disk_pct;
@@ -1271,10 +1276,7 @@ async function loadMissingDeps(el, ctx) {
         `).join('');
         list.querySelectorAll('.dash-deps-fix').forEach(btn => {
             btn.addEventListener('click', () => {
-                const settingsView = el.closest('.settings-view') || el.closest('[data-view="settings"]');
-                if (settingsView) {
-                    settingsView.dispatchEvent(new CustomEvent('settings-navigate', { detail: { tab: 'plugins' }, bubbles: true }));
-                }
+                el.dispatchEvent(new CustomEvent('settings-navigate', { detail: { tab: 'plugins' }, bubbles: true }));
             });
         });
     } catch { card.style.display = 'none'; }
@@ -1312,7 +1314,7 @@ async function loadMetrics(el, ctx) {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ enabled: cb.checked })
                 });
-                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                if (!r.ok) throw await responseError(r);
                 ctx?.commit?.('METRICS_ENABLED', cb.checked);   // the route writes this settings key server-side
                 loadMetricsData(metricsEl, cb.checked);
             } catch { cb.checked = !cb.checked; }

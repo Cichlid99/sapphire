@@ -168,6 +168,10 @@ Called once when the plugin loads. If the scheduler isn't ready yet (early boot)
 
 Called when the plugin unloads (toggle off, hot-reload, shutdown). Clean up threads, close connections.
 
+### on_settings_saved(settings) — optional
+
+Called after the user saves this plugin's settings, with the full effective settings dict. Without it, a value your daemon read in `start()` stays frozen until the next reload. Errors are logged, never raised into the save.
+
 ---
 
 ## Emitting Events
@@ -232,7 +236,7 @@ Contract and behavior:
   reach the model or the chat — they're skipped, not stringified.
 - **Vision gate:** the image is sent to the model only if the task's provider supports
   vision. For OpenAI-compatible / Anthropic-compatible custom providers, enable the
-  **👁 vision** checkbox on the provider (Settings → LLM). Non-vision providers get a
+  **Vision model — can see images** checkbox on the provider (Settings → LLM). Non-vision providers get a
   text description of the image instead (local, no network).
 - **Persistence:** the image is stored once in the chat DB and shown in history via a
   marker — the base64 is *not* re-sent every turn, so it won't bloat the chat.
@@ -296,18 +300,23 @@ Daemons survive hot-reload — `stop()` is called before unload, then `start()` 
 
 | Plugin | Event Source | What It Does |
 |--------|------------|--------------|
-| `plugins/telegram/` | `telegram_message` | Telethon client, listens for incoming messages via asyncio event loop |
-| `plugins/discord/` | `discord_message` | py-cord bot, listens for channel messages (also voice, presence, proactive schedules) |
-| `plugins/email/` | `email_message` | IMAP polling (configurable interval), checks for UNSEEN mail |
-| `plugins/mcp_client/` | — | MCP server connections (daemon without event sources) |
+| `core/plugins/telegram/` | `telegram_message` | Telethon client, listens for incoming messages via asyncio event loop |
+| `core/plugins/discord/` | `discord_message` | py-cord bot, listens for channel messages (also voice, presence, proactive schedules) |
+| `core/plugins/email/` | `email_message` | IMAP polling (configurable interval), checks for UNSEEN mail |
+| `core/plugins/mcp_client/` | — | MCP server connections (daemon without event sources) |
 
 ---
+
+## Firing one task of your own
+
+`emit_daemon_event` hands an event to every task listening to a source. To fire ONE task you own (a clock inside your daemon reaching a task's own time), use `plugin_loader.fire_task(task_id, payload, plugin="<your name>")`: it skips the message filter, refuses a realtime rule, and routes the answer to your reply handler. `plugin_loader.tasks_for_source(source)` lists the tasks on one of your sources; `tasks_matching(source, event)` those whose filter passes.
 
 ## Reference for AI
 
 DAEMON SYSTEM:
 - Plugin declares `capabilities.daemon` with `entry` (module path) and `event_sources` (what events it emits)
-- Module exports `start(plugin_loader, settings)` and `stop()`
+- Module exports `start(plugin_loader, settings)` and `stop()`; optional `on_settings_saved(settings)` runs after each settings save (full effective dict) — else values read in start() stay frozen until reload
+- Event source entry: `{name, label, description?, filter_fields?, task_fields?, realtime?}` (description = help text in the Triggers UI)
 - Daemon thread listens for external events, calls `plugin_loader.emit_daemon_event(source_name, json_payload)`
 - Scheduler finds tasks matching source, fires them with event data as context
 - Reply handlers route LLM responses back to source platform
@@ -317,3 +326,4 @@ DAEMON SYSTEM:
 - `realtime: true` on an event source = gate-only: `emit_daemon_event` fires NO tasks; the daemon reads gates via `active_daemon_accounts(source)` + `get_enabled_daemon_task(source, account, payload)` (most-specific filter wins, no match => decline the session)
 - Lifecycle: start on load, stop on unload, survives hot-reload
 - Images: add `"images": [{"data": <base64>, "media_type": "image/png"}]` to the payload — sent to vision-capable providers (gated on the provider's vision support), stored once in the chat DB via a marker (no per-turn replay bloat); max 8 images, 10 MB each, png/jpeg/gif/webp
+- `plugin_loader.fire_task(task_id, payload, plugin=name)` fires one task of your own (no filter, never a realtime rule); `tasks_for_source(source)`, `tasks_matching(source, event)` list them.

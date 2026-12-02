@@ -4,14 +4,20 @@ You've installed Sapphire and opened it in your browser. The setup wizard walks 
 
 ## Phase 1: Setup Wizard
 
-On first launch, the wizard walks four steps:
+On first launch the wizard opens full-screen (later: Settings → System → Run Setup Wizard). Press **I understand** on the welcome page, then pick the kind of setup:
 
-1. **Voice** — This is where you turn voice on. Pick a speech-to-text provider (local Faster Whisper or cloud), a text-to-speech provider (local Kokoro or ElevenLabs), and enable the wake word if you want hands-free "hey sapphire". Leave everything Disabled for a text-only install. Full details: [VOICE.md](VOICE.md).
-2. **Audio** — Choose and test your microphone and speakers.
-3. **AI Brain** — Choose an LLM (local or cloud), enter its key or URL, and hit **Test Connection** to verify it responds.
-4. **Identity** — Your name and timezone, so the AI knows who it's talking to and when.
+**Easy** — one page. Sapphire looks at this computer and shows what she picked: her brain (the Sapphire Launcher's LLM, or whichever LLM answers), her voice (Kokoro when a graphics card has room for it, about 2 GB free; else Piper on the processor), her ears (Whisper) and the wake word (on, when there is a microphone). Each row has a **Change** button that unfolds the real settings under it, and a **Test** button where this computer has speakers or a microphone to test with (the brain's Test is always there). Add your name, check the time zone, and press **Finish**: downloads carry on in the background and show in the notification center. Every row has a light (green works, yellow is being set up, red failed, grey waits for Finish) and a **Test** button: her LLM says hello, her voice speaks (a test tone until she has one), her ears turn a few seconds into words, and the wake word waits for you to say it. The ears test listens on the Sapphire computer's own microphone, so that computer says so first ("I am going to listen to your microphone in 3 seconds", then three beeps), and gives a ping and "Done" when the microphone is closed; the Ears row glows yellow during the warning and red while it listens. Run Easy again later and it shows what you have set, with her pick offered beside any row that differs (**Use it**): nothing changes unless you click.
 
-If you skip the wizard, everything is reachable later: LLM in Settings → LLM, voice in Settings → TTS / STT / Wakeword (see [VOICE.md](VOICE.md)).
+**Advanced** — every choice, step by step. The required lane first, then a gate, then the optional parts:
+
+1. **You** — your name and timezone, so the AI knows who it's talking to and when.
+2. **Brain** — choose an LLM (local or cloud), enter its key or URL, and hit **Test Connection** to verify it responds.
+3. **Voice** — her voice (text-to-speech), her ears (speech-to-text) and the wake word, each a row of provider cards with everything else under Advanced. Leave them off for a text-only install. Full details: [VOICE.md](VOICE.md).
+4. **Audio** — choose and test your microphone and speakers. (Docker has no Audio step: the browser does the audio. A managed install skips Voice and Audio.)
+
+Finish there, or carry on: **Plugins** (the featured ones, on unless you untick them), **Look** (theme, font, background) and **What next** (where everything lives). Provider switches and model downloads run as jobs with rows in the notification center; the wizard shows them too.
+
+If you press Skip for now, the wizard opens again at every start until you press Finish, and everything is reachable in the meantime: LLM in Settings → LLM, voice in Settings → TTS / STT / Wakeword (see [VOICE.md](VOICE.md)).
 
 ### LLM Options
 
@@ -25,10 +31,11 @@ If you skip the wizard, everything is reachable later: LLM in Settings → LLM, 
 | **OpenAI** (cloud) | Conversations sent to OpenAI | API key | General purpose |
 | **Gemini** (cloud) | Conversations sent to Google | API key | Fast, multimodal |
 | **Fireworks** (cloud) | Conversations sent to Fireworks | API key | Fast, open models |
+| **OpenCode Go / Zen** (cloud) | Conversations sent to OpenCode | API key (Go: $10/mo subscription, Zen: credits; both list free models) | Many open models behind one key |
 
-Claude, OpenAI, and Gemini are built in. LM Studio, Ollama, Fireworks, and many more are one click away as curated presets in Settings → LLM.
+Claude, OpenAI, and Gemini are built in. LM Studio, Ollama, Fireworks, OpenCode, and many more are one click away as curated presets in Settings → LLM. (OpenCode Go is marketed for coding agents — read their terms before leaning on it for a companion.)
 
-Local: Install [LM Studio](https://lmstudio.ai/) or [Ollama](https://ollama.com/), load a model, enable the API. Sapphire connects automatically.
+Local: Install [LM Studio](https://lmstudio.ai/) or [Ollama](https://ollama.com/), load a model, enable the API. LM Studio is connected out of the box (port 1234). For Ollama, add it once in Settings → LLM → **+ Add Provider** and pick its preset.
 
 Cloud: Get an API key from the provider and enter it in the provider's **API Key** field in Settings → LLM.
 
@@ -75,7 +82,7 @@ Tools are the AI's abilities — memory, web search, knowledge, and more. A tool
 | Tool category | Good for |
 |---------------|----------|
 | **Memory** (save/search/recall) | Persistent conversations |
-| **Knowledge** (save/search/list) | Organized facts and topics |
+| **Library** (look up and read documents) | Organized facts and files |
 | **Web search + research** | Answering current questions |
 | **Meta tools** (prompt editing) | Self-modifying AI personality |
 | **Goals** | Tracking progress on things |
@@ -135,8 +142,7 @@ You now have a complete AI persona. Or skip building your own and use one of the
 
 Each chat has its own settings, and the chat sidebar *is* the settings panel — what you see there is what this chat uses:
 - Prompt, toolset, spice set, LLM provider — dropdowns, all independent per chat
-- **Mind** accordion — scopes that isolate memory, knowledge, entities per chat
-- **Documents** accordion — attach files for the AI to reference (RAG)
+- **Mind** accordion — scopes that isolate memory and contacts per chat
 - **TTS (Voice)** accordion — voice, pitch, and speed for this chat
 
 Creating, renaming, importing, and organizing chats is covered in [CHATS.md](CHATS.md). The 🎨 button in the sidebar header opens Appearance — themes, scenes, and motion ([APPEARANCE.md](APPEARANCE.md)).
@@ -151,20 +157,18 @@ Set scopes in the chat sidebar's **Mind** accordion (or they come bundled with a
 
 | Scope | What it isolates | Sees global? |
 |-------|-----------------|-------------|
-| **Memory** | Long-term memories | Yes — own + global |
-| **Goals** | Goal tracking | Yes |
-| **Knowledge** | Knowledge tabs and entries | Yes |
-| **People** | Contacts | Yes |
+| **Memory** | Mind Palace: memories, Library documents, goals | Yes — own + global |
+| **Contacts** | Mind Palace people / entities | Yes |
 | **Email** | Email account | No |
 | **Bitcoin** | Wallet | No |
-| **Google Cal** | Calendar account | No |
+| **Calendar** | Which calendar | No |
 | **Telegram** | Telegram account | No |
 | **Discord** | Discord account | No |
 | **RAG** | Per-chat documents | No (strict) |
 
 **Private chats** aren't a scope dropdown — unlock the vault with the padlock 🔒 in the chat sidebar, and any chat you talk in while it's open becomes private: locked to local models and local tools, encrypted on disk. See [PRIVACY.md](PRIVACY.md).
 
-**How global overlay works:** Memory, goals, knowledge, and people scopes see their own data AND anything in the "global" scope. So shared info (your name, your preferences) lives in global and every scope sees it, while specialized data stays isolated.
+**How global overlay works:** Memory and contacts scopes see their own data AND anything in the "global" scope. So shared info (your name, your preferences) lives in global and every scope sees it, while specialized data stays isolated.
 
 **Set to "none"** to disable a system entirely for that chat (e.g., no memory for throwaway chats).
 
@@ -202,8 +206,8 @@ Connect Sapphire to your Telegram account.
 1. Install Telegram on your phone if you haven't — you need it to receive the login code
 2. Go to [my.telegram.org](https://my.telegram.org) → log in → click **"API development tools"** (not "Bot API") → get **API ID** and **API Hash**
 3. In Sapphire: Settings → expand Plugin Settings → Telegram
-4. Enter API ID and Hash → click **Save Settings** (must save before adding account)
-5. Scroll down → **+ Add Account** → enter phone → enter code Telegram sends you
+4. Enter API ID and Hash → click **Save Changes** (must save before adding an account)
+5. Scroll down to **Accounts** → **+ Add Client** → enter phone → enter the code Telegram sends you (**+ Add Bot** is for a bot token)
 6. Enable Telegram tools in your toolset
 
 Now the AI can read your chats and send messages. See the Telegram plugin docs in Help → Plugins for full details.
@@ -292,8 +296,10 @@ Now that you're set up, explore:
 - [CHATS.md](CHATS.md) — Everything about creating and managing chats
 - [APPEARANCE.md](APPEARANCE.md) — Themes, scenes, fonts, and motion
 - [CONTINUITY.md](CONTINUITY.md) — Scheduled tasks (morning greetings, dream mode)
-- [KNOWLEDGE.md](KNOWLEDGE.md) — Organized knowledge base
-- [MIND-PALACE.md](MIND-PALACE.md) — The opt-in next-generation memory engine
+- [MEMORY.md](MEMORY.md) — The Mind Palace, her memory engine (on by default)
+- [KNOWLEDGE.md](KNOWLEDGE.md) — The Library: your documents and facts
+- [CHAT-ROOM.md](CHAT-ROOM.md) — Group chat rooms with several personas and guests
+- [SLASH-COMMANDS.md](SLASH-COMMANDS.md) — `/compact`, `/undo` and the rest of the composer commands
 - [AGENTS.md](AGENTS.md) — Spawn background AI workers
 - [TOOLMAKER.md](TOOLMAKER.md) — Let the AI create its own tools
 - [PLUGINS.md](PLUGINS.md) — Extend Sapphire with plugins
@@ -310,7 +316,7 @@ Or follow the whole ladder in order: [MASTERY-GUIDE.md](MASTERY-GUIDE.md).
 Guide users through initial Sapphire setup and first persona creation.
 
 SETUP ORDER:
-1. Setup wizard — four steps: Voice (STT/TTS/wake word — voice on/off lives here, docs/VOICE.md), Audio (mic + speaker devices), AI Brain (LLM + Test Connection), Identity (user name + timezone)
+1. Setup wizard — Welcome (I understand), then the kind of setup. Easy: one page of what she picked for this computer (brain, voice, ears, wake word; Change unfolds the real settings), a light and a Test on every row, name + timezone, Finish; a second run shows what is set and offers her pick (Use it). Advanced: You (name + timezone), Brain (LLM + Test Connection), Voice (TTS / STT / wake word cards, docs/VOICE.md), Audio (mic + speakers); optional after the gate: Plugins, Look, What next
 2. Create assembled prompt (Prompts view → + → Assembled)
 3. Create toolset (Toolsets view → + → check functions)
 4. Pick a spice set + its categories (Spices view)
@@ -330,7 +336,7 @@ ASSEMBLED PROMPT SECTIONS:
 
 TOOLSET CREATION:
 - Toolsets view → + → name it → check tools → save
-- Starter set: memory (save/search/recall) + web search
+- Starter set: memory (save_memory/search_memory) + web search
 - Per-chat: each chat stores its own active toolset
 
 PERSONA CREATION:
@@ -339,8 +345,8 @@ PERSONA CREATION:
 - Set as Default: star (applies to new chats)
 
 SCOPES:
-- memory, goal, knowledge, people: global overlay (sees own + global)
-- email, bitcoin, gcal, telegram, discord: no overlay (strict per-scope)
+- memory, people (UI label "contacts"): Mind Palace, the default memory engine (user/memory/mind.db); global overlay (sees own + read-only global). Goals and the Library live in the memory scope; there is no goal or knowledge scope
+- email, bitcoin, gcal, telegram, discord, github, social, twilio, wordpress: no overlay (strict per-scope)
 - rag: strict per-chat isolation
 - plugins can register additional scopes
 - private: boolean — private chat (local models + local tools only); not a dropdown, vault padlock in chat sidebar, see docs/PRIVACY.md

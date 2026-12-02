@@ -1,5 +1,6 @@
 // shared/settings-api.js - Settings API wrapper
 import { fetchWithTimeout } from './fetch.js';
+import { wordsOf } from './fetch.js';
 
 export async function getAllSettings() {
     return await fetchWithTimeout('/api/settings');
@@ -8,6 +9,9 @@ export async function getAllSettings() {
 export async function updateSettingsBatch(settings, opts = {}) {
     const body = { settings };
     if (opts.confirm_embedding_swap) body.confirm_embedding_swap = true;
+    // the setup wizard's Easy step: a provider that is not there yet is installed
+    // and turned on by its switch job (core/provider_switch.py)
+    if (opts.wake_providers) body.wake_providers = true;
     return await fetchWithTimeout('/api/settings/batch', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -39,7 +43,7 @@ export async function uploadAvatar(role, file) {
     const res = await fetch('/api/avatar/upload', { method: 'POST', headers: { 'X-CSRF-Token': csrf }, body: formData });
     if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(err.error || `Upload failed: ${res.status}`);
+        throw new Error(wordsOf(err, res.status));
     }
     return await res.json();
 }

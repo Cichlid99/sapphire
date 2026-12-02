@@ -1,4 +1,5 @@
-"""Root requirements.txt must equal the union of install/requirements-*.txt.
+"""Root requirements.txt must equal the union of install/requirements-*.txt
+(minus the on-demand sets core/extras.py installs from a page when first needed).
 
 The Dockerfile installs from the install/ split (minimal + tts + stt) and
 INSTALLATION.md's minimal path uses the same files, while `pip install -r
@@ -13,7 +14,24 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
-SPLIT = sorted((ROOT / "install").glob("requirements-*.txt"))
+# The main install: root requirements.txt is exactly these sets. The voice
+# sets are ALSO in core/extras.py EXTRAS (the setup wizard installs one when
+# it is missing) but stay part of the main install. Any other EXTRAS set (the
+# board flasher's esptool) is on-demand only and stands outside the parity
+# rule (2026-10-08).
+MAIN = {"minimal", "tts", "stt", "wakeword"}
+
+
+def _on_demand():
+    try:
+        from core import extras
+        return {(ROOT / spec['file']).resolve() for spec in extras.EXTRAS.values()
+                if spec.get('file') and Path(spec['file']).stem.removeprefix('requirements-') not in MAIN}
+    except Exception:
+        return set()
+
+
+SPLIT = sorted(p for p in (ROOT / "install").glob("requirements-*.txt") if p.resolve() not in _on_demand())
 
 
 def _specs(path: Path) -> dict:
@@ -29,8 +47,7 @@ def _specs(path: Path) -> dict:
 
 def test_split_files_exist():
     names = {p.name for p in SPLIT}
-    assert {"requirements-minimal.txt", "requirements-tts.txt",
-            "requirements-stt.txt", "requirements-wakeword.txt"} <= names
+    assert {f"requirements-{n}.txt" for n in MAIN} <= names
 
 
 def test_install_split_matches_root():

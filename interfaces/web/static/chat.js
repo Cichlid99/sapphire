@@ -3,6 +3,12 @@ import * as ui from './ui.js';
 import * as api from './api.js';
 import * as audio from './audio.js';
 import { releaseOwnership } from './core/state.js';
+import { getBoundChat } from './core/bound-chat.js';
+import { isCommand } from './shared/slash.js';
+import { restorePending } from './ui-images.js';
+import { proseBlocks } from './shared/prose.js';
+import { thinkSegments } from './shared/think.js';
+import { parseFilesMarker } from './shared/files-marker.js';
 
 const handleError = (e, action) => {
     if (e.message === 'Cancelled') return console.log(`${action} cancelled by user`);
@@ -39,7 +45,7 @@ export const fetchAndRender = async (playAudio = false, audioFn, lastLen) => {
     // would destroy the edit textarea and the unsaved text in it. The editor's
     // exit path replays it (takeHeldRefresh).
     // Same hold for a live bubble (a turn streaming, or one whose tab lost its
-    // feed — features/viewer.js): the reconnect resync and SERVER_RESTARTED
+    // feed — the owner follows its ticket, send-handlers.js): the reconnect resync and SERVER_RESTARTED
     // call refresh() straight, and renderHistory would delete the bubble she
     // is still filling. 2026-09-15.
     if (document.querySelector('#chat-container .message.editing')
@@ -59,13 +65,26 @@ export const fetchAndRender = async (playAudio = false, audioFn, lastLen) => {
         if (seq !== _histPaintSeq) return { hist: null, len: lastLen };
         noteDegraded(returnedChat, degraded);
 
-        // Guard: skip render if backend is temporarily on a different chat
-        // (e.g. continuity foreground task switched the active chat)
-        const expectedChat = document.getElementById('chat-select')?.value;
+        // Guard: the rail paints only the chat it is LOOKING AT. Unbound, that
+        // is the pointer (#chat-select) - skip when the backend is briefly on
+        // another chat (a continuity foreground task switched it). Bound to a
+        // room or game session by name (F1), it is the BOUND chat: the
+        // pointer's select is the previous chat until the dropdown refetch
+        // lands, and comparing against it dropped the room's own first paint
+        // while a regular chat's rows stayed in the borrowed rail (Krem,
+        // 2026-10-11: Default showed inside Chat Room). The game room hid the
+        // same hole by writing the select itself (room-host syncCore).
+        const expectedChat = getBoundChat() || document.getElementById('chat-select')?.value;
         if (returnedChat && expectedChat && returnedChat !== expectedChat) {
             return { hist: null, len: lastLen };
         }
 
+        // ...and again after the fetch: a turn that went live while it was in flight
+        // (a chat room's next seat, within ms of the last) lost its bubble here (2026-11-04)
+        if (document.getElementById('streaming-message')) {
+            _heldRefresh = true;
+            return { hist: null, len: lastLen };
+        }
         const isNew = hist.length > lastLen;
         ui.renderHistory(hist);
         if (playAudio && isNew && audioFn && hist.length > 0 && typeof audioFn === 'function') {
@@ -106,7 +125,7 @@ export const handleTrash = async (idx, refreshFn) => {
         if (clicked.role === 'user') {
             // Delete user message and everything after
             console.log('[TRASH DEBUG] Deleting from user message...');
-            await api.removeFromUserMessage(clicked.content);
+            await api.removeFromUserMessage(clicked.content, clicked.timestamp);
         } else {
             // Delete assistant message and everything after (leaves user message intact)
             console.log('[TRASH DEBUG] Deleting from assistant message...');
@@ -157,7 +176,7 @@ export const handleSend = async (input, btn, setProc, audioFn, refreshFn, abortC
                     ui.hideStatus();
                 }
             },
-            async (ephemeral, { ttsStreamed = false } = {}) => {
+            async (ephemeral, { ttsStreamed = false, refused = false } = {}) => {
                 const myStreamId = ui.getCurrentStreamId();   // see handleRegen
                 if (isCancellingGetter && isCancellingGetter()) {
                     console.log('Stream completed but cancellation in progress - skipping finishStreaming');
@@ -172,23 +191,25 @@ export const handleSend = async (input, btn, setProc, audioFn, refreshFn, abortC
                     return;
                 }
 
-                if (streamOk) {
-                    await ui.finishStreaming();
+                if (streamOk && refused) {
+                    await ui.finishStreaming(false, true);    // nothing ran: keep its words, say nothing more
+                } else if (streamOk) {
+                    const said = await ui.finishStreaming();   // THIS turn's words (ui.finishStreaming)
                     // Note: finishStreaming already syncs with history - no refresh needed
 
                     // Whole-blob playback ONLY when the server's streaming-TTS
                     // pump never ran this turn (see send-handlers.handleSend).
-                    if (!ttsStreamed && audioFn && ui.getCurrentStreamId() === myStreamId) {
-                        const el = document.querySelector('.message.assistant:last-child .message-content');
-                        if (el) audioFn(ui.extractProseText(el));
-                    }
+                    if (!ttsStreamed && audioFn && said && ui.getCurrentStreamId() === myStreamId) audioFn(said);
                 }
             },
             async (e, statusCode) => {
                 if (e.message === 'Cancelled') return (console.log('Stream cancelled by user'), streamOk && ui.cancelStreaming());
                 console.error('Stream failed:', e.message);
-                streamOk && ui.cancelStreaming();
+                // not a Stop: the turn failed and saved its own row (words +
+                // Details) — paint that, never a "Cancelled" partial
+                streamOk && ui.detachStreaming();
                 handleError(e, 'stream');
+                if (refreshFn) await refreshFn(false);
             },
             abortController ? abortController.signal : null,
             null,  // prefill
@@ -230,6 +251,20 @@ export const handleSend = async (input, btn, setProc, audioFn, refreshFn, abortC
     }
 };
 
+// A stored picture is a handle whose row goes with the message, so its bytes are
+// read before the turn is deleted. Throws rather than resend without it.
+async function picturesToResend(images = []) {
+    return Promise.all(images.map(async (img) => {
+        if (!img.id) return { data: img.data, media_type: img.media_type };
+        const res = await fetch(`/api/tool-image/${encodeURIComponent(img.id)}`);
+        if (!res.ok) throw new Error("Couldn't read a picture on that message, so nothing was changed");
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        return { data: btoa(bin), media_type: img.media_type };
+    }));
+}
+
 export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortController = null, isCancellingGetter = null) => {
     console.log(`[REGEN DEBUG] Starting regen at index ${idx}`);
     let viewer = false;
@@ -246,10 +281,12 @@ export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortControl
         const clicked = hist[idx];
         console.log(`[REGEN DEBUG] Clicked message role: ${clicked.role}`);
         
-        let userMessage;
+        let userMessage, userStamp, userRow;
         
         if (clicked.role === 'user') {
             userMessage = clicked.content;
+            userStamp = clicked.timestamp;
+            userRow = clicked;
             console.log(`[REGEN DEBUG] User message selected`);
         } else {
             console.log('[REGEN DEBUG] Assistant message, finding previous user message...');
@@ -258,6 +295,8 @@ export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortControl
                 if (hist[i].role === 'user') {
                     userIdx = i;
                     userMessage = hist[i].content;
+                    userStamp = hist[i].timestamp;
+                    userRow = hist[i];
                     break;
                 }
             }
@@ -274,16 +313,19 @@ export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortControl
         
         // (confirm happens in message-handlers.handleRegen, BEFORE the
         // abort controller is registered -- S1 #3)
+        const images = await picturesToResend(userRow?.images);
+        const files = userRow?.files || [];
+
         console.log('[REGEN DEBUG] Setting proc...');
         setProc(true);
         
         console.log('[REGEN DEBUG] Removing from user message...');
-        await api.removeFromUserMessage(userMessage);
+        await api.removeFromUserMessage(userMessage, userStamp);
         console.log('[REGEN DEBUG] Messages removed, refreshing...');
         await refreshFn(false);
         
         console.log('[REGEN DEBUG] Adding user message...');
-        ui.addUserMessage(userMessage);
+        ui.addUserMessage(userMessage, images.length ? images : null, files.length ? files : null);
         ui.showStatus();
         ui.updateStatus('Regenerating...');
         
@@ -303,9 +345,9 @@ export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortControl
                     ui.hideStatus();
                 }
             },
-            async (ephemeral, { ttsStreamed = false } = {}) => {
+            async (ephemeral, { ttsStreamed = false, refused = false } = {}) => {
                 // Captured synchronously: at llm_done this is OUR stream. Send
-                // returns during finishStreaming's sleep (llm-done split), so
+                // returns during finishStreaming's history refresh (llm-done split), so
                 // a newer turn can bump the id before the fallback below runs.
                 const myStreamId = ui.getCurrentStreamId();
                 if (isCancellingGetter && isCancellingGetter()) {
@@ -322,16 +364,15 @@ export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortControl
                 }
                 
                 console.log('[REGEN DEBUG] Stream complete');
-                if (streamOk) {
-                    await ui.finishStreaming();
+                if (streamOk && refused) {
+                    await ui.finishStreaming(false, true);    // nothing ran: keep its words, say nothing more
+                } else if (streamOk) {
+                    const said = await ui.finishStreaming();   // THIS turn's words (ui.finishStreaming)
                     // Note: finishStreaming already syncs with history - no refresh needed
 
                     // Whole-blob playback ONLY when the server's streaming-TTS
                     // pump never ran this turn (see send-handlers.handleSend).
-                    if (!ttsStreamed && audioFn && ui.getCurrentStreamId() === myStreamId) {
-                        const el = document.querySelector('.message.assistant:last-child .message-content');
-                        if (el) audioFn(ui.extractProseText(el));
-                    }
+                    if (!ttsStreamed && audioFn && said && ui.getCurrentStreamId() === myStreamId) audioFn(said);
                 }
             },
             async (e, statusCode) => {
@@ -344,7 +385,11 @@ export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortControl
                     const bubbles = document.querySelectorAll('#chat-container .message.user');
                     bubbles[bubbles.length - 1]?.remove();
                     const inp = document.getElementById('prompt-input');
-                    if (inp) { inp.value = userMessage; inp.dispatchEvent(new Event('input')); }
+                    if (inp) { inp.value = isCommand(userMessage) ? '/' + userMessage : userMessage; inp.dispatchEvent(new Event('input')); }
+                    if (images.length) {
+                        restorePending(images);
+                        import('./handlers/send-handlers.js').then(m => m.updateImagePreviewArea());
+                    }
                     ui.showToast(e.message, 'error');
                     return;
                 }
@@ -352,7 +397,7 @@ export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortControl
                     // Server-owned turn: the reply keeps coming server-side.
                     // Hand the button to the mirror (main.js) and let the
                     // end-of-turn refresh paint the saved row. (The Send lane
-                    // reattaches live — features/viewer.js; regen/continue
+                    // follows its ticket — send-handlers.js; regen/continue
                     // reconcile at the end. 2026-09-15.)
                     viewer = true;
                     releaseOwnership();
@@ -360,8 +405,9 @@ export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortControl
                     return;
                 }
                 console.error('[REGEN DEBUG] Stream failed:', e.message);
-                streamOk && ui.cancelStreaming();
+                streamOk && ui.detachStreaming();      // a failure, not a Stop (see handleSend)
                 handleError(e, 'regenerate');
+                if (refreshFn) await refreshFn(false);
             },
             abortController ? abortController.signal : null,
             null,  // prefill
@@ -387,7 +433,9 @@ export const handleRegen = async (idx, setProc, audioFn, refreshFn, abortControl
                     ui.showStatus();
                     ui.updateStatus('Generating...');
                 }
-            }
+            },
+            images,
+            files
         );
         
         console.log('[REGEN DEBUG] Counting messages...');
@@ -444,7 +492,7 @@ export const autoRefresh = async (isProc, lastLen, sceneUpdateFn) => {
 // edits the row on success — a Stop that generated nothing changes nothing.
 // On the page the existing bubble is adopted as the streaming message, so
 // the tool half of a turn stays put and the sentence carries on in place.
-export const handleContinue = async (idx, setProc, audioFn, refreshFn, abortController = null, isCancellingGetter = null) => {
+export const handleContinue = async (idx, setProc, audioFn, refreshFn, abortController = null, isCancellingGetter = null, ask = true) => {
     let viewer = false;
     try {
         const hist = await api.fetchHistory();
@@ -463,7 +511,7 @@ export const handleContinue = async (idx, setProc, audioFn, refreshFn, abortCont
             ui.showToast('Nothing to continue — that reply ended in a tool call', 'error');
             return null;
         }
-        if (!confirm('Continue this assistant message?')) return null;
+        if (ask && !confirm('Continue this assistant message?')) return null;
 
         setProc(true);
         const msgEl = document.querySelectorAll('#chat-container .message:not(.status):not(.error)')[idx];
@@ -471,8 +519,18 @@ export const handleContinue = async (idx, setProc, audioFn, refreshFn, abortCont
             ui.showToast('Reply not on screen — refresh and try again', 'error');
             return null;
         }
-        const paras = prose.trim().split(/\n\s*\n/);
-        ui.continueStreaming(msgEl, paras[paras.length - 1].trim());
+        // The seed is the same last block the renderer drew (shared/prose.js):
+        // a paragraph keeps writing into its <p>; after a code block there is
+        // no paragraph to adopt (a blank-line split took the fence as the seed
+        // and drew the code a second time, as prose).
+        // Seeded from what the renderer SHOWED (ui-parsing parseContent): no
+        // FILES marker, no avatar tags when they are stripped, no think block.
+        // The raw row put "<think>x</think>Answer" back into the <p> as text.
+        let shown = parseFilesMarker(prose).text;
+        if (window._avatarStripTags) shown = shown.replace(/<<avatar:\s*[a-zA-Z0-9_]+(?:\s+(?:once|loop|\d+(?:\.\d+)?s))?>>/g, '');
+        const lastSeg = thinkSegments(shown).at(-1);
+        const lastBlock = lastSeg?.type === 'text' ? proseBlocks(lastSeg.text).at(-1) : null;
+        ui.continueStreaming(msgEl, lastBlock?.type === 'para' ? lastBlock.text : '');
         ui.showStatus();
         ui.updateStatus('Continuing...');
 
@@ -482,16 +540,14 @@ export const handleContinue = async (idx, setProc, audioFn, refreshFn, abortCont
                 ui.appendStream(chunk);
                 if (ui.hasVisibleContent()) ui.hideStatus();
             },
-            async (ephemeral, { ttsStreamed = false } = {}) => {
+            async (ephemeral, { ttsStreamed = false, refused = false } = {}) => {
                 const myStreamId = ui.getCurrentStreamId();   // see handleRegen
                 if (isCancellingGetter && isCancellingGetter()) return;
-                await ui.finishStreaming();   // swaps the bubble for the saved row
+                const said = await ui.finishStreaming();   // THIS turn's words, then the saved row
                 // Whole-blob playback ONLY when the server's streaming-TTS
                 // pump never ran this turn (see send-handlers.handleSend).
-                if (!ttsStreamed && audioFn && ui.getCurrentStreamId() === myStreamId) {
-                    const el = document.querySelector('.message.assistant:last-child .message-content');
-                    if (el) audioFn(ui.extractProseText(el));
-                }
+                // A refused Continue added nothing: nothing to say (it re-read the reply).
+                if (!refused && !ttsStreamed && audioFn && said && ui.getCurrentStreamId() === myStreamId) audioFn(said);
             },
             async (e) => {
                 if (e.feedLost) {   // see handleRegen — the turn goes on server-side
@@ -500,8 +556,13 @@ export const handleContinue = async (idx, setProc, audioFn, refreshFn, abortCont
                     ui.showToast("Connection dropped — she's still working; the reply lands when she finishes", 'warning');
                     return;
                 }
-                ui.cancelStreaming();   // keeps what was rendered; the row on disk is the truth
-                if (e.message === 'Cancelled') return;
+                if (e.message === 'Cancelled') { ui.cancelStreaming(); return; }   // a Stop keeps what was rendered
+                // A failed continuation saved nothing: the bubble still carries
+                // the row's key, so the reconcile would keep the unsaved text
+                // on screen. Drop the key and repaint the row from disk.
+                const live = document.getElementById('streaming-message');
+                if (live) delete live.dataset.key;
+                ui.detachStreaming();
                 if (refreshFn) await refreshFn(true);
                 handleError(e, 'continue');
             },

@@ -471,6 +471,8 @@ def lock(reason="") -> bool:
                 return False
     except Exception:
         pass
+    if vault_unlocked():
+        _flush_active_chat()   # key still present: the private chat saves encrypted
     with _lock:
         if _key is None:
             return False
@@ -504,9 +506,56 @@ def lock(reason="") -> bool:
         _prompts.clear_transients()
     except Exception:
         pass
+    try:
+        from core import ghost_messages
+        ghost_messages.forget_all()       # the sidebar's "last ghost" memory, every chat
+    except Exception:
+        pass
     _fire_plugin_hook("vault_locked")
     _publish("vault_changed")
     return True
+
+
+def destroy() -> tuple:
+    """Delete the vault for good (Settings › Privacy, behind two confirms) —
+    the way out of a forgotten passphrase. Its key is the ONLY key to every
+    vaulted chat, so those go first: chats, then the file. A failed chat
+    purge keeps the vault (ciphertext rows with no key are garbage forever;
+    a key with no rows is harmless). No passphrase asked — the person who
+    needs this is the one who lost it. (ok, code) — '' | 'no_vault' |
+    'busy' | 'purge_failed' | 'delete_failed'."""
+    global _refs, _refs_loaded, _piece_salt, _piece_hashes
+    if not vault_exists():
+        return False, 'no_vault'
+    lock(reason="deleting")       # flush, evict, hand off — the normal seal
+    if vault_unlocked():
+        return False, 'busy'      # lock deferred: a private reply is streaming
+    try:
+        from core.api_fastapi import get_system
+        n = get_system().llm_chat.session_manager.purge_vaulted_chats()
+    except Exception as e:
+        logger.error(f"[VAULT] delete: chat purge failed: {e}")
+        n = None
+    if n is None:
+        return False, 'purge_failed'
+    with _lock:
+        if _key is not None:      # unlocked again mid-delete: keep it
+            return False, 'busy'
+        try:
+            # the frame, its .tmp and any quarantined .bad-* copies; the refs
+            # sidecar and its .tmp
+            for p in [*VAULT_PATH.parent.glob(VAULT_PATH.name + '*'),
+                      *REFS_PATH.parent.glob(REFS_PATH.name + '*')]:
+                p.unlink(missing_ok=True)
+        except Exception as e:
+            logger.error(f"[VAULT] delete: file removal failed: {e}")
+            return False, 'delete_failed'
+        _refs, _refs_loaded = {}, True
+        _piece_salt, _piece_hashes = None, set()
+    logger.warning(f"[VAULT] deleted by the user ({n} private chat(s) removed)")
+    _audit_row({'item': 'vault', 'action': 'deleted'})
+    _publish("vault_changed")
+    return True, ''
 
 
 def rekey(current, new) -> tuple:
@@ -609,6 +658,19 @@ def _reeval_degraded_chats():
         get_system().llm_chat.session_manager.reeval_degraded_chats()
     except Exception as e:
         logger.warning(f"[VAULT] degraded-chat re-eval skipped: {e}")
+
+
+def _flush_active_chat():
+    """Lock step 1, BEFORE the key drops (outside _lock — the save calls
+    back into chat_data_key): a private active chat saves encrypted now, so
+    the eviction switch after the drop has nothing to flush. A failure here
+    is a real save failure and the store's own toast says so."""
+    try:
+        from core.api_fastapi import get_system
+        if not get_system().llm_chat.session_manager.flush_for_seal():
+            logger.warning("[VAULT] pre-lock flush of the private chat failed")
+    except Exception as e:
+        logger.warning(f"[VAULT] pre-lock flush skipped: {e}")
 
 
 def _handoff_active_chat():

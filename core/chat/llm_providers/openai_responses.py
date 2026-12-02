@@ -24,6 +24,17 @@ from .base import BaseProvider, LLMResponse, ToolCall, retry_on_rate_limit, serv
 logger = logging.getLogger(__name__)
 
 
+
+def _finish(resp):
+    """The response status in the app's finish dialect: an 'incomplete' cut at
+    max_output_tokens is 'length' (LENGTH_FINISH); a content filter names
+    itself, so it is never told to raise Max Tokens."""
+    status = getattr(resp, 'status', None)
+    if status != 'incomplete':
+        return status
+    reason = getattr(getattr(resp, 'incomplete_details', None), 'reason', None)
+    return 'length' if reason == 'max_output_tokens' else (reason or 'incomplete')
+
 class OpenAIResponsesProvider(BaseProvider):
     """
     Provider for OpenAI Responses API.
@@ -89,7 +100,7 @@ class OpenAIResponsesProvider(BaseProvider):
         counts as reachable — a broken /models doesn't mean completions are down.
         Only a genuine connection/DNS/timeout error marks it unhealthy."""
         try:
-            self._client.models.list(timeout=self.health_check_timeout)
+            self._client.models.list(timeout=self.health_check_timeout, **self._hdr_kwargs())
             return True
         except Exception as e:
             if http_status(e) in AUTH_DEAD_STATUSES:   # refused key = dead (scout F2, 2026-09-20)
@@ -261,6 +272,7 @@ class OpenAIResponsesProvider(BaseProvider):
         logger.info(f"[RESPONSES] Non-streaming: {len(input_items)} items to {request_kwargs['model']}")
         
         # Use responses.create
+        request_kwargs.update(self._hdr_kwargs())   # extra_headers ({session}/{version}), if configured
         response = retry_on_rate_limit(
             self._client.responses.create,
             **request_kwargs
@@ -309,6 +321,7 @@ class OpenAIResponsesProvider(BaseProvider):
         
         logger.info(f"[RESPONSES] Streaming to {request_kwargs['model']} (effort={self.reasoning_effort})")
         
+        request_kwargs.update(self._hdr_kwargs())   # extra_headers ({session}/{version}), if configured
         try:
             stream = retry_on_rate_limit(
                 self._client.responses.create,
@@ -399,10 +412,18 @@ class OpenAIResponsesProvider(BaseProvider):
                     }
             
             # Response lifecycle events
-            elif event_type == "response.completed" or event_type == "response.done":
+            # A failed response raises (the turn gets llm_errors words), never a silent empty reply
+            elif event_type in ("response.failed", "error"):
+                err = getattr(getattr(event, 'response', None), 'error', None) or event
+                raise RuntimeError(f"OpenAI Responses {event_type}: "
+                                   f"{getattr(err, 'message', None) or getattr(err, 'code', None) or 'no detail'}")
+
+            # response.incomplete is how a cut at max_output_tokens ends the
+            # stream (it used to fall through as unhandled: no finish, no usage)
+            elif event_type in ("response.completed", "response.done", "response.incomplete"):
                 response_obj = getattr(event, 'response', None)
                 if response_obj:
-                    finish_reason = getattr(response_obj, 'status', 'completed')
+                    finish_reason = _finish(response_obj) or 'completed'
                     # Parse usage from completed response
                     resp_usage = getattr(response_obj, 'usage', None)
                     if resp_usage:
@@ -505,9 +526,9 @@ class OpenAIResponsesProvider(BaseProvider):
         usage = None
         if hasattr(response, 'usage') and response.usage:
             usage = {
-                "prompt_tokens": getattr(response.usage, 'input_tokens', 0),
-                "completion_tokens": getattr(response.usage, 'output_tokens', 0),
-                "total_tokens": getattr(response.usage, 'input_tokens', 0) + getattr(response.usage, 'output_tokens', 0)
+                "prompt_tokens": getattr(response.usage, 'input_tokens', 0) or 0,
+                "completion_tokens": getattr(response.usage, 'output_tokens', 0) or 0,
+                "total_tokens": (getattr(response.usage, 'input_tokens', 0) or 0) + (getattr(response.usage, 'output_tokens', 0) or 0)
             }
             # Reasoning tokens
             if hasattr(response.usage, 'output_tokens_details'):
@@ -520,14 +541,15 @@ class OpenAIResponsesProvider(BaseProvider):
         # Prepend thinking as <think> tags to match streaming behavior
         if thinking_text:
             logger.info(f"[RESPONSES] Got reasoning summary ({len(thinking_text)} chars)")
-            final_content = f"<think>{thinking_text}</think>\n\n{content_text}"
+            from core import think as _think
+            final_content = _think.wrap(thinking_text, content_text)
         else:
             final_content = content_text
 
         return LLMResponse(
             content=final_content if final_content else None,
             tool_calls=tool_calls,
-            finish_reason=getattr(response, 'status', None),
+            finish_reason=_finish(response),
             usage=usage
         )
     

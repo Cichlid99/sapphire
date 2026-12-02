@@ -53,7 +53,8 @@ def test_sidebar_bus_doors_are_soft_and_foreign_guarded():
     bus = _between(src, "eventBus.on('settings_changed'", "// Accordion behavior")
     assert bus.count("softSidebar()") >= 8, bus.count("softSidebar()")
     assert "loadSidebar()" not in bus.replace("() => loadSidebar()", ""), "a bus door calls loadSidebar() bare"
-    assert "if (s.llm_primary && !foreign) {" in src
+    # a model-only echo repaints too (send-badge hunt 2026-11-06); a foreign lane never does
+    assert "if (('llm_primary' in s || 'llm_model' in s) && !foreign) {" in src
     # the save reports in-flight and kicks the held refresh when it lands
     save = _between(src, "async function saveSettings(", "function collectSettings(")
     assert "_saveInFlight++;" in save and "_saveInFlight--;" in save and "softSidebar.kick();" in save
@@ -92,12 +93,15 @@ def test_provider_tabs_gate_their_second_paint():
 
 
 def test_settings_shell_refresh_flushes_carries_and_binds_nav_once():
-    src = _src("views/settings.js")
-    rt = _between(src, "async refreshTab() {", "// For async completions")
+    # 2026-10-22: refreshTab lives on the HOST (shared/settings-host.js), the nav
+    # door and refreshSidebar on the SHELL (views/settings.js).
+    host = _src("shared/settings-host.js")
+    rt = _between(host, "async refreshTab() {", "// For async completions")
     assert "flushCurrentInputs();" in rt and "snapScroll(" in rt and "restoreScroll();" in rt
+    src = _src("views/settings.js")
     assert "let _shellNavBound = false;" in src
     assert "if (!_shellNavBound) container.addEventListener('settings-navigate'" in src
-    rs = _between(src, "refreshSidebar() {", "// ── Generic Field Renderer")
+    rs = _between(src, "refreshSidebar() {", "// ── Save ──")
     assert "renderSidebarItems(tabs)" in rs and "renderMobileItems(tabs)" in rs
     assert "render();" not in rs, "refreshSidebar went back to a whole-view render"
 
@@ -117,7 +121,7 @@ def test_persona_rename_repaint_is_deferred_and_roster_scroll_carried():
     src = _src("views/personas.js")
     assert ("const softRender = deferWhileEditing(() => container, () => render(),\n"
             "    { busy: () => !!saveTimer || _saveInFlight > 0 });") in src
-    rename = _between(src, "if (data.name && data.name !== selectedName) {", "} else {")
+    rename = _between(src, "if (finalName !== name) {", "} else {")
     assert "softRender();" in rename and "render();" not in rename.replace("softRender();", "")
     assert "snapScroll(container, ['.panel-list-items', '.view-body'])" in src
     for v in ("toolsets", "spices"):
@@ -233,13 +237,14 @@ def test_provider_tabs_pass_the_module_and_repaint_only_on_change():
     for tab in ("stt", "tts", "embedding"):
         s = _src(f"views/settings-tabs/{tab}.js")
         assert "attachProviderListeners(cfg, ctx, el, this);" in s, tab
-        assert "const painted = Object.keys((_mergedConfig || tabConfig).providers).join();" in s, tab
-        assert "Object.keys(_mergedConfig.providers).join() !== painted" in s, tab
+        # keys AND dormancy: a woken plugin's card stayed dashed and toggled `undefined` (2026-10-22)
+        assert "const painted = providerSignature(_mergedConfig || tabConfig);" in s, tab
+        assert "if (providerSignature(_mergedConfig) !== painted" in s, tab
 
 
 def test_dictated_turns_do_not_refocus_the_composer():
     s = _src("handlers/send-handlers.js")
-    assert "export async function handleSend({ refocus = true } = {})" in s
+    assert "export async function handleSend({ refocus = true, text = null, attach = true } = {})" in s
     assert "if (refocus) focusUnlessEditing(input);" in s
     assert "await handleSend({ refocus: false });" in s
 
@@ -273,3 +278,27 @@ def test_prompt_preview_binds_the_name_across_its_await():
     p = _src("views/prompts.js")
     rp = _between(p, "async function refreshPreview()", "const previewEl")
     assert "const name = selected;" in rp and "if (fresh && name === selected) {" in rp
+
+
+def test_a_door_line_during_a_live_turn_never_takes_the_bubble():
+    """The streamer draws one bubble at a time. A door's out-of-turn line
+    (core/rooms._door_line: START, CHUNK, END back to back) painted over a
+    seat that was still writing: it took the stream over, its END finished the
+    wrong bubble, and its own kept id="streaming-message", which holds every
+    refresh - the transcript froze until reload (scout hunt 2026-11-13)."""
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    js = (root / "interfaces" / "web" / "static" / "main.js").read_text(encoding="utf-8")
+    start = js.split("eventBus.on('voice_turn_start'")[1].split("eventBus.on('voice_turn_chunk'")[0]
+    guard = "if (_voiceTurnActive && data?.kind === 'door' && turnId !== null && turnId !== _voiceTurnId) {"
+    assert guard in start and start.index(guard) < start.index("ui.startStreaming(")
+    for ev in ("voice_turn_chunk", "voice_turn_tool"):
+        body = js.split(f"eventBus.on('{ev}'")[1].split("eventBus.on(")[0]
+        assert "if (_voiceOverlap.has(data?.message_id)) return;" in body, ev
+    end = js.split("eventBus.on('voice_turn_end'")[1].split("eventBus.on(")[0]
+    assert end.index("if (_voiceOverlap.delete(data?.message_id)) return;") < end.index("if (!_voiceTurnActive)")
+    assert "_voiceOverlap.clear();" in end
+    # the server names the line a door's, with its own message id on all three events
+    rooms = (root / "core" / "rooms.py").read_text(encoding="utf-8")
+    door = rooms.split("def _door_line(")[1].split("\ndef ")[0]
+    assert "'kind': DOOR" in door and door.count("'message_id': mid") == 3

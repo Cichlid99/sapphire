@@ -7,9 +7,10 @@
 # Prompt, tools, scopes, provider are all resolved at construction time.
 
 import logging
+import re
+import string
 import time
 from contextvars import ContextVar
-from datetime import datetime
 from typing import Dict, Any, Optional, Tuple, List
 
 import config
@@ -25,6 +26,36 @@ current_task_persona: ContextVar[Optional[str]] = ContextVar('current_task_perso
 
 # Warn once per process about a loop-guard version skew (see helper below).
 _loop_guard_skew_warned = False
+
+
+_FILLER = frozenset(string.punctuation + string.whitespace + '\u2026\u2014\u2013\u00b7\u2022')
+from core.chat.llm_providers.base import LENGTH_FINISH as _LENGTH_FINISH   # openai-compat / anthropic / responses
+
+
+def visible_answer(text: str) -> str:
+    """What a person would see of a reply: think blocks gone (core.think, the
+    one reader of those tags)."""
+    from core import think
+    return think.strip(text)
+
+
+def degenerate_reason(text: str, finish=None) -> Optional[str]:
+    """Why `text` is not an answer, or None. The shapes seen in the wild: a
+    wall of '...' paragraphs (a Discord bot dripped 1500 of them, 2026-09-25),
+    the same line on repeat, a two-token stub left after reasoning spent the
+    budget. Emoji-only and short stylistic replies ('...', '?!') pass."""
+    t = (text or '').strip()
+    if not t:
+        return 'empty'
+    n = len(t)
+    if n >= 12 and sum(c not in _FILLER for c in t) < n * 0.2:
+        return 'punctuation wall'
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    if len(lines) >= 6 and max(lines.count(ln) for ln in set(lines)) >= len(lines) * 0.6:
+        return 'repeated line'
+    if finish in _LENGTH_FINISH and n < 8:
+        return 'truncated fragment'
+    return None
 
 
 def _exec_with_loop_counts(fn, *args, loop_counts=None, **kwargs):
@@ -87,6 +118,22 @@ def _scrub_inline_images(msg: Dict[str, Any]) -> Dict[str, Any]:
     return {**msg, "content": kept}
 
 
+def closed_scopes(task_settings):
+    """The data scopes a task has shut: every registered scope it did not list,
+    or listed as 'none' - exactly the set _build_scopes force-disables. Flags
+    (private_chat, a bool) are not scopes. The resolver sheds the tools that
+    need one of these (2026-10-08)."""
+    from core.chat.function_manager import SCOPE_REGISTRY
+    closed = set()
+    for key, reg in list(SCOPE_REGISTRY.items()):
+        setting = reg.get('setting')
+        if not setting or isinstance(reg.get('default'), bool):
+            continue
+        if (task_settings or {}).get(setting) in (None, '', 'none'):
+            closed.add(key)
+    return closed
+
+
 class ExecutionContext:
     """Self-contained execution environment for a single task run.
 
@@ -95,8 +142,12 @@ class ExecutionContext:
     """
 
     def __init__(self, function_manager, tool_engine, task_settings: Dict[str, Any],
-                 session_manager=None, cancel_check=None):
+                 session_manager=None, cancel_check=None, on_tool=None):
         self.fm = function_manager
+        # on_tool(name) fires as each tool call is recorded, so a watcher (an
+        # agent's transcript) sees progress while the run is still going -
+        # tool_log alone is only readable after run() returns. 2026-10-06.
+        self.on_tool = on_tool
         # Zero-arg callable polled by run(): True = stop. Checked at the top
         # of every tool round AND between the LLM's reply and its tool batch,
         # so a cancel never executes another tool. The LLM HTTP call itself
@@ -120,7 +171,7 @@ class ExecutionContext:
         # continuity run's mindpalace metadata.
         self.system_prompt = self._build_prompt()
         self.tools = self._resolve_tools()
-        self._allowed_tool_names = {t["function"]["name"] for t in self.tools if "function" in t} if self.tools else None
+        self._allowed_tool_names = {t["function"]["name"] for t in (self.tools or []) if "function" in t}
         self.provider_key, self.provider, self.model_override = self._resolve_provider()
         self.scopes = self._build_scopes()
         self.gen_params = self._build_gen_params()
@@ -131,6 +182,15 @@ class ExecutionContext:
         # placeholder" so agent UI / status reports don't render a green
         # success for a no-op run. Scout #15 — 2026-04-20. None = clean run.
         self.degraded_reason: Optional[str] = None
+
+    def _tell_tool(self, names):
+        if self.on_tool is None:
+            return
+        for n in names:
+            try:
+                self.on_tool(n)
+            except Exception as e:
+                logger.debug(f"[ExecCtx] on_tool failed: {e}")
 
     def _is_cancelled(self) -> bool:
         if self.cancelled:
@@ -178,25 +238,13 @@ class ExecutionContext:
         ai_name = 'Sapphire'
         system_prompt = system_prompt.replace("{user_name}", username).replace("{ai_name}", ai_name)
 
-        # Datetime injection. inject_datetime='date' stamps the DAY only —
-        # for multi-run sessions (librarian nights) a minute stamp would
-        # change the system prompt every run and torch the provider's
-        # prompt cache across the whole session. True keeps the classic
-        # minute form.
-        inject_dt = self.task_settings.get("inject_datetime")
-        if inject_dt:
-            try:
-                from zoneinfo import ZoneInfo
-                tz_name = getattr(config, 'USER_TIMEZONE', 'UTC') or 'UTC'
-                now = datetime.now(ZoneInfo(tz_name))
-                tz_label = f" ({tz_name})"
-            except Exception:
-                now = datetime.now()
-                tz_label = ""
-            if inject_dt == 'date':
-                system_prompt = f"{system_prompt}\n\nCurrent date: {now.strftime('%A, %B %d, %Y')}{tz_label}"
-            else:
-                system_prompt = f"{system_prompt}\n\nCurrent date/time: {now.strftime('%A, %B %d, %Y at %I:%M %p')}{tz_label}"
+        # No clock here. Per-turn context (the time when the task asks for it,
+        # plugin ghost text, the idle line) rides the ghost row _run_inner adds
+        # before the live user row (core/ghost_messages.py), as the chat lane
+        # has since 2026-05-08. A minute stamp on this prompt re-read the whole
+        # prompt at every minute boundary on any backend that caches a prefix
+        # (an agent's tool loop runs for minutes); 'date' was the workaround
+        # and now means the same as True.
 
         # Task-supplied append (e.g. the librarian's session-start self
         # snapshot) — ambient identity context, not a message. Rides every
@@ -215,8 +263,16 @@ class ExecutionContext:
         extra_toolsets = self.task_settings.get("extra_toolsets") or []
         # ONE rule, in the manager (broadsword H12) — same names the live
         # setter enables (hidden tools included in the rule), then the mode
-        # filter + settings gate, no mutation.
-        tools = self.fm.resolve_tools(toolset_name, extra_toolsets)
+        # filter + settings gate, no mutation. add_tools/drop_tools: single
+        # names a task adds or withholds (a `self` agent's memory tools).
+        # closed_scopes: _build_scopes force-disables every registered scope
+        # this task did not list (or listed as 'none'); a tool that needs one
+        # of those could only answer "scope disabled" - it is shed here, so
+        # the lean agent stops carrying nine dead tools (2026-10-08).
+        tools = self.fm.resolve_tools(toolset_name, extra_toolsets,
+                                      add_tools=self.task_settings.get("add_tools"),
+                                      drop_tools=self.task_settings.get("drop_tools"),
+                                      closed_scopes=closed_scopes(self.task_settings))
         logger.info(f"[ExecCtx] Toolset '{toolset_name}': {len(tools or [])} tools")
         return tools
 
@@ -319,7 +375,10 @@ class ExecutionContext:
         requires_privacy = bool(getattr(self, '_prompt_privacy_required', False))
         try:
             sel = resolve(provider_key, model_override, private=requires_privacy,
-                          timeout=self.task_settings.get("llm_request_timeout"))
+                          timeout=self.task_settings.get("llm_request_timeout"),
+                          # {session} affinity keys on the target chat; a task
+                          # with no chat rides the per-install fallback id.
+                          conversation=self.task_settings.get("chat_target") or None)
         except PrivacyRefused as e:
             raise PrivacyRefused(
                 f"Task requires privacy (private target chat, or prompt "
@@ -358,8 +417,10 @@ class ExecutionContext:
                               If None, runs ephemeral (system + user only).
             images: Optional plugin-supplied images [{"data": b64, "media_type": str}].
                     Shown to the LLM as base64 blocks THIS turn only, gated on
-                    provider vision support; non-vision falls back to a CLIP vibe
-                    description. new_messages always persists the marker form.
+                    provider vision support; non-vision gets the image described in
+                    words (core.image_describe: CLIP or a vision provider).
+                    new_messages persists the marker form, plus that description
+                    when a text-only model needed one.
         """
         # filter_to_thinking_only from its real home — chat.py stopped
         # re-exporting it when the blocking engine died (merge 2026-08-17).
@@ -382,8 +443,11 @@ class ExecutionContext:
         """Build the user message content the LLM sees this turn.
 
         Returns (llm_content, persist_content). llm_content carries base64 image
-        blocks for vision models (or vibe-augmented text otherwise); persist_content
-        is always the marker-string `user_input` so chat history never stores base64.
+        blocks for vision models (or the described text otherwise). persist_content
+        never holds base64: the marker-string `user_input` for a vision model, and
+        for a text-only model the same described text she read — the caption stays
+        in history, so the next turn still knows what the image was (2026-09-26;
+        the chat lane always did: its caption rides the tool result).
         """
         if not images:
             return user_input, user_input
@@ -398,21 +462,77 @@ class ExecutionContext:
                     "media_type": img.get("media_type", "image/jpeg"),
                 })
             return content, user_input
-        # No vision: describe the image(s) so the model gets the vibe, not a drop.
+        # No vision: describe the image(s) in words so the model gets them, not a
+        # drop. Same privacy the task's own brain was resolved with (_resolve_provider).
         import base64
         vibe_parts = []
+        private = bool(getattr(self, '_prompt_privacy_required', False))
         for img in images:
             try:
-                from core import vibes as _vibes
-                vibe_parts.append(_vibes.describe(base64.b64decode(img["data"])))
+                from core import image_describe
+                raw = base64.b64decode(img["data"])
+                # A saved event image keeps its description on its own row.
+                vibe_parts.append(image_describe.for_image(img["id"], raw, private=private) if img.get("id")
+                                  else image_describe.describe(raw, private=private))
             except Exception as e:
-                logger.warning(f"[EVENT-IMG] vibe describe failed: {e}")
+                logger.warning(f"[EVENT-IMG] describe failed: {e}")
         augmented = user_input
         if vibe_parts:
             augmented = (user_input + "\n\n" + "\n\n".join(p for p in vibe_parts if p)).strip()
-        # Persist the marker form (user_input), but the LLM this turn sees the
-        # vibe-augmented text. Persisting the marker keeps replay clean.
-        return augmented, user_input
+        # The description is persisted WITH the markers: a text-only model gets
+        # no image on replay, so a caption that lived one turn left her with an
+        # id and nothing else. Text only — never base64.
+        return augmented, augmented
+
+    def _row_meta(self, response_msg, content, t0, t1):
+        """The metrics block the web lane stamps on every assistant row (the
+        ui.js footer: provider, model, tokens, seconds, finish). The same
+        builder, so a task's turn in a chat shows its numbers too; before
+        2026-11-01 those rows were blank and a slow turn had nothing to say."""
+        try:
+            from core.chat.chat_streaming import usage_metadata, _stamp_finish
+            model = self.model_override or getattr(self.provider, 'model', '')
+            usage = getattr(response_msg, 'usage', None)
+            if usage is not None and not isinstance(usage, dict):
+                return None                                   # a stub response: nothing real to count
+            meta = usage_metadata(self.provider_key, model, response_msg, content or '',
+                                  getattr(response_msg, 'thinking', None), t0, t1)
+            _stamp_finish(meta, getattr(response_msg, 'finish_reason', None), content or '', self.provider_key)
+            return meta
+        except Exception as e:
+            logger.debug(f"[ExecCtx] row metadata skipped: {e}")
+            return None
+
+    def _ghost_row(self, user_input):
+        """The per-turn ghost row the chat lane sends (core/ghost_messages.py):
+        the time when the task asks for it (`inject_datetime`, True or 'date'),
+        plugin `ghost_inject` text, the idle line for the chat. Labeled as the
+        app's own context, never persisted (`_inject`), placed right before the
+        live user row so the system prompt and the history stay a stable,
+        cacheable prefix. Before 2026-11-01 this lane stamped the minute onto
+        the system prompt instead. Spice stays off for a task: it has none of
+        its own, and the chat's is the web lane's business."""
+        try:
+            from core.ghost_messages import build_ghost_message
+            settings = {'inject_datetime': bool(self.task_settings.get('inject_datetime')),
+                        'spice_enabled': False}
+            target = self.task_settings.get('chat_target') or None
+            text = build_ghost_message(None, settings, user_input or '', chat_name=target)
+            if target:
+                from core import ghost_messages
+                ghost_messages.remember(target, text)   # the sidebar's "last ghost" (private: never kept)
+        except Exception as e:
+            logger.warning(f"[ExecCtx] ghost row skipped: {e}")
+            return None
+        return {"role": "user", "content": text, "_inject": True} if text else None
+
+    def _with_meta(self, row, response_msg, content, t0, t1):
+        """`row` with its metrics block when one could be built; a row without
+        one stays exactly as it was (no `metadata: None` in history)."""
+        meta = self._row_meta(response_msg, content, t0, t1)
+        if meta:
+            row["metadata"] = meta
+        return row
 
     def _run_inner(self, user_input, history_messages, filter_to_thinking_only, _inject_tool_images,
                    images=None):
@@ -424,18 +544,17 @@ class ExecutionContext:
         # deletes front messages, which would make a frozen msg_start_idx stale and
         # silently drop the user turn from the persisted slice. 2026-06-13.
         user_msg = {"role": "user", "content": llm_content}
+        ghost = self._ghost_row(user_input)           # per-turn context rides here, never the system prompt
         if history_messages is not None:
             # Foreground mode — use existing chat history
             messages = [{"role": "system", "content": self.system_prompt}] + history_messages
-            msg_start_idx = len(messages)  # initial position + fallback anchor
-            messages.append(user_msg)
         else:
             # Ephemeral — no history
-            messages = [
-                {"role": "system", "content": self.system_prompt},
-            ]
-            msg_start_idx = len(messages)
-            messages.append(user_msg)
+            messages = [{"role": "system", "content": self.system_prompt}]
+        if ghost:
+            messages.append(ghost)
+        msg_start_idx = len(messages)  # the user row's initial position + fallback anchor
+        messages.append(user_msg)
 
         # The scheduler stores 0 as the "unset / use default" sentinel for
         # max_tool_rounds and max_parallel_tools (scheduler.py:320-321,
@@ -448,8 +567,9 @@ class ExecutionContext:
         # Chaos scout #5/#10 (2026-04-20) protected against literal-0 cap-out
         # but mistook the scheduler's 0-default as a real value — preserved
         # the safety here by falling through to config defaults instead.
-        # context_limit IS different: 0 there legitimately means "unlimited"
-        # and the downstream `if context_limit > 0` check expects that.
+        # context_limit follows the same `or`: 0 / missing = the global
+        # CONTEXT_LIMIT, which is what the task editor promises ("0 = app
+        # default"). Unlimited is only reachable by setting THAT to 0.
         # Tool-image sink: only when the caller set a stream-brain override is
         # the effective chat genuinely this run's chat — without one, the sink
         # would key images to the OPERATOR'S open chat (P3-T4 mis-cascade), so
@@ -461,8 +581,10 @@ class ExecutionContext:
         max_iterations = max(1, _rounds)
         _parallel = self.task_settings.get("max_parallel_tools") or config.MAX_PARALLEL_TOOLS
         max_parallel = max(1, _parallel)
-        _ctx = self.task_settings.get("context_limit")
-        context_limit = _ctx if _ctx is not None else getattr(config, 'CONTEXT_LIMIT', 0)
+        # Before 2026-09-26 a task's 0 meant NO limit, so every default-created
+        # task shipped its whole chat: Discord Chat reached 271k tokens a turn
+        # and Movie Night blew LM Studio's window with no trim log to say why.
+        context_limit = self.task_settings.get("context_limit") or getattr(config, 'CONTEXT_LIMIT', 0)
 
         # Tool schemas are part of the actual API payload, so they MUST be
         # included in the budget. Without this, a task with 158 tools loaded
@@ -472,7 +594,7 @@ class ExecutionContext:
         # message content can't free schema bytes; the user has to either
         # reduce the toolset or raise context_limit. Surfacing both numbers
         # in the error message tells them which lever to pull.
-        from core.chat.history import count_tokens
+        from core.chat.history import count_tokens, count_message_tokens
         tool_schema_tokens = 0
         if self.tools:
             try:
@@ -489,8 +611,21 @@ class ExecutionContext:
                      f"tools={len(self.tools) if self.tools else 0} "
                      f"(~{tool_schema_tokens} schema tokens), "
                      f"history={len(history_messages) if history_messages else 0} msgs")
+        from core.chat import budget
+        _model = self.model_override or getattr(self.provider, 'model', '')
+        _fm = getattr(self.tool_engine, 'function_manager', None)
+
+        def _expiry(name):
+            meta = _fm.tool_meta(name) if _fm is not None and hasattr(_fm, 'tool_meta') else None
+            return meta.get('expires') if isinstance(meta, dict) else False   # False: not loaded, never expires
+        # whose watermark and meter: the chat's own. ONE key per conversation,
+        # whichever lane speaks: the web turn and this one share the cut point
+        # and the context bar. A `task:` key of its own hid both (2026-11-01).
+        _mark = (self.task_settings.get('chat_target')
+                 if history_messages is not None and self.task_settings.get('chat_target') else None)
         final_content = None
         llm_retries = 0  # one rescue decode per run — shared by both garbage shapes below
+        cut_streak = 0   # tool-call rounds cut at max_tokens, in a row
 
         overflow_reason = None
         loop_counts = {}  # per-turn per-tool call counts (loop guard); turn-local by design
@@ -498,75 +633,29 @@ class ExecutionContext:
             if self._is_cancelled():
                 logger.info(f"[ExecCtx] cancelled before round {i+1}")
                 break
-            # Context limit check — auto-trim oldest messages rather than bail.
-            # Previously this break fired before we ever called the LLM whenever
-            # loaded history was already >90% of the task's context_limit,
-            # producing a silent "(No response — tool loop exhausted)" placeholder.
-            # Now we aggressively trim the oldest non-system messages, clean up
-            # orphaned tool-result heads, retry under 80% of limit, and only
-            # give up with a specific reason if trim can't help.
-            if context_limit > 0:
-                msg_tokens = sum(count_tokens(str(m.get("content", ""))) for m in messages)
-                total_tokens = msg_tokens + tool_schema_tokens
-                if total_tokens > context_limit * 0.9:
-                    sys_idx = 1 if messages and messages[0].get("role") == "system" else 0
-                    non_system = len(messages) - sys_idx
-                    if non_system > 4:
-                        drop = max(1, non_system // 4)
-                        # Trim is for OLD history ONLY — never delete the current
-                        # turn's user message or anything after it. On a short/empty
-                        # chat user_msg sits near the front and the raw drop range
-                        # would delete it, which loses the LLM's actual prompt AND
-                        # reopens the stale-anchor bug via the identity fallback
-                        # (next(...) misses → falls back to a stale msg_start_idx).
-                        # Clamp so the delete never reaches user_msg. 2026-06-13.
-                        protect_idx = next((i for i, m in enumerate(messages) if m is user_msg), len(messages))
-                        drop = min(drop, max(0, protect_idx - sys_idx))
-                        if drop > 0:
-                            del messages[sys_idx:sys_idx + drop]
-                            # Strip any orphaned tool-result messages now at the front
-                            while len(messages) > sys_idx and messages[sys_idx].get("role") == "tool":
-                                messages.pop(sys_idx)
-                            # Also strip an assistant that had tool_calls whose results
-                            # just got dropped (would become orphan at LLM call time)
-                            if len(messages) > sys_idx and messages[sys_idx].get("role") == "assistant" and messages[sys_idx].get("tool_calls"):
-                                messages.pop(sys_idx)
-                            new_msg_tokens = sum(count_tokens(str(m.get("content", ""))) for m in messages)
-                            new_total = new_msg_tokens + tool_schema_tokens
-                            logger.warning(
-                                f"[ExecCtx] Context trim: dropped ~{drop} oldest msgs "
-                                f"({total_tokens} → {new_total} tokens, "
-                                f"limit {context_limit}; tool schemas {tool_schema_tokens})"
-                            )
-                            total_tokens = new_total
-                            msg_tokens = new_msg_tokens
-                    if total_tokens > context_limit * 0.9:
-                        # Trim couldn't rescue this turn — give a specific reason
-                        # that points at the actual lever to pull. With heavy
-                        # toolsets, schemas often exceed the limit on their own
-                        # and clearing chat history won't help.
-                        n_tools = len(self.tools) if self.tools else 0
-                        if tool_schema_tokens > context_limit * 0.7:
-                            advice = (
-                                f"Toolset is too large for this context_limit "
-                                f"({n_tools} tools = {tool_schema_tokens} schema tokens). "
-                                f"Reduce toolset size or raise context_limit."
-                            )
-                        else:
-                            advice = (
-                                f"Clear older chat history or raise context_limit."
-                            )
-                        overflow_reason = (
-                            f"(Context overflow — {total_tokens}/{context_limit} tokens "
-                            f"({msg_tokens} messages + {tool_schema_tokens} tool schemas "
-                            f"from {n_tools} tools). {advice})"
-                        )
-                        logger.error(f"[ExecCtx] {overflow_reason}")
-                        break
-
+            # The one budgeter (core/chat/budget.py), as the chat lane uses it:
+            # the real window (a local server's loaded context wins over a
+            # bigger limit), room for the reply, expired tool results as one
+            # line, the oldest turns out of view - on a copy; `messages` keeps
+            # everything and this turn (user_msg on) is never cut. It replaces
+            # this lane's own 90%/80% trim, which counted no reply room, no
+            # tool_call arguments and every picture as 1500 tokens.
+            try:
+                fitted = budget.fit(messages, self.tools, self.provider, self.provider_key, _model,
+                                    self.gen_params.get('max_tokens'), chat=_mark, live=user_msg,
+                                    expiry=_expiry, limit=context_limit, label='a task')
+            except budget.ContextFull as e:
+                overflow_reason = f"(Context overflow - {e})"
+                logger.error(f"[ExecCtx] {overflow_reason}")
+                break
+            gen_params = (self.gen_params if fitted.max_tokens == self.gen_params.get('max_tokens')
+                          else {**self.gen_params, 'max_tokens': fitted.max_tokens})
+            _t0 = time.time()
             response_msg = self.tool_engine.call_llm_with_metrics(
-                self.provider, messages, self.gen_params, tools=self.tools
+                self.provider, fitted.messages, gen_params, tools=self.tools
             )
+            _t1 = time.time()
+            budget.learn_usage(fitted, getattr(response_msg, 'usage', None))
 
             # A cancel that landed during the LLM call: nothing from this
             # reply is appended or executed — no tool side effects after the
@@ -575,18 +664,27 @@ class ExecutionContext:
                 logger.info(f"[ExecCtx] cancelled after round {i+1}'s LLM reply — dropping it")
                 break
 
+            # What a person would see. Reasoning substituted for an empty
+            # answer (openai_compat's fallback) and think-only text are NOT
+            # answers on this lane: every outbound door (Discord, Telegram,
+            # email, TTS) is downstream of here. The web chat renders those
+            # itself and never comes through this loop.
+            _reasoning_only = getattr(response_msg, 'content_is_reasoning', False) is True
+            _visible = '' if _reasoning_only else visible_answer(response_msg.content or '')
+
             if response_msg.has_tool_calls:
                 filtered = filter_to_thinking_only(response_msg.content or "")
                 tool_calls = response_msg.get_tool_calls_as_dicts()[:max_parallel]
                 # Carry `thinking` for DeepSeek-reasoner round-trip on next
                 # iteration; harmless for other providers. 2026-05-14.
                 _thinking = getattr(response_msg, "thinking", None)
-                messages.append({
+                messages.append(self._with_meta({
                     "role": "assistant", "content": filtered,
                     "tool_calls": tool_calls,
                     "thinking": _thinking,
-                })
+                }, response_msg, filtered, _t0, _t1))
                 self.tool_log.extend(tc.get('function', {}).get('name', '?') for tc in tool_calls)
+                self._tell_tool(tc.get('function', {}).get('name', '?') for tc in tool_calls)
                 # Cap at source: a runaway agent can append thousands. The
                 # poll-payload cap in BaseWorker.to_dict is a safety net; this
                 # is the actual bound. Keep the last 500. Scout longevity #3.
@@ -596,7 +694,7 @@ class ExecutionContext:
                     self.tool_engine.execute_tool_calls,
                     tool_calls, messages, None, self.provider, scopes=self.scopes,
                     allowed_tools=self._allowed_tool_names, loop_counts=loop_counts,
-                    image_sink=_image_sink
+                    image_sink=_image_sink, finish=getattr(response_msg, 'finish_reason', None)
                 )
                 if tool_images:
                     _inject_tool_images(messages, tool_images, self.provider)
@@ -614,16 +712,29 @@ class ExecutionContext:
                     )
                     logger.warning(f"[ExecCtx] {self.degraded_reason}")
                     break
+                # Two rounds in a row cut at max_tokens mid-call: each retry costs a
+                # full max_tokens and lands the same way. Stop, and say why.
+                cut_streak = cut_streak + 1 if response_msg.finish_reason in _LENGTH_FINISH else 0
+                if cut_streak >= 2:
+                    self.degraded_reason = (
+                        "Two tool calls in a row were cut off at the reply length limit (max_tokens) "
+                        "before their arguments finished. Stopped. Raise Max Tokens for this provider "
+                        "in Settings › LLM, or ask for less per step.")
+                    logger.warning(f"[ExecCtx] {self.degraded_reason}")
+                    break
                 continue
 
-            elif response_msg.content:
-                fn_data = self.tool_engine.extract_function_call_from_text(response_msg.content)
+            elif response_msg.content and _visible:
+                # No tools offered = nothing to call: tool-shaped text is just text.
+                fn_data = (self.tool_engine.extract_function_call_from_text(response_msg.content)
+                           if self._allowed_tool_names else None)
                 if fn_data:
                     self.tool_log.append(fn_data.get('name', '?'))
+                    self._tell_tool([fn_data.get('name', '?')])
                     if len(self.tool_log) > 500:
                         del self.tool_log[:-500]
                     filtered = filter_to_thinking_only(response_msg.content)
-                    _, tool_images = _exec_with_loop_counts(
+                    _, tool_images, _, _ = _exec_with_loop_counts(
                         self.tool_engine.execute_text_based_tool_call,
                         fn_data, filtered, messages, None, self.provider, scopes=self.scopes,
                         allowed_tools=self._allowed_tool_names, loop_counts=loop_counts,
@@ -643,20 +754,37 @@ class ExecutionContext:
                 # flags degraded so workers don't count the message as ok.
                 # Provider dialects for "hit the token ceiling": openai-compat
                 # says 'length', Claude/anthropic-compat pass raw 'max_tokens',
-                # openai_responses says 'incomplete' (fixer-scout, 2026-07-19 —
+                # openai_responses maps its max_output_tokens 'incomplete' to 'length' (fixer-scout, 2026-07-19 —
                 # matching only 'length' left the b12 class live elsewhere).
                 _finish = getattr(response_msg, 'finish_reason', None)
-                if _finish in ('length', 'max_tokens', 'incomplete') and self.tools:
+                # A wall of '...', a line on repeat, a two-token stub after
+                # reasoning spent the budget: not an answer on ANY lane. Same
+                # one rescue decode; a second failure DROPS it — an empty
+                # bubble carrying the reason beats 1500 Discord messages of
+                # dots (VIP report, 2026-09-25).
+                _garbage = degenerate_reason(_visible, _finish)
+                if _garbage or (_finish in _LENGTH_FINISH and self.tools):
                     if llm_retries < 1 and i + 1 < max_iterations:
                         # (last-iteration length-deaths skip the retry — the
                         # continue would exit the loop and DROP the text the
                         # audit contract promises to keep.)
                         llm_retries += 1
+                        _what = (f"output looks degenerate ({_garbage})" if _garbage
+                                 else f"finish={_finish} with no tool call")
                         logger.warning(
-                            f"[ExecCtx] finish={_finish} with no tool call "
-                            f"({len(response_msg.content)} chars) — retrying "
-                            f"turn once with a fresh decode.")
+                            f"[ExecCtx] {_what} ({len(response_msg.content)} chars, "
+                            f"finish={_finish}) — retrying turn once with a fresh decode.")
                         continue
+                    if _garbage:
+                        self.degraded_reason = (
+                            f"LLM output looked degenerate ({_garbage}; "
+                            f"{len(response_msg.content)} chars, finish={_finish}) "
+                            f"— dropped, nothing sent.")
+                        logger.warning(f"[ExecCtx] {self.degraded_reason}")
+                        final_content = ""
+                        messages.append(self._with_meta({"role": "assistant", "content": ""},
+                                                        response_msg, "", _t0, _t1))
+                        break
                     self.degraded_reason = (
                         "LLM hit max_tokens without completing a tool call "
                         "(truncated text kept for audit)."
@@ -664,25 +792,27 @@ class ExecutionContext:
                     logger.warning(f"[ExecCtx] {self.degraded_reason}")
 
                 final_content = response_msg.content
-                messages.append({"role": "assistant", "content": final_content})
+                messages.append(self._with_meta({"role": "assistant", "content": final_content},
+                                                response_msg, final_content, _t0, _t1))
                 break
             else:
-                # Provider returned no content AND no tool_calls. This is
-                # rare but happens with some smaller / quantized models or
-                # when a provider trims to fit its own input cap and has
-                # no budget left for output. Same rescue as the length-death
-                # above: empty is never a legitimate answer, so spend the
-                # run's one retry before breaking degraded. Scout 2 #3.
+                # No answer and no tool_calls: empty content (a small /
+                # quantized model, a provider that trimmed to its input cap),
+                # reasoning substituted for content, or a think block with
+                # nothing after it (the budget went to thinking). Same rescue
+                # as the length-death above: spend the run's one retry, then
+                # break degraded. Scout 2 #3.
+                _why = ('reasoning only' if _reasoning_only
+                        else 'thinking only' if response_msg.content else 'empty content')
                 if llm_retries < 1 and i + 1 < max_iterations:
                     llm_retries += 1
                     logger.warning(
-                        "[ExecCtx] LLM returned empty content with no tool "
-                        "calls — retrying turn once.")
+                        f"[ExecCtx] LLM returned {_why} with no tool calls — retrying turn once.")
                     continue
                 self.degraded_reason = (
-                    "LLM returned empty content with no tool calls "
-                    "(provider may have hit its own input cap or model "
-                    "produced no output)."
+                    f"LLM returned {_why} with no tool calls "
+                    "(provider may have hit its own input cap, spent the "
+                    "budget thinking, or produced no output)."
                 )
                 logger.warning(f"[ExecCtx] {self.degraded_reason}")
                 break
@@ -777,7 +907,9 @@ class ExecutionContext:
                     )
                 elif overflow_reason:
                     self.degraded_reason = overflow_reason
-                else:
+                elif not self.degraded_reason:
+                    # (an in-loop reason — empty / reasoning-only / degenerate
+                    # output — used to be overwritten here with "exhausted")
                     self.degraded_reason = (
                         f"Tool loop exhausted after {max_iterations} rounds without "
                         f"a final reply. Tools called: {', '.join(self.tool_log) or '(none)'}."
@@ -802,7 +934,8 @@ class ExecutionContext:
         # rounds, but history must persist the MARKER form (text + <<IMG::...>>),
         # never inline base64 — otherwise every replay re-sends the image and
         # bloats the chat. Swap the anchored user message's content to the marker
-        # form. No-op when no images were passed (persist_content == llm_content).
+        # form. No-op when no images were passed, and for a text-only model that
+        # read a description (persist_content == llm_content both times).
         if images and len(messages) > cur_idx:
             _um = messages[cur_idx]
             if _um.get("role") == "user":
@@ -815,7 +948,9 @@ class ExecutionContext:
         # turn-only and must not persist (same replay-bloat hazard the swap
         # guards for event images). 2026-06-13. Only include if we got a response —
         # an orphaned user message with no assistant reply corrupts chat history.
-        new = [_scrub_inline_images(m) for m in messages[cur_idx:]]
+        # The app's own rows (`_inject`: the tool-image note) stay turn-only, as
+        # in the chat lane: stored, a note row reads as the person's turn later.
+        new = [_scrub_inline_images(m) for m in messages[cur_idx:] if not m.get("_inject")]
         has_assistant = any(m.get("role") == "assistant" for m in new)
         self.new_messages = new if has_assistant else []
 

@@ -25,6 +25,21 @@ def get_temp_dir():
     return tempfile.gettempdir()
 
 
+# render() reasons that mean "quiet on purpose", not a failure. The browser's
+# whole-blob route turns these into 204 (nothing to play); the rest are 503.
+NOTHING_TO_SAY = "There was nothing to say after cleanup."
+CANCELLED_BY_PLUGIN = "Speech was cancelled by a plugin."
+NOT_PLAYED_HERE = "Speech is not played on this computer (Settings > Voice > Play speech here is off)."
+QUIET_REASONS = frozenset({NOTHING_TO_SAY, CANCELLED_BY_PLUGIN, NOT_PLAYED_HERE})
+
+
+def local_playback_on() -> bool:
+    """Settings > Voice > Play speech here. Off = speech is still made for
+    plugins and devices (every TTS hook fires); nothing plays on this
+    computer or in its browser. Satellites, phones and bots are elsewhere."""
+    return bool(getattr(config, 'TTS_LOCAL_PLAYBACK', True))
+
+
 class TTSClient:
     """TTS orchestrator — text processing, playback, hooks. Delegates audio generation to a provider."""
 
@@ -34,6 +49,9 @@ class TTSClient:
         self.pitch_shift = 0.98
         self.speed = 1.3
         self.voice_name = "af_heart"
+        # One call's own voice (speak_sync voice=): a task speaks as itself
+        # without retuning the client every other lane reads (hunt 21).
+        self._call = threading.local()
         self.temp_dir = get_temp_dir()
 
         # Provider handles audio generation (Kokoro, ElevenLabs, etc.)
@@ -46,6 +64,7 @@ class TTSClient:
         self.should_stop = threading.Event()
         self._is_playing = False
         self._generation = 0  # epoch counter — prevents stale threads from playing
+        self._playing_gen = None  # the generation that set _is_playing (only it may clear it)
         
         # Audio output device setup
         self.output_device = None
@@ -63,6 +82,23 @@ class TTSClient:
         else:
             logger.warning("Audio playback unavailable - TTS will be silent")
     
+    _REPROBE_S = 30
+
+    def _audio_ready(self):
+        """Whether there is an output to play on, looking again at most every
+        30 s while there isn't: a speaker lost at boot (Sapphire up before
+        PipeWire) or mid-play (a Bluetooth or HDMI sink dropping) left her
+        voice off until a restart (hunt 21)."""
+        if self.audio_available:
+            return True
+        now = time.monotonic()
+        if now - getattr(self, '_last_probe', 0.0) >= self._REPROBE_S:
+            self._last_probe = now
+            self._init_output_device()
+            if self.audio_available:
+                logger.info(f"[TTS] output device found again: {getattr(self, 'output_device_name', '?')}")
+        return self.audio_available
+
     def _init_output_device(self):
         """Find a working output device via DeviceManager (respects AUDIO_OUTPUT_DEVICE setting)."""
         self.audio_available = False
@@ -209,13 +245,15 @@ class TTSClient:
 
     def _process_text_for_tts(self, text):
         """Strip markdown/tags and normalize text for speech."""
-        processed_text = text
+        from core import think
+        processed_text = think.strip(text)       # thinking out first (the one reader)
 
         # Remove block-level content entirely
         block_patterns = [
-            r'<think>.*?</think>',           # Think tags
-            r'<reasoning>.*?</reasoning>',   # Reasoning tags
             r'<tools>.*?</tools>',           # Tools tags
+            r'<tool_call>.*?</tool_call>',   # text-format tool calls: her input, not speech
+            r'<function=.*?</function>',
+            r'\b(?:https?://|www\.)\S+',      # bare web addresses (hunt 21)
             r'```[\s\S]*?```',               # Code blocks (fenced)
             r'`[^`]+`',                      # Inline code
             r'!\[.*?\]\(.*?\)',              # Image markdown ![alt](url)
@@ -225,7 +263,10 @@ class TTSClient:
             # every blob-lane speak (streaming.py had this order since
             # 2026-05-28; this cleaner never got it — broadsword M-C5).
             r'<<avatar:\s*[a-zA-Z0-9_]+(?:\s+(?:once|loop|\d+(?:\.\d+)?s))?>>',
-            r'<[^>]+>',                      # HTML tags
+            # HTML tags: a real tag opens with a letter (or / or !) and holds
+            # no second '<'. The old `<[^>]+>` under DOTALL ate everything
+            # from a stray '<' ("x < y") to the next '>' anywhere after it.
+            r'</?[a-zA-Z!][^<>]*>',
         ]
         for pattern in block_patterns:
             processed_text = re.sub(pattern, ' ', processed_text, flags=re.DOTALL)
@@ -243,9 +284,10 @@ class TTSClient:
         processed_text = re.sub(r'\n{2,}', '. ', processed_text)
         processed_text = re.sub(r'\n', '. ', processed_text)
 
-        ui_words = ['Copy', 'Copied!', 'Failed', 'Loading...', '...']
-        for word in ui_words:
-            processed_text = processed_text.replace(word, '')
+        # An ellipsis is a pause. (This used to also delete the words Copy,
+        # Copied!, Failed and Loading... wherever they stood - leftovers from
+        # scraping the chat page - so "Failed to back up" was read "to back up".)
+        processed_text = processed_text.replace('...', '. ')
 
         processed_text = re.sub(r'[.!?,]+\s*[.!?,]+', '. ', processed_text)
         processed_text = re.sub(r'\s+', ' ', processed_text).strip()
@@ -269,7 +311,7 @@ class TTSClient:
             logger.info(f"[TTS] {_gate} — speech skipped")
             return False
 
-        if not self.audio_available:
+        if not self._audio_ready():
             logger.warning("Audio playback unavailable - skipping TTS")
             return False
 
@@ -288,13 +330,19 @@ class TTSClient:
                 return False
             processed_text = tts_event.tts_text
 
+        # After pre_tts on purpose: text consumers (an avatar plugin) still
+        # hear what she would have said here.
+        if not local_playback_on():
+            logger.info("[TTS] speak: Play speech here is off - not played")
+            return False
+
         self.stop()
         self._generation += 1
         gen = self._generation
         self.should_stop.clear()
 
         # Route to streaming variant when the provider supports it AND
-        # the user has opted in via TTS_STREAMING_ENABLED. Falls back to
+        # TTS_STREAMING_ENABLED is on (the default since 2026-10-17). Falls back to
         # the existing blob path transparently otherwise. 2026-05-17.
         target = self._select_play_target()
         threading.Thread(
@@ -311,7 +359,7 @@ class TTSClient:
         the provider self-reports available. Without the is_available check
         a dead Kokoro subprocess accepted a 200 OK queue, returned no audio,
         no error toast — user thinks Sapphire is mute. 2026-05-20."""
-        if not getattr(config, 'TTS_STREAMING_ENABLED', False):
+        if not getattr(config, 'TTS_STREAMING_ENABLED', True):
             return self._generate_and_play_audio
         if not getattr(self._provider, 'supports_streaming', False):
             return self._generate_and_play_audio
@@ -331,16 +379,25 @@ class TTSClient:
             return self._generate_and_play_audio
         return self._generate_and_play_audio_stream
 
-    def speak_sync(self, text, chat_settings=None):
+    def _cur(self, field):
+        """This call's voice/speed/pitch when speak_sync was given one, else the client's."""
+        v = (getattr(getattr(self, '_call', None), 'voice', None) or {}).get(field)
+        if v is not None and v != '':
+            return v
+        return {'voice': self.voice_name, 'speed': self.speed, 'pitch': self.pitch_shift}[field]
+
+    def speak_sync(self, text, chat_settings=None, voice=None):
         """Send text to TTS server, play audio, and block until playback finishes.
-        chat_settings: see speak() — the producing chat's settings for the gate."""
+        chat_settings: see speak() — the producing chat's settings for the gate.
+        voice: {voice, speed, pitch} for this call only (a task's own), played
+        on this thread; the client's settings are never touched."""
         from core.voice_privacy import tts_gate_reason
         _gate = tts_gate_reason(chat_settings)
         if _gate:
             logger.info(f"[TTS] {_gate} — speech skipped")
             return False
 
-        if not self.audio_available:
+        if not self._audio_ready():
             logger.warning("Audio playback unavailable - skipping TTS")
             return False
 
@@ -359,6 +416,10 @@ class TTSClient:
                 return False
             processed_text = tts_event.tts_text
 
+        if not local_playback_on():
+            logger.info("[TTS] speak_sync: Play speech here is off - not played")
+            return False
+
         logger.debug(f"[TTS] speak_sync: {len(text)} chars raw -> {len(processed_text)} chars processed")
         self.stop()
         self.should_stop.clear()
@@ -366,7 +427,11 @@ class TTSClient:
         # Run synchronously on calling thread — no daemon, no race.
         # Same streaming-vs-blob dispatch as speak().
         target = self._select_play_target()
-        target(processed_text)
+        self._call.voice = voice or None
+        try:
+            target(processed_text)
+        finally:
+            self._call.voice = None
         return True
         
     def _apply_pitch_shift(self, audio_data, samplerate, pitch=None):
@@ -398,8 +463,8 @@ class TTSClient:
         """Fetch audio from provider. Returns (audio_data, samplerate) or (None, None)."""
         temp_path = None
         try:
-            kw = {"pitch": self.pitch_shift} if getattr(self._provider, "supports_pitch", False) else {}
-            audio_bytes = self._provider.generate(text, self.voice_name, self.speed, **kw)
+            kw = {"pitch": self._cur('pitch')} if getattr(self._provider, "supports_pitch", False) else {}
+            audio_bytes = self._provider.generate(text, self._cur('voice'), self._cur('speed'), **kw)
             if not audio_bytes:
                 return None, None
 
@@ -421,8 +486,8 @@ class TTSClient:
             # Legacy client-side pitch — ONLY for providers that can't shift at
             # synthesis time; supports_pitch providers already applied it
             # server-side (double-shift guard, 2026-08-08).
-            if self.pitch_shift != 1.0 and not getattr(self._provider, "supports_pitch", False):
-                audio_data, samplerate = self._apply_pitch_shift(audio_data, samplerate)
+            if self._cur('pitch') != 1.0 and not getattr(self._provider, "supports_pitch", False):
+                audio_data, samplerate = self._apply_pitch_shift(audio_data, samplerate, self._cur('pitch'))
 
             return audio_data, samplerate
 
@@ -442,7 +507,7 @@ class TTSClient:
         
     def _generate_and_play_audio(self, text, gen=None):
         """Generate audio from server and play it using sounddevice OutputStream"""
-        if not self.audio_available:
+        if not self._audio_ready():
             return
 
         def _stale():
@@ -462,6 +527,7 @@ class TTSClient:
                 if self.should_stop.is_set() or _stale():
                     return
                 self._is_playing = True
+                self._playing_gen = gen
 
             audio_data, samplerate = self._fetch_audio(text)
             if _stale():
@@ -546,8 +612,14 @@ class TTSClient:
             logger.error(f"Error in TTS playback: {e}", exc_info=True)
         finally:
             with self.lock:
-                was_playing = self._is_playing
-                self._is_playing = False
+                # Only the thread that owns the flag clears it. A stale thread
+                # (an older utterance, unwinding late) used to clear it under
+                # the one now speaking: wait() returned early and the mic
+                # reopened onto her own voice.
+                mine = self._playing_gen == gen
+                was_playing = mine and self._is_playing
+                if mine:
+                    self._is_playing = False
             if was_playing:
                 publish(Events.TTS_STOPPED, {"surface": "local"})
             gc.collect()
@@ -563,7 +635,7 @@ class TTSClient:
         back transparently if the provider's generate_stream() yields just
         one blob (base-class default).
         """
-        if not self.audio_available:
+        if not self._audio_ready():
             return
 
         def _stale():
@@ -582,6 +654,7 @@ class TTSClient:
                 if self.should_stop.is_set() or _stale():
                     return
                 self._is_playing = True
+                self._playing_gen = gen
 
             # Pitch parity with the blob path (_fetch_audio) and the SSE pump
             # (stream_pump._synth): supports_pitch providers shift server-side
@@ -590,8 +663,8 @@ class TTSClient:
             # browser turns honored the setting (found via Krem's 0.78 test,
             # 2026-08-17; broken since supports_pitch landed 2026-08-08).
             _provider_pitch = getattr(self._provider, "supports_pitch", False)
-            kw = {"pitch": self.pitch_shift} if _provider_pitch else {}
-            chunk_iter = self._provider.generate_stream(text, self.voice_name, self.speed, **kw)
+            kw = {"pitch": self._cur('pitch')} if _provider_pitch else {}
+            chunk_iter = self._provider.generate_stream(text, self._cur('voice'), self._cur('speed'), **kw)
 
             for chunk_bytes in chunk_iter:
                 if self.should_stop.is_set() or _stale():
@@ -612,8 +685,8 @@ class TTSClient:
                 # synthesis time — same double-shift guard as the blob path.
                 # Before the output-rate resample: the shift works at the
                 # chunk's native rate.
-                if self.pitch_shift != 1.0 and not _provider_pitch:
-                    audio_data, samplerate = self._apply_pitch_shift(audio_data, samplerate)
+                if self._cur('pitch') != 1.0 and not _provider_pitch:
+                    audio_data, samplerate = self._apply_pitch_shift(audio_data, samplerate, self._cur('pitch'))
                 if samplerate != self.output_rate:
                     audio_data = self._resample(audio_data, samplerate, self.output_rate)
                     samplerate = self.output_rate
@@ -713,8 +786,10 @@ class TTSClient:
             logger.error(f"Error in streaming TTS playback: {e}", exc_info=True)
         finally:
             with self.lock:
-                was_playing = self._is_playing
-                self._is_playing = False
+                mine = self._playing_gen == gen      # see _generate_and_play_audio
+                was_playing = mine and self._is_playing
+                if mine:
+                    self._is_playing = False
             if was_playing and playing_started:
                 publish(Events.TTS_STOPPED, {"surface": "local"})
             gc.collect()
@@ -740,6 +815,48 @@ class TTSClient:
         while self._is_playing and _time.monotonic() < deadline:
             _time.sleep(0.1)
         return not self._is_playing
+
+    def render(self, text, chat_settings=None, voice=None, speed=None, pitch=None,
+               plays_here=False):
+        """Speech as audio bytes for a speaker other than speak()'s thread: a
+        satellite, a persona at the MCP door, the browser's whole-blob
+        playback. The same privacy gate, text cleanup and pre_tts hook as
+        speak(), so what a device says is what these speakers would have said.
+
+        chat_settings: the settings of the chat that PRODUCED the text; None
+        resolves the effective chat (see speak()).
+        voice, speed, pitch: another speaker's own (a persona at the MCP
+        door), used for this render only; None keeps her live values.
+        plays_here: the bytes will play on this computer or in its browser,
+        so Settings > Voice > Play speech here governs them (after pre_tts,
+        so text consumers still hear it). False = elsewhere, never muted.
+        Returns (bytes, content_type), or (None, the reason in plain words);
+        a reason in QUIET_REASONS is silence on purpose, not a failure."""
+        from core.voice_privacy import tts_gate_reason
+        gate = tts_gate_reason(chat_settings)
+        if gate:
+            logger.info(f"[TTS] {gate} - not rendered")
+            return None, gate
+        processed = self._process_text_for_tts(text)
+        if not processed or len(processed) < 3:
+            return None, NOTHING_TO_SAY
+        from core.hooks import hook_runner, HookEvent
+        if hook_runner.has_handlers("pre_tts"):
+            event = HookEvent(tts_text=processed, config=config, metadata={'tts_client': self})
+            hook_runner.fire("pre_tts", event)
+            if event.skip_tts:
+                return None, CANCELLED_BY_PLUGIN
+            processed = event.tts_text
+        if plays_here and not local_playback_on():
+            return None, NOT_PLAYED_HERE
+        audio = self.generate_audio_data(processed, voice=voice, speed=speed, pitch=pitch)
+        if not audio:
+            return None, "The voice engine returned no audio."
+        head = bytes(audio[:4])
+        kind = ('audio/ogg' if head == b'OggS' else 'audio/wav' if head == b'RIFF'
+                else 'audio/mpeg' if head[:3] == b'ID3' or head[:1] == b'\xff'
+                else getattr(self._provider, 'audio_content_type', 'audio/ogg'))
+        return audio, kind
 
     def generate_audio_data(self, text, voice=None, speed=None, pitch=None):
         """Generate audio and return raw bytes for file download.

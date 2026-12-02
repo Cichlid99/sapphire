@@ -4,6 +4,7 @@
 import { csrfHeaders, escHtml, timeAgo } from '../../shared/mind-common.js';
 import { showExportDialog, showImportDialog } from '../../shared/import-export.js';
 import { sessionId } from '../../shared/fetch.js';
+import { wordsOf } from '../../shared/fetch.js';
 
 export const API = '/api/plugin/mindpalace';
 export const SCOPE_ENDPOINT = `${API}/scopes`;
@@ -13,14 +14,38 @@ export const SCOPE_ENDPOINT = `${API}/scopes`;
 // the strip — it's the palace-only layer and the identity root of the graph.
 // ONE Knowledge tab (2026-07-11): human and AI knowledge are the same layer;
 // who wrote it is metadata (meta.added_by), filterable inside the tab.
+// Settings keeps the view id `admin` (bookmarks, the flyout and the
+// dispatcher all route by it); only its face changed (2026-11-02).
+const IMPORT_TAB = { id: 'import', label: 'Import', icon: '\u{1F4E6}' };
 export const PALACE_TABS = [
     { id: 'self', label: 'Self', icon: '\u{1F4A0}' },
     { id: 'memories', label: 'Memories', icon: '\u{1F9E0}' },
     { id: 'people', label: 'Entities', icon: '\u{1F465}' },
     { id: 'knowledge', label: 'Knowledge', icon: '\u{1F4DA}' },
     { id: 'goals', label: 'Goals', icon: '\u{1F3AF}' },
-    { id: 'admin', label: 'Admin', icon: '\u{1F6E0}️' },
+    IMPORT_TAB,
+    { id: 'admin', label: 'Settings', icon: '\u2699\uFE0F' },
 ];
+
+// The Import tab retires on the user's word (plugin setting import_finished:
+// the bar at the top of the Import page, or Settings › General). It leaves
+// the strip and the Mind menu; the view stays routable (#import, Settings ›
+// Maintenance). The status probe carries the flag, one read per Mind visit.
+let _importFinished = false;
+export function importFinished() { return _importFinished; }
+export function setImportFinished(v) {
+    _importFinished = !!v;
+    const i = PALACE_TABS.findIndex(t => t.id === 'import');
+    if (_importFinished && i >= 0) PALACE_TABS.splice(i, 1);
+    if (!_importFinished && i < 0) PALACE_TABS.splice(PALACE_TABS.findIndex(t => t.id === 'admin'), 0, IMPORT_TAB);
+    const item = document.querySelector('.nav-flyout-item[data-view="import"]');
+    if (item) item.style.display = _importFinished ? 'none' : '';
+}
+// The strip as the Import page itself draws it: its own tab stays visible there.
+export function tabsWithImport() {
+    return PALACE_TABS.some(t => t.id === 'import') ? PALACE_TABS
+        : PALACE_TABS.flatMap(t => t.id === 'admin' ? [IMPORT_TAB, t] : [t]);
+}
 
 // Plugin layers (v1.1): registered layers get their own tabs after the core
 // five. Splices PALACE_TABS in place so every view's next render sees them;
@@ -30,15 +55,18 @@ let _layersTs = 0;
 export async function refreshPalaceTabs() {
     if (Date.now() - _layersTs < 10_000) return PALACE_TABS;
     _layersTs = Date.now();
-    try {
-        PLUGIN_LAYERS = (await palaceGet('layers')).layers || [];
-    } catch {
-        PLUGIN_LAYERS = [];
-    }
+    const [layers, status] = await Promise.all([
+        palaceGet('layers').catch(() => ({})),
+        palaceGet('status').catch(() => null),
+    ]);
+    PLUGIN_LAYERS = layers.layers || [];
+    // A tab with no view behind it is a dead click (main.js registers them).
+    try { await window.__ensureLayerViews?.(PLUGIN_LAYERS); } catch {}
+    if (status) setImportFinished(status.import_finished);
     for (let i = PALACE_TABS.length - 1; i >= 0; i--) {
         if (PALACE_TABS[i].id.startsWith('layer-')) PALACE_TABS.splice(i, 1);
     }
-    // Layer tabs slot in BEFORE Admin — the operator console stays last.
+    // Layer tabs slot in BEFORE Settings — the operator console stays last.
     for (const l of PLUGIN_LAYERS) {
         PALACE_TABS.splice(PALACE_TABS.findIndex(t => t.id === 'admin'), 0,
             { id: `layer-${l.key}`, label: l.label, icon: l.icon || '\u{1F9E9}' });
@@ -63,7 +91,7 @@ export function recallMindScope() {
 export async function palaceGet(path) {
     const r = await fetch(`${API}/${path}`, { credentials: 'same-origin' });
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || data.detail || `HTTP ${r.status}`);
+    if (!r.ok) throw new Error(wordsOf(data, r.status));
     return data;
 }
 
@@ -79,8 +107,23 @@ export async function palaceSend(path, method, body) {
         body: body === undefined ? undefined : JSON.stringify(body),
     });
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || data.detail || `HTTP ${r.status}`);
+    if (!r.ok) throw new Error(wordsOf(data, r.status));
     return data;
+}
+
+// Install-wide plugin settings (user/webui/plugins/mindpalace.json). PUT is
+// a per-key merge server-side, so every surface sends only the keys it owns
+// and none can clobber another's.
+export async function savePalaceSettings(patch) {
+    const r = await fetch('/api/webui/plugins/mindpalace/settings', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: csrfHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ settings: patch }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(wordsOf(data, r.status));
+    return data.settings || patch;
 }
 
 // Concrete-stakes line for the scope-delete confirm (Krem's fork-B ruling,
@@ -89,12 +132,13 @@ export async function describeScopeForDelete(name) {
     try {
         const st = await palaceGet(`status?scope=${encodeURIComponent(name)}`);
         const L = st.layers || {};
-        const core = ['events', 'self', 'entities', 'knowledge', 'goals'];
+        const core = ['events', 'self', 'entities', 'knowledge', 'goals', 'daily'];
         const extra = Object.entries(L)
             .filter(([k]) => !core.includes(k))
             .reduce((a, [, n]) => a + n, 0);
         return `Right now “${name}” holds ${L.events || 0} memories, `
             + `${L.self || 0} self entries, ${st.entities || 0} entities, `
+            + (L.daily ? `the day summaries kept here, ` : '')
             + (extra ? `${extra} plugin-layer chunks, ` : '')
             + `and ${L.knowledge || 0} knowledge chunks — ALL of it goes.`;
     } catch { return ''; }
@@ -175,11 +219,61 @@ export function favStar(id, favorite) {
     return `<button class="palace-fav ${favorite ? 'is-fav' : ''}" data-id="${id}" title="${favorite ? 'Favorite — never fades. Click to unfavorite.' : 'Mark favorite (never fades)'}">${favorite ? '★' : '☆'}</button>`;
 }
 
+// Private-model switch (2026-11-17). Lit = kept for private models only: a
+// model not ticked "Local / private server" is not shown the row. Rows a
+// private model wrote arrive lit; this is the person's hand on it either way.
+// kind: 'chunk' (a memory, a person fact) or 'entity' (the person/place/thing).
+export function privToggle(id, writer, kind = 'chunk') {
+    const on = !!writer?.private;
+    return `<button class="palace-priv ${on ? 'is-priv' : ''}" data-id="${id}" data-kind="${kind}" aria-pressed="${on}" title="${privTitle(on)}">\u{1F3E0}</button>`;
+}
+
+// "written by qwen3 on Sapphire-Purple" for a row's writer ('' when unknown).
+export function writerText(writer) {
+    if (!writer) return '';
+    return [writer.model ? `written by ${writer.model}` : '', writer.origin ? `on ${writer.origin}` : '']
+        .filter(Boolean).join(' ');
+}
+
+function privTitle(on) {
+    return on ? 'Private models only: not shown to a cloud model. Click to release it to every model.'
+              : 'Shown to every model. Click to keep it for private models only.';
+}
+
+// Binds every switch under `el`. Flips in place (no rebuild needed inside a
+// modal); onChange, when given, repaints lists whose counts or filters moved.
+export function bindPrivToggles(el, ui, onChange) {
+    el.querySelectorAll('.palace-priv').forEach(btn => {
+        btn.addEventListener('click', async (ev) => {
+            ev.stopPropagation();
+            const on = !btn.classList.contains('is-priv');
+            const path = { entity: 'entities', doc: 'library/documents' }[btn.dataset.kind] || 'chunks';
+            try {
+                await palaceSend(`${path}/${btn.dataset.id}/private`, 'POST', { private: on });
+                btn.classList.toggle('is-priv', on);
+                btn.setAttribute('aria-pressed', on);
+                btn.title = privTitle(on);
+                ui.showToast(on ? 'Kept for private models only' : 'Released to every model', 'success');
+            } catch (e) { ui.showToast(`Could not change it: ${e.message}`, 'error'); return; }
+            if (onChange) await onChange();
+        });
+    });
+}
+
 // The metadata window — every chunk carries its meta JSON; this renders it
-// as a compact expandable panel instead of raw JSON.
-export function metaPanel(meta) {
-    if (!meta) return '';
+// as a compact expandable panel instead of raw JSON. writer: who wrote the
+// row (model, provider, origin = which Sapphire, private).
+export function metaPanel(meta, writer) {
+    if (!meta && !writer) return '';
+    meta = meta || {};
     const rows = [];
+    if (writer && (writer.model || writer.origin || writer.private)) {
+        const w = [];
+        if (writer.model) w.push(`<span class="palace-meta-kv"><b>written by</b> ${escHtml(String(writer.model))}</span>`);
+        if (writer.origin) w.push(`<span class="palace-meta-kv"><b>on</b> ${escHtml(String(writer.origin))}</span>`);
+        if (writer.private) w.push(`<span class="palace-pill">private models only</span>`);
+        rows.push(`<div class="palace-meta-row">${w.join('')}</div>`);
+    }
     const prov = ['persona', 'model', 'chat', 'channel', 'session_id']
         .filter(k => meta[k]).map(k => `<span class="palace-meta-kv"><b>${k.replace('_id', '')}</b> ${escHtml(String(meta[k]))}</span>`);
     if (prov.length) rows.push(`<div class="palace-meta-row">${prov.join('')}</div>`);
@@ -227,16 +321,18 @@ export function chunkCard(c, { showLayer = true } = {}) {
                 ${labelChip(c.label)}${prunedPill}${historyPill}
                 ${keyPill(c.private_key)}
                 <span class="ui-meta-text" style="margin-left:auto">${escHtml(timeAgo(c.created))} · [${c.id}]</span>
+                ${c.layer === 'self' ? '' : privToggle(c.id, c.writer)}
                 ${favStar(c.id, c.favorite)}
             </div>
             <div class="ui-card-body">${escHtml(c.content)}</div>
-            ${metaPanel(c.meta)}
+            ${metaPanel(c.meta, c.writer)}
             ${pruned ? `<div class="ui-card-actions"><button class="mind-btn-sm palace-unprune" data-id="${c.id}" title="Restore to her recall">↩ restore</button></div>` : ''}
         </div>`;
 }
 
 // Shared binder for chunk-card actions inside a container. onChange re-renders.
 export function bindChunkCards(el, onChange, ui) {
+    bindPrivToggles(el, ui, onChange);
     el.querySelectorAll('.palace-fav').forEach(btn => {
         btn.addEventListener('click', async () => {
             const fav = !btn.classList.contains('is-fav');

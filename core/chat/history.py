@@ -17,6 +17,9 @@ from core.event_bus import publish, Events
 
 logger = logging.getLogger(__name__)
 
+# The one undo for her last /remove, in the chat's own data (core/commands.py).
+TURN_UNDO_STORE, TURN_UNDO_KEY = 'core-commands', 'turn_undo'
+
 
 def _vault_ref_sync(new_name, old_name):
     """Prompt-reference bookkeeping for the vault references index (chat
@@ -83,6 +86,31 @@ _STATIC_SYSTEM_DEFAULTS = {
 }
 
 
+def _user_chat_defaults_path() -> Path:
+    return Path(__file__).parent.parent.parent / "user" / "settings" / "chat_defaults.json"
+
+
+def repoint_chat_defaults(key: str, old: str, new: str) -> bool:
+    """Rename/delete upkeep for the new-chat defaults file: `key`
+    ('prompt' / 'persona') holding `old` now holds `new`. A prompt rename
+    left every NEW chat on a dead name (fell back to 'default', log only —
+    hunt 2026-11-08). True when the file changed."""
+    path = _user_chat_defaults_path()
+    if not path.exists():
+        return False
+    with open(path, 'r', encoding='utf-8-sig') as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or data.get(key) != old:
+        return False
+    data[key] = new
+    from core.fs_utils import replace_with_retry
+    tmp = path.with_suffix('.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, indent=2)
+    replace_with_retry(tmp, path)
+    return True
+
+
 def get_system_defaults() -> dict:
     """Return the current system defaults dict, including dynamic scope defaults
     from SCOPE_REGISTRY. This is the source of truth for chat setting defaults.
@@ -127,7 +155,7 @@ def get_user_defaults() -> Dict[str, Any]:
     merged = get_system_defaults()
 
     # User chat_defaults.json as base layer (if it exists)
-    user_defaults_path = Path(__file__).parent.parent.parent / "user" / "settings" / "chat_defaults.json"
+    user_defaults_path = _user_chat_defaults_path()
     if user_defaults_path.exists():
         try:
             # utf-8-sig: a Notepad-added BOM must not silently revert the
@@ -258,6 +286,44 @@ def count_message_tokens(content, include_images: bool = False) -> int:
     return count_tokens(str(content))
 
 
+def _forget_fit(chat_name):
+    """A chat cleared, renamed, deleted or rewritten (trim, compress, import,
+    row edits): the budgeter's cut point and meter reading for that name go
+    too (core/chat/budget.py; since 2026-11-01 the task lane fits under the
+    chat's own name, so this one key is the whole of it). A cut point is a
+    count of turns, so on a rewritten list it hid the wrong ones: a compress
+    summary stayed out of her view (hunt 19)."""
+    try:
+        from core.chat import budget
+        budget.forget(chat_name)
+    except Exception:
+        pass
+
+
+def _landed(chat_name, role):
+    """A new message is in: the idle clock hears it (core/idle.py)."""
+    try:
+        from core import idle
+        idle.touch(chat_name, role)
+    except Exception:
+        pass
+
+
+def _chat_moved(chat_name, new_name=None):
+    """A chat cleared or deleted (its per-chat memory goes) or renamed (it
+    moves): the idle clock and the last ghost it sent."""
+    try:
+        from core import idle
+        idle.forget(chat_name, new_name)
+    except Exception:
+        pass
+    try:
+        from core import ghost_messages
+        ghost_messages.forget(chat_name, new_name)
+    except Exception:
+        pass
+
+
 def turn_spans(messages: List[Dict[str, Any]]) -> List[tuple]:
     """Split a message list into turn spans: (start, end) index pairs.
 
@@ -282,6 +348,41 @@ _REPLAY_NOTE = ("[The image(s) that tool call returned, as shown to you and the 
                 "at the time. Not a new message from the user.]")
 
 
+def _window_start(msgs, window) -> int:
+    """Index of the first row inside the vision window: the last `window` user turns."""
+    start, seen = len(msgs), 0
+    for i in range(len(msgs) - 1, -1, -1):
+        if msgs[i]["role"] == "user":
+            seen += 1
+            start = i
+            if seen >= window:
+                break
+    return start
+
+
+def images_in_view(messages, window) -> list:
+    """What the next turns will replay, for the row above the composer: [{id, turns,
+    source}], newest first. turns = how many more messages she'll still see it on. The
+    same walk as the wire (_window_start), so the row can't claim more than is sent.
+    An inline legacy image has no id to show or hide, so it isn't listed."""
+    from core.chat.llm_errors import is_error_row
+    if window <= 0:
+        return []
+    rows = [m for m in messages if not is_error_row(m)]
+    out, seen = [], 0
+    for m in reversed(rows[_window_start(rows, window):]):
+        content = m.get("content")
+        if m["role"] == "tool" and isinstance(content, str):
+            out += [{'id': i, 'turns': window - seen, 'source': 'tool'} for i in _IMG_MARKER_RE.findall(content)]
+        elif m["role"] == "user":
+            if isinstance(content, list):
+                out += [{'id': str(b.get('handle'))[4:], 'turns': window - seen, 'source': 'you'} for b in content
+                        if isinstance(b, dict) and b.get('type') == 'image'
+                        and str(b.get('handle') or '').startswith('img:')]
+            seen += 1
+    return out
+
+
 def _replay_images(msgs, refs, window, loader):
     """The vision window. For the last `window` user turns, re-attach what the
     model saw live: a user row's pasted images as blocks on that row; a tool
@@ -291,13 +392,7 @@ def _replay_images(msgs, refs, window, loader):
     [('id', tool_image_id) | ('inline', base64, media_type)]; loader(id) →
     (bytes, media_type) | None (stashed/hidden/missing images stay out)."""
     import base64 as _b64
-    start, seen = len(msgs), 0
-    for i in range(len(msgs) - 1, -1, -1):
-        if msgs[i]["role"] == "user":
-            seen += 1
-            start = i
-            if seen >= window:
-                break
+    start = _window_start(msgs, window)
 
     def blocks(items):
         out = []
@@ -307,12 +402,14 @@ def _replay_images(msgs, refs, window, loader):
                 continue
             got = loader(ref[1])
             if got:
+                # id: the block names its row, so a model with no vision can be
+                # handed the caption (core.image_describe.caption_blind).
                 out.append({"type": "image", "data": _b64.b64encode(got[0]).decode('ascii'),
-                            "media_type": got[1] or 'image/jpeg'})
+                            "media_type": got[1] or 'image/jpeg', "id": ref[1]})
         return out
 
     def flush(pending):
-        return {"role": "user", "content": [{"type": "text", "text": _REPLAY_NOTE}] + pending}
+        return {"role": "user", "content": [{"type": "text", "text": _REPLAY_NOTE}] + pending, "_inject": True}
 
     out, pending = list(msgs[:start]), []
     for m, r in zip(msgs[start:], refs[start:]):
@@ -332,7 +429,7 @@ def _replay_images(msgs, refs, window, loader):
     return out
 
 
-_UI_MARKER_RE = re.compile(r'<<[A-Z]+::[^>]+>>\s*|<!--GALLERY:[\[{][^\n]*[\]}]-->\s*')
+from core.ui_markers import UI_MARKER_RE as _UI_MARKER_RE, has_marker as _has_ui_marker
 _LIVE_IMAGE_RE = re.compile(
     r'<<IMG::tool:([^>]+)>>|\bimg:([A-Za-z0-9][\w-]*(?:\.[A-Za-z0-9]+)*)')
 
@@ -344,62 +441,17 @@ def _live_image_ids(text: str) -> set:
 
 
 def _extract_thinking_from_content(content: str) -> tuple:
-    """
-    Extract thinking from content that uses <think> tags.
-    Used for backward compatibility with old messages and non-Claude providers.
-    
-    Returns:
-        (clean_content, thinking_text) - thinking_text is empty if none found
-    """
-    if not content:
-        return content, ""
-    
-    thinking_parts = []
-    
-    # Extract all think blocks (standard and seed variants)
-    pattern = r'<(?:seed:)?think[^>]*>(.*?)</(?:seed:think|seed:cot_budget_reflect|think)>'
-    
-    def extract_match(match):
-        thinking_parts.append(match.group(1))
-        return ''
-    
-    clean = re.sub(pattern, extract_match, content, flags=re.DOTALL | re.IGNORECASE)
-    
-    # Handle orphan close tags - content before them is thinking
-    orphan_close = re.search(
-        r'^(.*?)</(?:seed:think|seed:cot_budget_reflect|think)>',
-        clean, flags=re.DOTALL | re.IGNORECASE
-    )
-    if orphan_close:
-        thinking_parts.append(orphan_close.group(1))
-        clean = clean[orphan_close.end():]
-    
-    # Handle orphan open tags - content after them is thinking
-    orphan_open = re.search(
-        r'<(?:seed:)?think[^>]*>(.*)$',
-        clean, flags=re.DOTALL | re.IGNORECASE
-    )
-    if orphan_open:
-        thinking_parts.append(orphan_open.group(1))
-        clean = clean[:orphan_open.start()]
-    
-    clean = clean.strip()
-    thinking = "\n\n".join(thinking_parts).strip()
-    
-    return clean, thinking
+    """(clean_content, thinking_text) for content that carries think tags: old
+    rows, and providers that inline their reasoning. The reading is core.think's,
+    the ONE place that knows the tag shapes."""
+    from core import think
+    return think.split(content)
 
 
 def _reconstruct_thinking_content(content: str, thinking: str) -> str:
-    """
-    Reconstruct content with <think> tags for UI display.
-    """
-    if not thinking:
-        return content or ""
-    
-    think_block = f"<think>{thinking}</think>"
-    if content:
-        return f"{think_block}\n\n{content}"
-    return think_block
+    """Content with its thinking put back as a think block, for UI display."""
+    from core import think
+    return think.wrap(thinking, content)
 
 
 class ConversationHistory:
@@ -429,8 +481,12 @@ class ConversationHistory:
         self._messages = value
         self._needs_full_resync = True
 
-    def add_user_message(self, content: Union[str, List[Dict[str, Any]]], persona: Optional[str] = None):
-        """Add user message - accepts string or content list with images."""
+    def add_user_message(self, content: Union[str, List[Dict[str, Any]]], persona: Optional[str] = None,
+                         origin: Optional[str] = None):
+        """Add user message - accepts string or content list with images.
+        origin: the source of a turn the person did not write (cadence, an
+        agent, MCP, a task) - kept on the row so the idle clock's restart
+        seed never takes it for the person (core/idle.py)."""
         msg = {
             "role": "user",
             "content": content,
@@ -438,6 +494,8 @@ class ConversationHistory:
         }
         if persona:
             msg["persona"] = persona
+        if origin:
+            msg["origin"] = str(origin)[:80]
         self.messages.append(msg)
 
     def add_assistant_with_tool_calls(
@@ -478,8 +536,12 @@ class ConversationHistory:
 
         self.messages.append(msg)
 
-    def add_tool_result(self, tool_call_id: str, name: str, content: str, inputs: Optional[Dict] = None):
-        """Add tool result message with optional inputs - NO TRIMMING."""
+    def add_tool_result(self, tool_call_id: str, name: str, content: str, inputs: Optional[Dict] = None,
+                        error: bool = False):
+        """Add tool result message with optional inputs - NO TRIMMING.
+        error: the tool failed - the transcript draws it red, as the live
+        stream does (display only: get_messages_for_llm rebuilds tool rows
+        from named keys, so it never reaches a provider)."""
         msg = {
             "role": "tool",
             "tool_call_id": tool_call_id,
@@ -489,6 +551,8 @@ class ConversationHistory:
         }
         if inputs:
             msg["tool_inputs"] = inputs
+        if error:
+            msg["tool_error"] = True
         self.messages.append(msg)
 
     def add_assistant_final(
@@ -564,6 +628,7 @@ class ConversationHistory:
         context_limit: int = None,
         image_window: int = 0,
         image_loader=None,
+        caption_loader=None,
     ) -> List[Dict[str, Any]]:
         """
         Get messages formatted for LLM with TRIMMING applied.
@@ -584,6 +649,9 @@ class ConversationHistory:
                 arrived). Text-only providers strip the blocks at conversion.
             image_loader: id → (bytes, media_type) | None — the manager's
                 visible_tool_image (visible=1 rows only). None = no window.
+            caption_loader: id → the image's stored description | None — the
+                manager's image_caption. A pasted image that has one carries
+                it beside its receipt line on every turn.
         
         Notes:
             - Thinking is NEVER sent to LLMs (they don't need previous reasoning)
@@ -593,11 +661,22 @@ class ConversationHistory:
         """
         msgs = []
         refs = []          # per llm_msg: the images that message carried live
-        
+        from core.chat.llm_errors import is_error_row
         for msg in self.messages:
             role = msg["role"]
             refs_here = []
-            
+
+            # A failed turn's row is for the person, never the model (it would
+            # repeat the error). Two user rows that end up side by side merge
+            # on the wire (openai_compat._sanitize_messages). One that closed a
+            # tool step leaves a bare stand-in: tool -> user is refused by
+            # strict servers, and the step needs an assistant row to end it.
+            if is_error_row(msg):
+                if msgs and msgs[-1]["role"] == "tool":
+                    msgs.append({"role": "assistant", "content": "(no response)"})
+                    refs.append([])
+                continue
+
             if role == "assistant":
                 # Get clean content (no thinking)
                 content = msg.get("content", "")
@@ -613,7 +692,7 @@ class ConversationHistory:
                     content = ' '.join(text_parts).strip()
                 
                 # Backward compat: extract thinking from old messages with embedded tags
-                if not msg.get("thinking") and content and '<think' in content.lower():
+                if not msg.get("thinking") and content and '<' in content:
                     content, _ = _extract_thinking_from_content(content)
                 
                 llm_msg = {"role": "assistant", "content": content}
@@ -673,7 +752,10 @@ class ConversationHistory:
                                 handle = str(block.get('handle') or '')
                                 if handle.startswith('img:'):
                                     refs_here.append(('id', handle[4:]))
-                                    text_parts.append(f"(image {handle})")
+                                    # The caption rides beside the receipt on every
+                                    # turn once the image has one (2026-09-26).
+                                    caption = caption_loader(handle[4:]) if caption_loader else None
+                                    text_parts.append(f"(image {handle})" + (f"\n{caption}" if caption else ""))
                                 elif block.get('data'):
                                     refs_here.append(('inline', block['data'],
                                                       block.get('media_type') or 'image/jpeg'))
@@ -691,9 +773,10 @@ class ConversationHistory:
             # tool cycle strips them from its wire copy, but history replay
             # didn't — every later turn re-sent them to the LLM as literal
             # text (2026-08-09 for <<>>; the gallery JSON rode along unnoticed
-            # until 2026-09-10). Same pattern as strip_ui_markers.
+            # until 2026-09-10). The list is core/ui_markers.py, shared with
+            # strip_ui_markers.
             c = llm_msg.get("content")
-            if isinstance(c, str) and ('<<' in c or '<!--GALLERY:' in c):
+            if _has_ui_marker(c):
                 llm_msg["content"] = _UI_MARKER_RE.sub('', c).strip()
 
             msgs.append(llm_msg)
@@ -799,6 +882,26 @@ class ConversationHistory:
                 del msg["tool_calls"]
                 msg.pop("thinking_raw", None)
 
+        # The mirror belt: a tool RESULT that answers no call, or a second
+        # result for one call id. Stored rows can carry these (two lists
+        # saving one chat on one watermark, 2026-10-08: three agents spawned,
+        # three copies of the tool cycle) and the provider then refuses the
+        # whole chat - 400 "each tool_use must have a single result" - on
+        # every turn until the rows are edited. The view sends each result
+        # once (the first) and none without a call; the rows stay as stored.
+        kept, open_ids = [], set()
+        for m in msgs:
+            if m.get("role") == "tool":
+                tid = m.get("tool_call_id", "")
+                if tid not in open_ids:
+                    continue
+                open_ids.discard(tid)
+            else:
+                open_ids = ({tc.get("id", "") for tc in (m.get("tool_calls") or [])}
+                            if m.get("role") == "assistant" else set())
+            kept.append(m)
+        msgs = kept
+
         # Drop assistant messages that ended up with no tool_calls AND no
         # content. Without this, the orphan strip above produces an empty-
         # content assistant; Claude/Anthropic providers (claude.py:715,
@@ -818,7 +921,17 @@ class ConversationHistory:
             )
         ]
 
-        return msgs
+        # A tool step that ends with no reply before the next user row, for
+        # any reason (the error row after it deleted by the person, a crash
+        # mid-step), gets the same stand-in close: tool -> user made strict
+        # servers refuse every later send (hunt 20). Last, after the belts,
+        # so a stray result they drop never leaves a stand-in behind.
+        closed = []
+        for m in msgs:
+            if m.get("role") == "user" and not m.get("_inject") and closed and closed[-1].get("role") == "tool":   # the image replay rides there by design
+                closed.append({"role": "assistant", "content": "(no response)"})
+            closed.append(m)
+        return closed
 
     def clear_thinking_raw(self):
         """
@@ -845,8 +958,13 @@ class ConversationHistory:
         self.messages = self.messages[:-count]
         return True
 
-    def remove_from_user_message(self, user_content: str) -> bool:
+    def remove_from_user_message(self, user_content: str, timestamp: Optional[str] = None) -> bool:
         """Remove all messages starting from a specific user message to the end.
+
+        By the row's own `timestamp` when the caller has it (hunt 20: matching
+        text from the end hit the LATER of two identical lines - the person
+        re-sending after an error - so Regen on the first error deleted the
+        retry's turn and kept the error). Text is the fallback.
 
         Matches on the message's TEXT content. For multimodal messages (image
         paste, file attachments), `content` is a list-of-parts shape rather
@@ -870,11 +988,18 @@ class ConversationHistory:
             return ""
 
         user_index = -1
-        for i in range(len(self.messages) - 1, -1, -1):
-            msg = self.messages[i]
-            if msg["role"] == "user" and _text_of(msg.get("content")) == user_content:
-                user_index = i
-                break
+        if timestamp:
+            for i in range(len(self.messages) - 1, -1, -1):
+                msg = self.messages[i]
+                if msg["role"] == "user" and msg.get("timestamp") == timestamp:
+                    user_index = i
+                    break
+        if user_index == -1:
+            for i in range(len(self.messages) - 1, -1, -1):
+                msg = self.messages[i]
+                if msg["role"] == "user" and _text_of(msg.get("content")) == user_content:
+                    user_index = i
+                    break
 
         if user_index == -1:
             # Never the text itself — logs are plaintext at rest (ruling F3).
@@ -977,6 +1102,9 @@ class ConversationHistory:
 # it never kills anything. No legitimate op here should approach 30s; a rare
 # false positive (huge vault re-encrypt) costs one loud log block.
 _DB_WATCHDOG_SECS = 30.0
+# A chat room's landing lasts while its tab pings (every 20 s; a hidden tab's
+# timers can be throttled to once a minute, so the lease outlives that).
+LANDING_LEASE_S = 90.0
 _DB_WATCHDOG_POLL = 5.0
 _db_ops = {}                     # token -> {started, thread, dumped, beat}
 _db_ops_lock = threading.Lock()
@@ -1043,17 +1171,14 @@ def _db_watchdog_ensure():
 
 
 def normalize_llm_pin(current: dict, patch: dict) -> dict:
-    """The S6 rule, in the funnel (2026-09-21): a provider change clears the
-    per-provider model override unless the patch sets one. Until today the
-    rule lived in three browser files and one tool, and three writers (Twilio
-    in/out, game-room apply-room-model) never got it — a stale model rode to
-    the new provider and 400'd. Returns a NEW dict; `patch` is not mutated."""
-    if 'llm_primary' in patch and 'llm_model' not in patch:
-        new_key = str(patch.get('llm_primary') or 'auto').strip() or 'auto'
-        old_key = str((current or {}).get('llm_primary') or 'auto').strip() or 'auto'
-        if new_key != old_key:
-            return {**patch, 'llm_model': ''}
-    return patch
+    """The pair rule in the chat funnel (S6, 2026-09-21; widened 2026-10-07):
+    a provider change clears the per-provider model override unless the
+    patch sets one, and a model never lands beside an auto/none pin (the
+    resolver drops it anyway — storing it only lied to every picker). ONE
+    rule — core.chat.llm_providers.resolve.normalize_pair_patch — this is
+    its chat-settings door. Returns a NEW dict; `patch` is not mutated."""
+    from core.chat.llm_providers.resolve import normalize_pair_patch
+    return normalize_pair_patch(current, patch)
 
 
 class ChatSessionManager:
@@ -1090,6 +1215,12 @@ class ChatSessionManager:
         
         self.current_chat = ConversationHistory(max_history=max_history)
         self.active_chat_name = "default"
+        # Where the person's VOICE lands while a surface other than the Chat view
+        # has them (a chat room, while open): the wake word, a satellite, the
+        # browser conversation. None = the active chat. The active chat itself -
+        # the Chat view's chat, this in-memory list - never moves for it; the one
+        # pointer used to play both parts (2026-10-13). See landing_chat().
+        self.landing_chat_name = None
         self.current_settings = get_system_defaults()
         
         # Rowify watermark state, keyed by CHAT NAME (not "the active one" —
@@ -1421,7 +1552,8 @@ class ChatSessionManager:
                         data BLOB NOT NULL,
                         media_type TEXT NOT NULL DEFAULT 'image/jpeg',
                         created_at TEXT NOT NULL,
-                        visible INTEGER NOT NULL DEFAULT 1
+                        visible INTEGER NOT NULL DEFAULT 1,
+                        caption TEXT
                     )
                 """)
 
@@ -1524,6 +1656,11 @@ class ChatSessionManager:
                 img_cols = {r[1] for r in conn.execute("PRAGMA table_info(tool_images)")}
                 if "visible" not in img_cols:
                     conn.execute("ALTER TABLE tool_images ADD COLUMN visible INTEGER NOT NULL DEFAULT 1")
+                # caption (2026-09-26): the image in words, written the first time a
+                # model with no vision was meant to see it (core.image_describe).
+                # On the image's own row, so it lives and dies with the image.
+                if "caption" not in img_cols:
+                    conn.execute("ALTER TABLE tool_images ADD COLUMN caption TEXT")
 
                 conn.commit()
             logger.debug(f"Database initialized at {self._db_path}")
@@ -1942,18 +2079,15 @@ class ChatSessionManager:
                 logger.debug(f"Saved chat '{eff_name}' ({len(eff_chat.messages)} messages)")
                 return True
             except Exception as e:
-                # The vault-sealed refusal is EXPECTED at lock time: eviction
-                # switches away from the private chat and the switch-away
-                # flush finds the key already dropped (by design — key first,
-                # then evict). Rows are already at rest encrypted; the resync
-                # latch below rewrites any in-memory delta on the next save
-                # after unlock. Calm words, not a data-loss scare
-                # (Krem live-hit this 2026-08-15).
+                # Vault-sealed refusal: lock() flushes the private chat BEFORE
+                # dropping the key and evicts with flush=False (2026-11-07),
+                # so this is only a write racing the seal. Its delta is not
+                # kept (eviction replaces the buffer) — the toast says so.
                 sealed = "vault sealed" in str(e)
                 degraded = "chat degraded" in str(e)
                 if sealed:
-                    logger.info(f"Chat save deferred — vault sealed mid-switch; "
-                                f"re-syncs on next unlocked save")
+                    logger.warning("Chat save refused — vault sealed before a private "
+                                   "chat flushed; unsaved delta dropped")
                 elif degraded:
                     logger.error(f"Save refused — chat '{eff_name}' is degraded "
                                  f"(unreadable rows on disk); read-only until "
@@ -1986,9 +2120,13 @@ class ChatSessionManager:
                     else:
                         publish(Events.CONTINUITY_TASK_ERROR, {
                             "task": "Chat Save",
-                            "error": ("Chat sealed before its final flush — everything "
-                                      "already written is encrypted at rest; it re-syncs "
-                                      "on your next unlock." if sealed else
+                            # Rare since lock flushes first (flush_for_seal):
+                            # only a write racing the seal lands here, and
+                            # that delta is NOT kept — say so plainly.
+                            "error": ("The vault locked before a private chat's last "
+                                      "change was saved. Earlier messages are safe and "
+                                      "encrypted; check its latest message after you "
+                                      "unlock." if sealed else
                                       f"Failed to save chat: {e}. Messages may be lost on restart.")
                         })
                 except Exception:
@@ -2019,7 +2157,15 @@ class ChatSessionManager:
                 f"chat degraded — read-only until repaired ('{eff_name}')")
 
         msgs = eff_chat.messages
-        state = self._rows_state.get(eff_name)
+        # The watermark belongs to the LIST that saves, not to the chat name:
+        # the active singleton's lives in _rows_state[name]; an override's
+        # (a by-name turn, an agent's carrier) rides on its own history object.
+        # One shared entry per name let a carrier's fresh store read overwrite
+        # the active lane's count mid-tool-cycle; the next save then absorbed
+        # its OWN rows as "foreign" and inserted them again - three agents
+        # spawned at once, three copies of the tool cycle, provider 400
+        # "multiple tool_result blocks with id" (server Sapph, 2026-10-08).
+        state = getattr(eff_chat, '_rows_state', None) if is_override else self._rows_state.get(eff_name)
         now = datetime.now().isoformat()
         # Vaulted (Phase 2): probed once per save; rows + settings of a
         # vaulted chat encrypt on the way to disk. _enc_value RAISES when
@@ -2092,18 +2238,23 @@ class ChatSessionManager:
             # happened — silent divergence, and the heal could resurrect
             # deleted rows. _convert_chat_to_rows already demonstrates
             # this ordering.
-            self._rows_state[eff_name] = {"offset": offset, "count": len(msgs)}
+            fresh = {"offset": offset, "count": len(msgs)}
+            if is_override:
+                eff_chat._rows_state = fresh
+            else:
+                self._rows_state[eff_name] = fresh
             eff_chat._needs_full_resync = False
         elif len(msgs) > state["count"]:
-            # Heal before inserting: a background append (cron/agent →
-            # append_messages_to_chat on a NON-active chat) lands rows at
-            # MAX(seq)+1 without touching this watermark — the active-chat
-            # append path syncs it, the override lane cannot (ContextVar
-            # isolation). Inserting at offset+count would PK-collide with
-            # those rows, and since the in-memory list never shrinks, every
-            # later save of a live override stream would fail identically.
-            # Absorb the foreign rows into the in-memory list ahead of the
-            # unsaved tail instead: both writers survive, in order.
+            # Heal before inserting: ANOTHER list wrote this chat since our
+            # watermark - a background append (cron/agent → append_messages_
+            # to_chat), a by-name turn's override while this is the active
+            # lane, or the active lane while this is the override. Each list
+            # keeps its own watermark, so rows past ours are truly someone
+            # else's. Inserting at offset+count would PK-collide with them,
+            # and since the in-memory list never shrinks, every later save
+            # would fail identically. Absorb the foreign rows into the
+            # in-memory list ahead of the unsaved tail instead: both writers
+            # survive, in order.
             expected_next = state["offset"] + state["count"]
             store_next = conn.execute(
                 "SELECT COALESCE(MAX(seq) + 1, 0) FROM chat_messages "
@@ -2275,6 +2426,8 @@ class ChatSessionManager:
         The active chat routes through clear() so the in-memory list resets
         too. Total wipe regardless of storage format: blob nulled, rows
         deleted, tool images swept. Route layer refuses live-call chats."""
+        _forget_fit(chat_name)
+        _chat_moved(chat_name)
         if self._vault_hidden(chat_name):
             # Vault hunt G2: the one by-name op that lacked this gate — a
             # sealed chat must be indestructible by stale name (bulk-clear
@@ -2383,6 +2536,7 @@ class ChatSessionManager:
         agent refusal, and live-call refusal; this owns chats +
         chat_messages + tool_images + plugin_chat_data + active-name/marker,
         one transaction."""
+        _forget_fit(old_name)
         if old_name == "default":
             return False, "Cannot rename the default chat"
         if self._vault_hidden(old_name):
@@ -2420,7 +2574,11 @@ class ChatSessionManager:
                 if old_name == self.active_chat_name:
                     self.active_chat_name = safe_name
                     self._save_last_active(safe_name)
+                if old_name == self.landing_chat_name:
+                    self.landing_chat_name = safe_name
             logger.info(f"Renamed chat '{old_name}' -> '{safe_name}'")
+            _chat_moved(old_name, safe_name)
+            self._documents_follow('rename_chat', old_name, safe_name)
             return True, safe_name
         except Exception as e:
             logger.error(f"rename_chat('{old_name}' -> '{new_name}') failed: {e}")
@@ -2549,6 +2707,7 @@ class ChatSessionManager:
                         # "compressed" while the store kept the old rows.
                         return False, ("Save was dropped (sealed vault or a "
                                        "concurrent chat operation) — nothing was written")
+                    _forget_fit(chat_name)
                     return True, ""
                 with self._get_connection() as conn:
                     row = conn.execute(
@@ -2577,6 +2736,7 @@ class ChatSessionManager:
                     # Stale watermark would corrupt a later windowed save;
                     # drop it — next activation re-derives from the store.
                     self._rows_state.pop(chat_name, None)
+            _forget_fit(chat_name)
             return True, ""
         except Exception as e:
             logger.error(f"replace_messages('{chat_name}') failed: {e}")
@@ -2621,6 +2781,80 @@ class ChatSessionManager:
         self._prune_orphaned_tool_images(chat_name)
         return True, report
 
+    def plan_turn_cut(self, chat_name: str, count: int, keep_last: int = 0):
+        """Which rows removing the last `count` turns means, read now and written
+        by apply_turn_cut, maybe later: a turn's own tool's cut waits for that
+        turn to end. keep_last skips that many newest turns. Whole turns, so a
+        tool chain never splits (providers 400 on orphaned tool rows). Returns
+        (ok, plan), or (False, error)."""
+        exported = self.export_chat(chat_name)
+        if exported is None:
+            return False, f"Chat '{chat_name}' not found"
+        msgs = exported["messages"]
+        spans = turn_spans(msgs)
+        have = len(spans) - keep_last
+        if count < 1 or count > have:
+            return False, f"This chat has {max(have, 0)} turn(s) that can be removed, not {count}."
+        end = spans[-keep_last][0] if keep_last else len(msgs)
+        return True, {"start": spans[have - count][0], "end": end, "turns": count,
+                      "digest": self.messages_digest(msgs[:end])}
+
+    def apply_turn_cut(self, chat_name: str, plan: dict, undo: bool = False, with_own_turn: bool = False):
+        """Write a plan_turn_cut. Refuses when any row up to the cut changed since
+        the plan: the indexes would land on other words. Rows after the cut (the
+        turn that made the plan) may have grown. with_own_turn=True takes that
+        turn too, however it grew, and nothing after it. undo=True keeps the rows for
+        undo_turn_cut in the chat's own data, so they seal, rename and delete with
+        it; no copy, no cut. Returns (ok, error)."""
+        exported = self.export_chat(chat_name)
+        if exported is None:
+            return False, f"Chat '{chat_name}' not found"
+        msgs = exported["messages"]
+        if self.messages_digest(msgs[:plan["end"]]) != plan["digest"]:
+            return False, "Chat changed since the removal was planned, nothing was removed."
+        start, end, turns = plan["start"], plan["end"], plan["turns"]
+        if with_own_turn:
+            end = next((e for s, e in turn_spans(msgs) if s == end), end)
+            turns += 1
+        if undo:
+            try:
+                self.plugin_data_put(TURN_UNDO_STORE, chat_name, TURN_UNDO_KEY, {
+                    "rows": msgs[start:end], "start": start, "turns": turns,
+                    "digest": self.messages_digest(msgs[:plan["start"]])})
+            except Exception as e:
+                logger.error(f"Turn cut refused, no undo copy: {e}")
+                return False, "Couldn't keep a copy to undo, nothing was removed."
+        ok, err = self.replace_messages(chat_name, msgs[:start] + msgs[end:],
+                                        expected_count=len(msgs))
+        if not ok:
+            if undo:
+                self.plugin_data_delete(TURN_UNDO_STORE, chat_name, TURN_UNDO_KEY)
+            return False, err
+        self._prune_orphaned_tool_images(chat_name)
+        publish(Events.MESSAGE_REMOVED, {"from": "turn_cut", "chat_name": chat_name})
+        return True, None
+
+    def undo_turn_cut(self, chat_name: str):
+        """Put back the rows an undo=True cut kept, where they were. Refuses when
+        anything before them changed. Returns (turns put back, error)."""
+        kept = self.plugin_data_get(TURN_UNDO_STORE, chat_name, TURN_UNDO_KEY)
+        if not kept:
+            return 0, "There's no removal of hers to undo."
+        exported = self.export_chat(chat_name)
+        if exported is None:
+            return 0, "This chat can't be read right now."
+        msgs, start, rows = exported["messages"], kept["start"], kept["rows"]
+        if self.messages_digest(msgs[:start]) != kept["digest"]:
+            return 0, "The chat changed before those turns, so they can't go back in."
+        if msgs[start:start + len(rows)] != rows:     # a crash between the copy and the cut: nothing went
+            ok, err = self.replace_messages(chat_name, msgs[:start] + rows + msgs[start:],
+                                            expected_count=len(msgs))
+            if not ok:
+                return 0, err
+            publish(Events.MESSAGE_REMOVED, {"from": "turn_cut_undo", "chat_name": chat_name})
+        self.plugin_data_delete(TURN_UNDO_STORE, chat_name, TURN_UNDO_KEY)
+        return kept["turns"], None
+
     def _any_vaulted_rows(self) -> bool:
         """Vault hunt G3 probe: True when any vaulted chat exists. Raises on
         DB trouble — prompt_vault's mint guard treats a raise as refuse
@@ -2628,6 +2862,17 @@ class ChatSessionManager:
         with self._get_connection() as conn:
             return conn.execute(
                 "SELECT 1 FROM chats WHERE vaulted LIMIT 1").fetchone() is not None
+
+    @staticmethod
+    def _documents_follow(move, *chats):
+        """A chat's documents go where it goes. Here, not in a route: every way a chat
+        is renamed or deleted passes through this manager (a room guest, a reaped
+        phone chat), and documents left behind pass to the next chat of that name."""
+        try:
+            from core import documents
+            getattr(documents, move)(*chats)
+        except Exception as e:
+            logger.warning(f"Chat documents didn't follow ({move}): {e}")
 
     def _vault_hidden(self, chat_name: str) -> bool:
         """Disclosure gate (vaulted chats Phase 1): True when this chat is
@@ -3050,6 +3295,30 @@ class ChatSessionManager:
                     (plugin, chat_name, key))
             conn.commit()
 
+    def plugin_data_purge(self, plugin: str) -> dict:
+        """Drop EVERY row this plugin holds, across chats — the "purge
+        plugin data" lever (uninstall, or the card's Purge button; 2026-10-02:
+        deleting user/plugin_state/<name>.json by hand never reached these
+        rows). Hidden (sealed) chats are skipped and counted, never deleted
+        blind — unlock and purge again. Orphan rows (owner chat gone) go
+        too. Returns {'deleted': n, 'skipped_sealed': m}."""
+        with self._lock, self._get_connection() as conn:
+            chats = [r[0] for r in conn.execute(
+                "SELECT DISTINCT chat_name FROM plugin_chat_data WHERE plugin = ?",
+                (plugin,)).fetchall()]
+            sealed = [c for c in chats if self._vault_hidden(c)]
+            deleted = 0
+            for c in chats:
+                if c in sealed:
+                    continue
+                deleted += conn.execute(
+                    "DELETE FROM plugin_chat_data WHERE plugin = ? AND chat_name = ?",
+                    (plugin, c)).rowcount
+            conn.commit()
+        logger.info(f"[PLUGINS] purged {plugin} chat data: {deleted} row(s), "
+                    f"{len(sealed)} sealed chat(s) skipped")
+        return {"deleted": deleted, "skipped_sealed": len(sealed)}
+
     def plugin_data_get_all_chats(self, plugin: str, key: str) -> dict:
         """{chat_name: decoded seq=0 value} for every chat holding `key` —
         HIDDEN CHATS OMITTED, same inheritance rule as list_chat_files.
@@ -3235,6 +3504,10 @@ class ChatSessionManager:
                     chats.append(entry)
         except Exception as e:
             logger.error(f"Error listing chats: {e}")
+            # Housekeeping sweeps delete whatever is missing from this list:
+            # a partial list must never pass for ground truth.
+            if include_hidden:
+                raise
 
         return chats
 
@@ -3416,6 +3689,8 @@ class ChatSessionManager:
 
     def delete_chat(self, chat_name: str) -> bool:
         """Delete chat. Recreates default if deleted, switches active if needed."""
+        _forget_fit(chat_name)
+        _chat_moved(chat_name)
         self._ensure_db()
 
         if self._vault_hidden(chat_name):
@@ -3440,6 +3715,8 @@ class ChatSessionManager:
                                   or {}).get('prompt')
 
                 was_active = (chat_name == self.active_chat_name)
+                if chat_name == self.landing_chat_name:
+                    self.landing_chat_name = None
                 
                 # Delete chat and any associated data
                 conn.execute("DELETE FROM chats WHERE name = ?", (chat_name,))
@@ -3474,6 +3751,7 @@ class ChatSessionManager:
                 except Exception:
                     pass
                 logger.info(f"Deleted chat: {chat_name}")
+                self._documents_follow('delete_chat', chat_name)
                 self._rows_state.pop(chat_name, None)
                 self._rows_degraded.pop(chat_name, None)
                 self._degraded_toasted.discard(chat_name)
@@ -3487,17 +3765,22 @@ class ChatSessionManager:
                 # the DELETED chat's messages — committing the name anyway
                 # would persist them INTO default after the next unlock.
                 if was_active:
-                    if self._load_chat("default"):
-                        self.active_chat_name = "default"
-                        logger.info("Switched to default after deleting active chat")
+                    # 'default' when it's readable, else THE landing pick —
+                    # a sealed default must never brick delete (Teri 2026-11-07).
+                    target = "default" if not self._vault_hidden("default") \
+                        else self._safe_landing(chat_name)
+                    if target and self._load_chat(target):
+                        self.active_chat_name = target
+                        self._save_last_active(target)
+                        logger.info(f"Switched to '{target}' after deleting active chat")
                     else:
                         # Keep the deleted name (the deleted-chat guard drops
                         # any save from this state) and empty the buffer.
                         self.current_chat.messages = []
                         self.current_settings = get_system_defaults()
-                        logger.error("Could not load 'default' after deleting the active "
-                                     "chat — in-memory state cleared; saves drop until a "
-                                     "chat loads")
+                        logger.error("Could not load a landing chat after deleting the "
+                                     "active chat — in-memory state cleared; saves drop "
+                                     "until a chat loads")
 
                 # Safe under self._lock (RLock; the scan re-enters it) — and
                 # no path acquires scheduler._lock before history's, so the
@@ -3568,8 +3851,14 @@ class ChatSessionManager:
         except Exception:
             pass
 
-    def set_active_chat(self, chat_name: str) -> bool:
+    def set_active_chat(self, chat_name: str, flush: bool = True) -> bool:
         """Switch to a different chat - loads messages AND settings.
+
+        flush=False skips saving the chat being left: only the vault
+        eviction passes it — prompt_vault.lock() already flushed the private
+        chat while the key was present (flush_for_seal), and a keyless
+        flush can only refuse (the old red 'sealed before its final flush'
+        toast on every lock).
 
         SWITCH MEANS APPLY (2026-08-22): every True return fires
         `on_switched(name, settings, gen)` — the runtime-apply hook the
@@ -3595,7 +3884,8 @@ class ChatSessionManager:
                     logger.warning(f"Cannot switch to '{chat_name}' — streaming in progress on '{self.active_chat_name}'")
                     return False
 
-                self._save_current_chat()
+                if flush:
+                    self._save_current_chat()
 
                 if not self._load_chat(chat_name):
                     logger.error(f"Failed to switch to chat: {chat_name}")
@@ -3615,10 +3905,110 @@ class ChatSessionManager:
                 logger.error(f"on_switched apply failed for '{chat_name}': {e}")
         return True
 
+    def set_landing_chat(self, chat_name):
+        """Voice lands on `chat_name` from now (a chat room open on the screen,
+        views/rooms.js); None = the active chat, as ever. False when the chat
+        is missing or sealed. The active chat is untouched."""
+        name = str(chat_name or '').strip() or None
+        if name and (self._vault_hidden(name) or not self.chat_exists(name)):
+            return False
+        with self._lock:
+            self.landing_chat_name = name
+            self._landing_seen = time.monotonic()
+        return True
+
+    def touch_landing(self, chat_name):
+        """The surface holding the landing is still open (the room tab's voice
+        ping, views/rooms.js): renew its lease."""
+        with self._lock:
+            if chat_name and self.landing_chat_name == chat_name:
+                self._landing_seen = time.monotonic()
+
+    def get_landing_chat_name(self) -> str:
+        """The chat the person's voice lands on: the landing chat while one is
+        set, still exists, and its surface still pings (a closed or crashed tab
+        never says goodbye - release hunt 2026-11-06), else the active chat."""
+        with self._lock:
+            name = self.landing_chat_name
+            if name and time.monotonic() - getattr(self, '_landing_seen', 0) > LANDING_LEASE_S:
+                logger.info(f"[LANDING] '{name}' stopped pinging - voice lands on the active chat again")
+                self.landing_chat_name = name = None
+        if name and self.chat_exists(name):
+            return name
+        return self.get_active_chat_name()
+
     def get_active_chat_name(self) -> str:
         """Get active chat name (thread-safe)."""
         with self._lock:
             return self.active_chat_name
+
+    def flush_for_seal(self) -> bool:
+        """Vault lock, step 1 — BEFORE the key drops: save the active chat
+        if it's private, so nothing pending is lost and the eviction's
+        switch needn't flush keyless. True when there was nothing to do."""
+        with self._lock:
+            if not (self.current_settings or {}).get('private_chat'):
+                return True
+            return bool(self._save_current_chat())
+
+    def _safe_landing(self, leaving, chats=None) -> Optional[str]:
+        """THE landing pick — where the pointer goes when it must leave
+        `leaving` (vault eviction, deleting the active chat): 'default'
+        unless it's private, else the freshest public non-mode chat, else
+        the backrooms (made ready: limbo-stamped and wiped). None when no
+        landing is possible. One function so no path hardcodes 'default'
+        (Teri's lockout 2026-11-07: a sealed default bricked delete)."""
+        if chats is None:
+            chats = self.list_chat_files(include_hidden=True)
+        by_name = {c['name']: c for c in chats}
+        d = by_name.get('default')
+        if d is not None and not d.get('private_chat') and leaving != 'default':
+            return 'default'
+        for c in chats:   # updated_at DESC — freshest non-private wins
+            # mode-tagged chats (game/story/librarian/limbo) are
+            # plugin surfaces — never auto-land someone in one.
+            if not c.get('private_chat') and not c.get('mode') \
+                    and c['name'] != leaving:
+                return c['name']
+        # The backrooms: hidden limbo chat as the terminal landing
+        # (Krem's ruling 2026-08-15 — invisible everywhere: the
+        # dropdown picker skips mode-tagged chats, Chat Manager
+        # filters mode 'limbo', and the display name stays neutral).
+        # History is wiped on each landing: things left in the
+        # backrooms don't persist.
+        br = by_name.get('backrooms')
+        if br is not None and br.get('mode') != 'limbo':
+            # An existing USER chat (public, private, or sealed-
+            # unreadable) happens to be named 'backrooms' — only a
+            # chat WE previously stamped mode:limbo is ours to
+            # reclaim and wipe. Anything else: no landing.
+            return None
+        if br is None and not self.create_chat('backrooms'):
+            logger.warning("[VAULT] backrooms creation failed")
+            return None
+        # NULL ROOM (2026-09-03): limbo is a pointer parking space,
+        # not a conversation — chat_streaming refuses every turn in
+        # a mode:limbo chat. The quarantine stamp (toolset 'none')
+        # is belt-and-suspenders on top of that refusal; it also
+        # overwrites whatever loadout create_chat's user defaults
+        # stamped at creation (the old full-toolset trench coat).
+        self.set_named_chat_settings('backrooms', {
+            'mode': 'limbo', 'private_display_name': 'New Chat',
+            'private_chat': False, 'toolset': 'none'},
+            touch_updated=False)
+        # clear_chat-grade wipe, not just messages: tool_images and
+        # chat-scoped plugin rows accumulated across landings before
+        # (residue streams the messages-only wipe never touched).
+        self.clear_chat('backrooms')
+        try:
+            with self._get_connection() as conn:
+                conn.execute(
+                    "DELETE FROM plugin_chat_data WHERE chat_name = ?",
+                    ('backrooms',))
+                conn.commit()
+        except Exception:
+            pass
+        return 'backrooms'
 
     def evict_private_active(self) -> Optional[str]:
         """Vaulted chats Phase 1 (ruling B): if the ACTIVE chat is private
@@ -3628,7 +4018,7 @@ class ChatSessionManager:
         marker may point at a private chat (lock-time eviction never ran if
         the app died unlocked; live-caught 2026-08-14). Landing: 'default'
         unless default itself is private, else the freshest non-private
-        chat, else a fresh 'scratch' chat. Returns the landing name, or
+        chat, else the backrooms (see _safe_landing). Returns the landing name, or
         None when no eviction was needed or possible."""
         try:
             if not _vault_sealed():
@@ -3638,65 +4028,14 @@ class ChatSessionManager:
             active = self.get_active_chat_name()
             if not by_name.get(active, {}).get('private_chat'):
                 return None
-            target = None
-            d = by_name.get('default')
-            if d is not None and not d.get('private_chat'):
-                target = 'default'
-            else:
-                for c in chats:   # updated_at DESC — freshest non-private wins
-                    # mode-tagged chats (game/story/librarian/limbo) are
-                    # plugin surfaces — never auto-land someone in one.
-                    if not c.get('private_chat') and not c.get('mode') \
-                            and c['name'] != active:
-                        target = c['name']
-                        break
-            wipe_landing = False
+            target = self._safe_landing(active, chats)
             if target is None:
-                # The backrooms: hidden limbo chat as the terminal landing
-                # (Krem's ruling 2026-08-15 — invisible everywhere: the
-                # dropdown picker skips mode-tagged chats, Chat Manager
-                # filters mode 'limbo', and the display name stays neutral).
-                # History is wiped on each landing: things left in the
-                # backrooms don't persist.
-                br = by_name.get('backrooms')
-                if br is not None and br.get('mode') != 'limbo':
-                    # An existing USER chat (public, private, or sealed-
-                    # unreadable) happens to be named 'backrooms' — only a
-                    # chat WE previously stamped mode:limbo is ours to
-                    # reclaim and wipe. Anything else: no landing.
-                    logger.warning("[VAULT] no safe landing for private active "
-                                   "chat — staying (sealed)")
-                    return None
-                if br is None and not self.create_chat('backrooms'):
-                    logger.warning("[VAULT] backrooms creation failed — "
-                                   "staying (sealed)")
-                    return None
-                # NULL ROOM (2026-09-03): limbo is a pointer parking space,
-                # not a conversation — chat_streaming refuses every turn in
-                # a mode:limbo chat. The quarantine stamp (toolset 'none')
-                # is belt-and-suspenders on top of that refusal; it also
-                # overwrites whatever loadout create_chat's user defaults
-                # stamped at creation (the old full-toolset trench coat).
-                self.set_named_chat_settings('backrooms', {
-                    'mode': 'limbo', 'private_display_name': 'New Chat',
-                    'private_chat': False, 'toolset': 'none'},
-                    touch_updated=False)
-                target = 'backrooms'
-                wipe_landing = True
-            if wipe_landing:
-                # clear_chat-grade wipe, not just messages: tool_images and
-                # chat-scoped plugin rows accumulated across landings before
-                # (residue streams the messages-only wipe never touched).
-                self.clear_chat(target)
-                try:
-                    with self._get_connection() as conn:
-                        conn.execute(
-                            "DELETE FROM plugin_chat_data WHERE chat_name = ?",
-                            (target,))
-                        conn.commit()
-                except Exception:
-                    pass
-            if not self.set_active_chat(target):
+                logger.warning("[VAULT] no safe landing for private active "
+                               "chat — staying (sealed)")
+                return None
+            # flush=False: lock() flushed while the key was present; at boot
+            # nothing is pending. A keyless flush here can only refuse.
+            if not self.set_active_chat(target, flush=False):
                 logger.warning("[VAULT] private-active eviction FAILED "
                                "(streaming?) — staying")
                 return None
@@ -3712,6 +4051,76 @@ class ChatSessionManager:
         except Exception as e:
             logger.warning(f"[VAULT] private-active eviction failed: {e}")
             return None
+
+    def purge_vaulted_chats(self) -> Optional[int]:
+        """The vault is being deleted (prompt_vault.destroy): every vaulted
+        chat is ciphertext whose only key is about to go. Remove them all —
+        delete_chat's cleanup, minus the events, hooks and log lines of its
+        own that would write their names down (F3). Known gap: the documents
+        cleanup still logs each knowledge-scope name (memory plugin's
+        delete_scope; same as a single delete). One transaction, so a failure removes
+        nothing. Then the pointer leaves a purged chat or the backrooms for a
+        public landing (default comes back, public, if it was vaulted).
+        Count, or None on failure (the caller then keeps the vault)."""
+        self._ensure_db()
+        try:
+            with self._lock, self._get_connection() as conn:
+                names = [r["name"] for r in conn.execute(
+                    "SELECT name FROM chats WHERE vaulted = 1")]
+                for n in names:
+                    conn.execute("DELETE FROM chats WHERE name = ?", (n,))
+                    conn.execute("DELETE FROM chat_messages WHERE chat_name = ?", (n,))
+                    for table in ("tool_images", "plugin_chat_data",
+                                  "chat_messages_quarantine"):
+                        try:
+                            conn.execute(f"DELETE FROM {table} WHERE chat_name = ?", (n,))
+                        except sqlite3.OperationalError:
+                            pass   # table may not exist yet
+                conn.commit()
+        except Exception as e:
+            logger.error(f"[VAULT] vaulted-chat purge failed: {e}")
+            return None
+        for n in names:
+            _forget_fit(n)
+            _chat_moved(n)
+            self._documents_follow('delete_chat', n)
+            self._rows_state.pop(n, None)
+            self._rows_degraded.pop(n, None)
+            self._degraded_toasted.discard(n)
+            if n == self.landing_chat_name:
+                self.landing_chat_name = None
+        self._ensure_default_exists()
+        active = self.active_chat_name
+        if active in names:
+            # The buffer may still hold the purged chat's DECRYPTED rows (a
+            # lock-time eviction that couldn't land). Wipe it before anything
+            # can save, and load the landing explicitly: set_active_chat
+            # skips the reload on a same name, and 'default' comes back under
+            # the purged default's name — its old rows would save into the
+            # new public chat in plaintext (scout, 2026-11-07).
+            self.current_chat.messages = []
+            self.current_settings = get_system_defaults()
+            target = self._safe_landing(None)
+            # same name: reload by hand; set_active_chat then applies (it
+            # skips the reload on a same name but still fires on_switched)
+            ok = bool(target) and (target != active or self._load_chat(target)) \
+                and self.set_active_chat(target, flush=False)
+            if ok:
+                self._publish_landing(target)
+            else:
+                logger.error("[VAULT] no landing after the purge — in-memory state "
+                             "cleared; saves drop until a chat loads")
+        elif (self.current_settings or {}).get('mode') == 'limbo':
+            target = self._safe_landing(None)
+            if target and target != active and self.set_active_chat(target, flush=False):
+                self._publish_landing(target)
+        return len(names)
+
+    def _publish_landing(self, target):
+        try:
+            publish(Events.CHAT_SWITCHED, {"name": target, "origin": None})
+        except Exception:
+            pass
 
     # ── Vaulted-chat migrations (Phase 2, 2026-08-15) ──
 
@@ -3997,12 +4406,19 @@ class ChatSessionManager:
         except Exception as e:
             logger.warning(f"post-migration WAL scrub failed: {e}")
 
-    def add_user_message(self, content: Union[str, List[Dict[str, Any]]], persona: Optional[str] = None):
+    def add_user_message(self, content: Union[str, List[Dict[str, Any]]], persona: Optional[str] = None,
+                         source: Optional[str] = None):
+        """source: the turn's lane (cadence.run_turn's source); None = a direct
+        engine call (the web chat, the wake word): the person."""
+        from core.idle import is_person
+        person = is_person(source)
         if persona is None:
             persona = self.get_chat_settings().get("persona")
         with self._lock:
-            self._effective_chat().add_user_message(content, persona=persona)
+            self._effective_chat().add_user_message(content, persona=persona,
+                                                    origin=None if person else source)
             self._save_current_chat()
+        _landed(self._effective_chat_name(), "user" if person else "assistant")
         publish(Events.MESSAGE_ADDED, {"role": "user", "chat_name": self._effective_chat_name()})
 
     def add_assistant_with_tool_calls(
@@ -4022,9 +4438,10 @@ class ChatSessionManager:
             )
             self._save_current_chat()
 
-    def add_tool_result(self, tool_call_id: str, name: str, content: str, inputs: Optional[Dict] = None):
+    def add_tool_result(self, tool_call_id: str, name: str, content: str, inputs: Optional[Dict] = None,
+                        error: bool = False):
         with self._lock:
-            self._effective_chat().add_tool_result(tool_call_id, name, content, inputs)
+            self._effective_chat().add_tool_result(tool_call_id, name, content, inputs, error=error)
             self._save_current_chat()
 
     def add_assistant_final(
@@ -4045,12 +4462,14 @@ class ChatSessionManager:
                 self._in_tool_cycle = False
 
             self._save_current_chat()
+        _landed(self._effective_chat_name(), "assistant")
         publish(Events.MESSAGE_ADDED, {"role": "assistant", "chat_name": self._effective_chat_name()})
 
     def add_message_pair(self, user_content: str, assistant_content: str):
         with self._lock:
             self._effective_chat().add_message_pair(user_content, assistant_content)
             self._save_current_chat()
+        _landed(self._effective_chat_name(), "pair")
         publish(Events.MESSAGE_ADDED, {"role": "pair", "chat_name": self._effective_chat_name()})
 
     def get_messages(self) -> List[Dict[str, str]]:
@@ -4171,10 +4590,12 @@ class ChatSessionManager:
             return None
         hist = ConversationHistory(max_history=self.max_history)
         hist.messages = msgs
-        if state is not None:
-            # Same values _load_chat would set for this store; harmless if the
-            # chat is also the active one (driver lane watching its call).
-            self._rows_state[chat_name] = state
+        # THIS list's watermark, on the list (never _rows_state[name]: that is
+        # the active lane's, and overwriting it from a fresh read while the
+        # active lane was mid-save made its own rows look foreign - duplicated
+        # on the next save; 2026-10-08). The override's first save is
+        # append-only; rows the active lane adds meanwhile are absorbed.
+        hist._rows_state = state
         return {"chat": chat_name, "settings": settings,
                 "system_prompt": None, "tools": None, "history": hist}
 
@@ -4207,8 +4628,12 @@ class ChatSessionManager:
         try:
             msgs, state, skips = self._read_store_messages(chat_name)
             hist.messages = msgs or []
+            # on the carrier's own list - see make_stream_session. Every agent
+            # thread builds one of these while the spawning turn is still
+            # saving its tool results; writing the shared entry here was the
+            # "9 tool calls for 3 agents" duplication (2026-10-08).
             if msgs is not None and state is not None:
-                self._rows_state[chat_name] = state
+                hist._rows_state = state
             if skips and skips.get("skipped"):
                 self._rows_degraded[chat_name] = {**skips, "at": datetime.now().isoformat()}
         except Exception as e:
@@ -4218,8 +4643,11 @@ class ChatSessionManager:
             self._rows_degraded[chat_name] = {
                 "skipped": 1, "causes": {"decrypt": 0, "parse": 0, "read_error": 1},
                 "at": datetime.now().isoformat()}
+        # `agent`: this carrier is an AGENT'S run - nothing it says is persisted
+        # into the chat (the engine delivers its report), so a tool that draws
+        # in the chat (ask_user) has no surface here and must say so (2026-10-08)
         return {"chat": chat_name, "settings": settings,
-                "system_prompt": "", "tools": None, "history": hist}
+                "system_prompt": "", "tools": None, "history": hist, "agent": True}
 
     def make_ephemeral_override(self, task_settings: Optional[Dict[str, Any]] = None,
                                 privacy_required: bool = False) -> Dict[str, Any]:
@@ -4242,8 +4670,11 @@ class ChatSessionManager:
         return {"chat": None, "ephemeral": True, "settings": settings,
                 "system_prompt": "", "tools": None, "history": hist}
 
-    def get_messages_for_llm(self, reserved_tokens: int = 0, provider: str = None) -> List[Dict[str, str]]:
-        """Get messages for LLM with trimming applied."""
+    def get_messages_for_llm(self, reserved_tokens: int = 0, provider: str = None,
+                             context_limit: int = None) -> List[Dict[str, str]]:
+        """Get messages for LLM with trimming applied. context_limit=0: no token
+        trim here - the chat lane's budgeter (core/chat/budget.py) fits what is
+        really sent, at send time, against the real window."""
         try:
             window = max(0, int(getattr(config, 'IMAGE_MEMORY_TURNS', 0) or 0))
         except (TypeError, ValueError):
@@ -4252,12 +4683,55 @@ class ChatSessionManager:
             reserved_tokens,
             provider=provider,
             in_tool_cycle=self._in_tool_cycle,
+            context_limit=context_limit,
             image_window=window,
             image_loader=self.visible_tool_image,
+            caption_loader=self.image_caption,
         )
 
     def get_turn_count(self) -> int:
         return self._effective_chat().get_turn_count()
+
+    def last_activity(self, chat_name: Optional[str] = None) -> Dict[str, tuple]:
+        """{chat: (timestamp of its last row, of its last user row)} from the
+        stored rows - one chat, or all (None). The idle clock's seed after a
+        restart (core/idle.py). Sealed chats and rows that don't read as
+        JSON are left out; a missing timestamp is None."""
+        self._ensure_db()
+
+        def stamp(mj):
+            try:
+                return json.loads(mj).get("timestamp")
+            except Exception:
+                return None
+        last_any = ("SELECT m.chat_name, m.message_json FROM chat_messages m JOIN "
+                    "(SELECT chat_name, MAX(seq) s FROM chat_messages {w} GROUP BY chat_name) t "
+                    "ON m.chat_name = t.chat_name AND m.seq = t.s")
+        where, args = ("WHERE chat_name = ?", (chat_name,)) if chat_name else ("", ())
+        # the person's rows only: a turn from her own lanes carries `origin`
+        # (sealed rows aren't JSON - json_valid first, or json_extract throws)
+        where_user = ((where + " AND" if where else "WHERE") + " role = 'user' AND "
+                      "(CASE WHEN json_valid(message_json) THEN json_extract(message_json, '$.origin') END) IS NULL")
+        out = {}
+        with self._get_connection() as conn:
+            anyrows = conn.execute(last_any.format(w=where), args).fetchall()
+            userrows = dict(conn.execute(last_any.format(w=where_user), args).fetchall())
+        for name, mj in anyrows:
+            if self._vault_hidden(name):
+                continue
+            out[name] = (stamp(mj), stamp(userrows[name]) if name in userrows else None)
+        return out
+
+    def chat_exists(self, chat_name: str) -> bool:
+        """Whether a chat row exists - and NOTHING else: no decrypt, no privacy
+        gate. Raises on a database error, unlike read_chat_settings (which
+        answers None for missing, sealed AND unreadable alike), so a caller
+        that must tell 'gone' from 'can't read it right now' can: the inbox
+        drops items for a chat that is gone and holds them through a locked
+        database (2026-10-07)."""
+        self._ensure_db()
+        with self._get_connection() as conn:
+            return conn.execute("SELECT 1 FROM chats WHERE name = ?", (chat_name,)).fetchone() is not None
 
     def read_chat_settings(self, chat_name: str) -> Optional[Dict[str, Any]]:
         """Read a chat's settings from SQLite WITHOUT switching active chat.
@@ -4472,6 +4946,10 @@ class ChatSessionManager:
                                 f"(state={state}, base={base}) — flagging resync")
                             self.current_chat._needs_full_resync = True
 
+                # Activity, never the person: a task's prompt row lands here as
+                # role user (a heartbeat must not reset the person's idle clock).
+                # Rooms stamp the person's own lines themselves (rooms.take_line).
+                _landed(chat_name, "assistant")
                 publish(Events.MESSAGE_ADDED, {"role": "pair", "chat_name": chat_name})
                 return True
         except Exception as e:
@@ -4486,8 +4964,8 @@ class ChatSessionManager:
             publish(Events.MESSAGE_REMOVED, {"count": count})
         return result
 
-    def remove_from_user_message(self, user_content: str) -> bool:
-        result = self.current_chat.remove_from_user_message(user_content)
+    def remove_from_user_message(self, user_content: str, timestamp: Optional[str] = None) -> bool:
+        result = self.current_chat.remove_from_user_message(user_content, timestamp)
         if result:
             self._save_current_chat()
             self._prune_orphaned_tool_images(self.active_chat_name)
@@ -4501,6 +4979,90 @@ class ChatSessionManager:
             self._prune_orphaned_tool_images(self.active_chat_name)
             publish(Events.MESSAGE_REMOVED, {"from": "assistant_timestamp"})
         return result
+
+    def edit_chat_rows(self, chat_name: str, op: str, *args):
+        """A message edit on a chat BY NAME, the active one or not: the same
+        edits the message routes run on the active chat, on the stored rows,
+        written back whole (replace_messages). A chat room's rail is bound by
+        name and the Chat view's chat is elsewhere since the landing-chat
+        split (2026-10-13). op: 'remove_last' (count) · 'remove_from_user'
+        (content) · 'remove_from_assistant' (timestamp) · 'remove_last_assistant'
+        (timestamp) · 'edit' (role, timestamp, new_content) · 'remove_tool_call'
+        (tool_call_id). (ok, error); error 'not found' when nothing matched."""
+        own = {'remove_last': self.remove_last_messages, 'remove_from_user': self.remove_from_user_message,
+               'remove_from_assistant': self.remove_from_assistant_timestamp,
+               'remove_last_assistant': self.remove_last_assistant_in_turn,
+               'edit': self.edit_message_by_timestamp, 'remove_tool_call': self.remove_tool_call}
+        if op not in own:
+            return False, f"no such edit: {op}"
+        if chat_name == self.get_active_chat_name():
+            return (True, None) if own[op](*args) else (False, 'not found')
+        rows, _state, _skips = self._read_store_messages(chat_name)
+        if rows is None:
+            return False, f"Chat '{chat_name}' not found"
+        rows = [dict(m) for m in rows if isinstance(m, dict)]
+        h = ConversationHistory(max_history=self.max_history)
+        h.messages = [dict(m) for m in rows]
+        if op == 'remove_last_assistant':
+            ok = self._rows_remove_last_assistant(h.messages, *args)
+        elif op == 'edit':
+            ok = self._rows_edit_by_timestamp(h.messages, *args)
+        else:
+            ok = {'remove_last': h.remove_last_messages, 'remove_from_user': h.remove_from_user_message,
+                  'remove_from_assistant': h.remove_from_assistant_timestamp,
+                  'remove_tool_call': h.remove_tool_call}[op](*args)
+        if not ok:
+            return False, 'not found'
+        ok, err = self.replace_messages(chat_name, h.messages, expected_count=len(rows))
+        if not ok:
+            return False, err
+        self._prune_orphaned_tool_images(chat_name)
+        if op == 'edit':
+            publish(Events.MESSAGE_ADDED, {"role": args[0], "edited": True, "chat_name": chat_name})
+        else:
+            publish(Events.MESSAGE_REMOVED, {"from": op, "chat_name": chat_name})
+        return True, None
+
+    @classmethod
+    def _rows_remove_last_assistant(cls, msgs, timestamp: str) -> bool:
+        """remove_last_assistant_in_turn on a plain list: the LAST assistant row
+        of the turn whose first assistant row carries `timestamp` goes; the only
+        one goes when it is alone."""
+        tail = cls._turn_tail(msgs, timestamp)
+        if tail is None:
+            return False
+        msgs.pop(tail)
+        return True
+
+    @classmethod
+    def _rows_edit_by_timestamp(cls, msgs, role: str, timestamp: str, new_content) -> bool:
+        """edit_message_by_timestamp on a plain list: a user row's text swapped
+        (its image and file blocks kept); an assistant turn's LAST row given the
+        new prose, inline <think> split out into `thinking`."""
+        if role == 'user':
+            for m in msgs:
+                if m.get('role') == 'user' and m.get('timestamp') == timestamp:
+                    c = m.get('content')
+                    if isinstance(c, list):
+                        m['content'] = [{'type': 'text', 'text': new_content}] + \
+                            [b for b in c if not (isinstance(b, dict) and b.get('type') == 'text')]
+                    else:
+                        m['content'] = new_content
+                    return True
+            return False
+        if role == 'assistant':
+            tail = cls._turn_tail(msgs, timestamp)
+            if tail is None:
+                return False
+            clean, thinking = _extract_thinking_from_content(new_content)
+            msgs[tail]['content'] = clean
+            if thinking:
+                msgs[tail]['thinking'] = thinking
+            meta = msgs[tail].get('metadata')         # a rewritten error row is a reply now
+            if isinstance(meta, dict) and meta.pop('error', None) is not None and not meta:
+                msgs[tail].pop('metadata', None)
+            return True
+        return False
 
     def remove_tool_call(self, tool_call_id: str) -> bool:
         """Remove a specific tool call and its result from history."""
@@ -4557,6 +5119,15 @@ class ChatSessionManager:
                     msgs_blob = row["messages"] or "[]"
                     # Extract all live IMG IDs from message content
                     live_ids = _live_image_ids(msgs_blob)
+                # Rows waiting for /undo still own their pictures.
+                undo = conn.execute(
+                    "SELECT value FROM plugin_chat_data WHERE plugin = ? AND chat_name = ? AND key = ?",
+                    (TURN_UNDO_STORE, chat_name, TURN_UNDO_KEY)).fetchone()
+                if undo:
+                    v = self._dec_value(undo["value"], "prune scan undo", chat_name)
+                    if v is None:
+                        return 0
+                    live_ids = set(live_ids) | set(_live_image_ids(v))
                 # Find stored image IDs for this chat that aren't in live_ids
                 stored = conn.execute(
                     "SELECT id FROM tool_images WHERE chat_name = ?", (chat_name,)
@@ -4777,10 +5348,10 @@ class ChatSessionManager:
                 # chats may be private now — their journals/saves live in
                 # plugin_chat_data and seal with the chat.
                 if new_priv and not was_priv and _vault_sealed():
-                    # Vault hunt R4: the talk-stamp raced a seal. A locked
-                    # vault has no private mode — refusing here beats leaving
-                    # a plaintext chat wearing a private flag in a sealed
-                    # world. The stamp simply re-fires next unlocked turn.
+                    # Vault hunt R4: a make-private flip raced a seal. A
+                    # locked vault has no private mode — refusing here beats
+                    # leaving a plaintext chat wearing a private flag in a
+                    # sealed world. The person re-chooses after unlock.
                     logger.warning("[VAULT] refused private flip — vault sealed")
                     return False
                 if was_priv and not new_priv:
@@ -4802,7 +5373,7 @@ class ChatSessionManager:
                 if 'prompt' in settings:
                     _vault_ref_sync(settings.get('prompt'), old_prompt)
                 if new_priv and not was_priv:
-                    # Flip to private (the talk-stamp lands here): encrypt NOW —
+                    # Flip to private (the picker's make-private lands here): encrypt NOW —
                     # synchronous by ruling. Failure leaves the flag; Phase 1
                     # hiding holds and the unlock sweep retries.
                     ok, err = self.vault_chat(self.active_chat_name)
@@ -4821,10 +5392,9 @@ class ChatSessionManager:
         for any other, and publishes CHAT_SETTINGS_CHANGED with the real
         origin so every tab repaints once. Tools/plugins call this; the
         browser doors PUT through the route, which normalizes the same way."""
-        primary = str(primary or 'auto').strip() or 'auto'
-        model = str(model or '').strip()
+        from core.chat.llm_providers.resolve import normalize_pair, providers_config
+        primary, model = normalize_pair(primary, model)
         if validate and primary not in ('auto', 'none'):
-            from core.chat.llm_providers.resolve import providers_config
             if primary not in providers_config():
                 logger.warning(f"set_llm_pin refused: unknown provider '{primary}'")
                 return False
@@ -5039,6 +5609,8 @@ class ChatSessionManager:
                         hook_runner.fire("chat_deleted", HookEvent(metadata={"name": name}))
             except Exception as e:
                 logger.warning(f"chat_deleted dispatch for reaped chats failed: {e}")
+            for name in to_delete:
+                self._documents_follow('delete_chat', name)
         return to_delete
 
     def reset_chat_scope_ref(self, setting_key: str, deleted_scope: str,
@@ -5071,7 +5643,12 @@ class ChatSessionManager:
                     if s is None:
                         continue
                     if s.get(setting_key) == deleted_scope:
-                        s[setting_key] = reset_to
+                        patch = {setting_key: reset_to}
+                        if setting_key == 'llm_primary':
+                            # A provider pin resets as a PAIR — the dead
+                            # key's model must not outlive it (2026-10-07).
+                            patch = normalize_llm_pin(s, patch)
+                        s.update(patch)
                         payload = json.dumps(s)
                         if row['vaulted']:
                             payload = self._enc_value(payload)
@@ -5173,10 +5750,19 @@ class ChatSessionManager:
                       if m.get('role') == 'assistant' and m.get('timestamp') == timestamp), None)
         if start is None:
             return None
+        from core.chat.llm_errors import is_error_row
         tail = start
+        speaker = msgs[start].get('speaker')
         for i in range(start + 1, len(msgs)):
             role = msgs[i].get('role')
             if role == 'user':
+                break
+            if is_error_row(msgs[i]):
+                break       # its own bubble (display_format), as the active edit walks (hunt 20)
+            if msgs[i].get('speaker') != speaker:
+                # a chat room: back-to-back assistant rows are different seats, each her
+                # own bubble - editing one seat's line rewrote the next seat's (2026-11-04).
+                # A chat's own rows carry no speaker: None == None, the walk as before.
                 break
             if role == 'assistant':
                 tail = i
@@ -5197,6 +5783,9 @@ class ChatSessionManager:
             content = row.get('content')
             if row.get('tool_calls') or not isinstance(content, str) or not content.strip():
                 return None
+            from core.chat.llm_errors import is_error_row
+            if is_error_row(row):
+                return None     # a failed turn's words are not hers to continue
             return content
 
     def continue_assistant(self, timestamp: str, content: str,
@@ -5272,9 +5861,12 @@ class ChatSessionManager:
                 return False
             
             last_assistant_idx = start_idx
+            from core.chat.llm_errors import is_error_row
             for i in range(start_idx + 1, len(self.current_chat.messages)):
                 if self.current_chat.messages[i].get('role') == 'user':
                     break
+                if is_error_row(self.current_chat.messages[i]):
+                    break       # its own bubble (display_format): not this one's tail
                 if self.current_chat.messages[i].get('role') == 'assistant':
                     last_assistant_idx = i
             
@@ -5287,6 +5879,11 @@ class ChatSessionManager:
             target['content'] = clean
             if thinking:
                 target['thinking'] = thinking
+            # A failed turn's row the person rewrote is theirs now: it shows
+            # as a reply and reaches the model (llm_errors.is_error_row).
+            meta = target.get('metadata')
+            if isinstance(meta, dict) and meta.pop('error', None) is not None and not meta:
+                target.pop('metadata', None)
             self.current_chat._needs_full_resync = True  # in-place edit
             self._save_current_chat()
             logger.info(f"Edited assistant message at index {last_assistant_idx} (turn started at {start_idx})")
@@ -5393,6 +5990,67 @@ class ChatSessionManager:
             return None
         return self.get_tool_image(image_id)
 
+    def images_in_view(self, chat_name: str) -> list:
+        """The active chat's images the vision window will still replay. [] for any
+        other chat: only the active one's rows are in memory, and sealed rows stay shut."""
+        if chat_name != self.get_active_chat_name():
+            return []
+        try:
+            window = max(0, int(getattr(config, 'IMAGE_MEMORY_TURNS', 0) or 0))
+        except (TypeError, ValueError):
+            window = 0
+        return [i for i in images_in_view(self.current_chat.messages, window) if self.visible_tool_image(i['id'])]
+
+    def hide_image_from_view(self, chat_name: str, image_id: str) -> bool:
+        """Stop replaying an image. It stays in the chat and she can still open it by
+        its handle: visible=0 is what a stashed image already is to the vision window."""
+        self._ensure_db()
+        with self._get_connection() as conn:
+            done = conn.execute("UPDATE tool_images SET visible = 0 WHERE id = ? AND chat_name = ?",
+                                (image_id, chat_name)).rowcount
+            conn.commit()
+        return bool(done)
+
+    def image_caption(self, image_id: str) -> Optional[str]:
+        """The image's description in words (core.image_describe), or None.
+        Same gates as the pixels: a hidden or sealed owner answers None."""
+        self._ensure_db()
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute("SELECT caption, chat_name FROM tool_images WHERE id = ?",
+                                   (image_id,)).fetchone()
+        except Exception as e:
+            logger.debug(f"image_caption '{image_id}': {e}")
+            return None
+        if not row or not row[0] or self._vault_hidden(row[1]):
+            return None
+        from core import think
+        return think.strip(self._dec_value(row[0], "image caption", row[1])) or None
+
+    def set_image_caption(self, image_id: str, caption: str) -> bool:
+        """Write the description onto the image's own row, so it lives and dies
+        with the image. Encrypted like the pixels when the owner chat is
+        vaulted (a sealed vault refuses — never plaintext). False when the row
+        does not exist (history-less lanes) or the write fails."""
+        from core import think
+        text = think.strip(caption)              # a caption never carries thinking
+        if not image_id or not text:
+            return False
+        self._ensure_db()
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute("SELECT chat_name FROM tool_images WHERE id = ?",
+                                   (image_id,)).fetchone()
+                if not row:
+                    return False
+                payload = self._enc_value(text) if self._is_vaulted_conn(conn, row[0]) else text
+                conn.execute("UPDATE tool_images SET caption = ? WHERE id = ?", (payload, image_id))
+                conn.commit()
+            return True
+        except Exception as e:
+            logger.warning(f"Caption for image '{image_id}' not saved: {e}")
+            return False
+
     def last_tool_image_id(self, chat_name: str = None) -> Optional[str]:
         """Newest tool image id for a chat (default: the effective chat) — the
         `img:` handle default for send-the-last-image tools. None when the
@@ -5416,3 +6074,15 @@ class ChatSessionManager:
         safe_name = "".join(c for c in chat_name if c.isalnum() or c in (' ', '-', '_')).strip()
         safe_name = safe_name.replace(' ', '_').lower()
         return self.history_dir / f"{safe_name}.json"
+
+
+def landing_chat(sm) -> str:
+    """Where the person's VOICE lands - the wake word, a satellite's words, the
+    browser conversation: the landing chat a surface set while it has the
+    person (a chat room, views/rooms.js), else the active chat. Typed turns
+    in the Chat view stay on the active chat. The two parts of the one pointer
+    that used to play both (2026-10-13). Tolerant of a store without the
+    landing (a fake, an old one): the active chat then."""
+    fn = getattr(sm, 'get_landing_chat_name', None)
+    name = fn() if callable(fn) else None
+    return name if isinstance(name, str) and name else sm.get_active_chat_name()

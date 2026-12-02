@@ -14,7 +14,8 @@ One organ, one ticker thread, per-chat records. Rules:
   - frames come from the perception inbox at fire time (latest wins) and
     reach the model for that turn only (`images_ephemeral`)
   - `speak`: 'browser' rides the VOICE_TURN_END payload (the room's tab
-    plays it), 'speakers' speaks the blob on the server after the turn
+    plays it), 'device:<id>' speaks it on that device (a satellite),
+    'speakers' speaks the blob on the server after the turn
 
 This is also the seat for heartbeats / Discord proactive / her pinging Krem
 later — nothing in here knows what a game is.
@@ -39,16 +40,27 @@ EVENT_FLOOR_S = 3.0      # event mode's only clock: a breath between her turns, 
 # of unfinished thinking the turn is cancelled and the pair dropped — an
 # unattended turn has no one to wait for it (Krem's 8K-token think loop
 # that then read the inside of the tag aloud, 2026-09-09).
-THINK_BUDGET_CHARS = 6000
-_THINK_OPEN = re.compile(r'<(?:seed:)?think>')
-_THINK_BLOCK = re.compile(r'<(?:seed:)?think>.*?</(?:seed:think|seed:cot_budget_reflect|think)>\s*', re.DOTALL)
-_THINK_TAIL = re.compile(r'<(?:seed:)?think>.*$', re.DOTALL)
-_THINK_CLOSE_ORPHAN = re.compile(r'^.*?</(?:seed:think|seed:cot_budget_reflect|think)>\s*', re.DOTALL)
+THINK_BUDGET_CHARS = 32000
+# (6000 until 2026-10-12: Qwen spends 3K in think tags on an ordinary turn; a room guest was
+# cut off three turns running. 32000 is about 8K tokens: a brake for a true runaway, no more.)
 
 _lock = threading.RLock()
 _records = {}                   # chat -> dict
 _system = None
+
+
+class Unreadable(RuntimeError):
+    """The chat exists but its row cannot be read at this moment (a locked
+    database, a WAL hiccup): the caller holds the turn and tries again."""
+
+
+class Unreachable(RuntimeError):
+    """run_turn's chat is missing, sealed or unreadable. A TYPE, so the inbox
+    drops the item on exactly this and treats every other failure (a provider's
+    "model not found") as a failed turn - matching the message text turned real
+    errors into silent drops (chaos + day-ruiner scouts, 2026-10-07)."""
 _thread = None
+_listening = False              # the AI_TYPING_END hook is registered once per process
 _stop = threading.Event()
 
 
@@ -69,22 +81,35 @@ def _gap(rec, stretch=False):
 def visible_text(text):
     """What she actually said: think blocks gone (closed, unclosed, or an
     orphaned close from a stream that opened before we looked)."""
-    t = str(text or '')
-    t = _THINK_BLOCK.sub('', t)
-    t = _THINK_CLOSE_ORPHAN.sub('', t)
-    t = _THINK_TAIL.sub('', t)
-    return t.strip()
+    from core import think
+    return think.strip(text)
 
 
 def _unfinished_thinking(buf):
     """Chars of thinking still open at the end of `buf` (0 = none open)."""
-    m = None
-    for m in _THINK_OPEN.finditer(buf):
-        pass
-    if m is None:
-        return 0
-    tail = buf[m.end():]
-    return 0 if re.search(r'</(?:seed:think|seed:cot_budget_reflect|think)>', tail) else len(tail)
+    from core import think
+    return think.unfinished(buf)
+
+
+def silence(text, errored, cancelled, overthought, finish, tools):
+    """Why a turn has no words, in words ('' when it has words, or failed):
+    the one thing a door's asker, a room's log and the END event can say
+    about a silent turn. Three silent guest turns in a row once looked like
+    lost lines, and nothing on either box said why (field report 2026-10-12).
+    The budget cut is this lane's own; a length finish is the model's ceiling
+    (a reasoning model thinking to max_tokens); tools with no words is a move."""
+    from core.chat.llm_providers.base import LENGTH_FINISH
+    if text or errored:
+        return ''
+    if overthought:
+        return f'thinking never finished (past {THINK_BUDGET_CHARS} chars with no words, cut off here)'
+    if cancelled:
+        return 'stopped'
+    if finish in LENGTH_FINISH:
+        return f'the model hit its reply token limit (finish={finish}) before any words'
+    if tools:
+        return f"ran {', '.join(tools)} and ended without words"
+    return 'empty answer'
 
 
 def _live_row_count(sm, chat):
@@ -215,6 +240,24 @@ def poke(chat, note=None, force=False):
     return status(chat)
 
 
+def touch(chat):
+    """Someone spoke on the chat and she answered (a typed line at the
+    table, a talk button): her next unprompted turn waits a fresh gap from
+    now, and a pending moment waits the min gap too. Her own cadence turn
+    is not a touch (`running`) — _fire sets its own clock. Returns status().
+    Wired to AI_TYPING_END in start() (Krem 2026-10-10: talking to her
+    resets her countdown)."""
+    with _lock:
+        rec = _records.get(chat)
+        if not rec or rec['running']:
+            return None
+        rec['last_at'] = _now()
+        rec['skips'] = 0
+        if rec['mode'] == 'timer':
+            rec['next_at'] = _now() + _gap(rec)
+    return status(chat)
+
+
 def status(chat):
     with _lock:
         rec = _records.get(chat)
@@ -243,52 +286,146 @@ def armed():
 
 # ── the turn ────────────────────────────────────────────────────────────────
 
-def run_turn(chat, text, images=None, speak=None, source='cadence'):
+def run_turn(chat, text, images=None, speak=None, source='cadence', on_event=None,
+             stream_speech=False, keep_prompt=False, brain=None, on_stream=None, quiet=False,
+             keep_images=False):
     """One unprompted turn on `chat` through THE engine, live to the wire.
-    Raises ChatBusy when the chat has a turn in flight. Returns her text."""
+    Raises ChatBusy when the chat has a turn in flight. Returns her text.
+    on_event(event) sees every event of THIS turn as it happens (the bus
+    cannot say whose turn a tool belongs to). Its faults are swallowed.
+    keep_prompt=True: the prompt row IS the record (an agent's report, an MCP
+    message, a call transcript, a MIDI take) - it stays in history even when
+    her answer comes back empty or is stopped. Default False keeps cadence's
+    own rule for its worthless prompts: no answer, no trace (2026-10-07).
+    stream_speech=True (a device lane): her voice is made sentence by
+    sentence while she writes, as `tts_chunk` events on_event takes to the
+    device; the lane below speaks the whole reply only when no sentence was
+    made (no voice engine, a refused chat, every sentence dropped).
+    brain: a caller-built stream brain the engine takes over the chat's
+    stored settings (core/rooms.py: a seat's fenced prompt, tools and
+    settings on her own chat's session). on_stream(stream): the stream the
+    moment it exists, for a caller that must be able to cut it (Stop, a seat
+    clock). quiet=True: no VOICE_TURN events from here - the caller paints
+    the turn itself from on_event (a room, under the seat's name).
+    keep_images=True: the images are a pasted picture, not a glance - they go
+    into the chat's image store and stay in history (a photo shared from a
+    phone, 2026-10-12). Default False keeps them model-only for this turn."""
     system = _system
     if system is None:
         raise RuntimeError('cadence organ not started')
+    _pub = (lambda *a, **k: None) if quiet else publish
     llm = system.llm_chat
     sm = llm.session_manager
-    stream, sid, chat_name = llm.begin_stream(chat, exclusive=True)
-    stream.suppress_tts = True            # the pump stays inert; the lane below speaks
-    stream.images_ephemeral = True        # frames reach the model this turn only
+    # Reachable first, before anything is published: a missing, sealed or
+    # unreadable chat used to get its text sent over SSE as VOICE_TURN_START
+    # and only THEN refused inside chat_stream (scout C, 2026-10-06). Gone or
+    # sealed is Unreachable (the item is dropped); a database that cannot be
+    # read RIGHT NOW is Unreadable (the item is held and tried again) - the
+    # inbox's put-time hold was undone here by the same None for both (second
+    # scout wave, 2026-10-08).
+    exists_fn = getattr(sm, 'chat_exists', None)
     try:
-        active = sm.get_active_chat_name()
-    except Exception:
-        active = None
-    foreign = bool(chat and chat != active)
-    mid = uuid.uuid4().hex
-    publish(Events.VOICE_TURN_START, {"message_id": mid, "user_text": text,
-                                      "chat": chat, "foreign": foreign, "source": source})
+        exists = exists_fn(chat) if exists_fn is not None else True
+    except Exception as e:
+        raise Unreadable(f"chat '{chat}' can't be read right now ({type(e).__name__})")
+    settings = sm.get_settings_for(chat) if exists else None
+    if settings is None:
+        raise Unreachable(f"chat '{chat}' isn't reachable (missing or sealed)")
+    if settings.get('mode') == 'room':
+        # a room's seats speak through core/rooms.py; her unprompted turn has
+        # no brain there (which seat would it be?). A failed turn, not a drop.
+        raise RuntimeError(f"'{chat}' is a chat room; nothing runs an unprompted turn on it")
+    stream, sid, chat_name = llm.begin_stream(chat, exclusive=True)
+    stream.turn_source = source          # whose turn: only a person lane stamps the person (core/idle.py)
+    if brain is not None:
+        stream.brain = brain
+    if on_stream is not None:
+        try:
+            on_stream(stream)
+        except Exception as e:
+            logger.debug(f"[CADENCE] on_stream hook failed: {e}")
+    sentences = 0                         # tts_chunk events this turn made
     parts, cancelled, errored, overthought = [], False, None, False
+    blocks = []                    # the prose of each round that ended in a tool call: her message is all of them
     thinking_chars = 0             # provider-side thinking events (Claude-style)
     tools_ran = False              # a tool-only turn (a move, no words) is an answer
-    rows_before = _live_row_count(sm, chat)
+    tools, finish = [], None       # the tools that ran, in order; how the last LLM call ended
+    final, dropped, rows_before = '', False, None
+    mid = uuid.uuid4().hex
+    foreign = False
+    # Everything from here to the end of the history work runs inside ONE try
+    # whose finally releases the registration: a raise in the setup below used
+    # to leak the stream (the gate refused the chat forever, only Stop cured
+    # it), and the drop-last-turn surgery used to run AFTER end_stream, where
+    # the next turn's fresh user row could be the one deleted (scout A).
     try:
+        if stream_speech and isinstance(speak, str) and speak.startswith('device:'):
+            # the pump runs for THIS chat whatever the browser's streaming
+            # setting says, split at sentences (first sound at the first
+            # sentence, as on a phone call), gated by this chat's own settings
+            stream.suppress_tts = False
+            stream.tts_split_override = 'sentence'
+            stream.tts_force = True
+            stream.tts_plays_here = False     # the satellite is elsewhere: Play speech here does not govern it
+            stream.tts_device = speak[len('device:'):]   # whose voice it is: a face stream carries it to that board alone
+            stream.tts_chat_settings = sm.get_settings_for(chat) or {'private_chat': True}
+        else:
+            stream.suppress_tts = True        # the pump stays inert; the lane below speaks
+        stream.images_ephemeral = not keep_images   # frames reach the model this turn only; a shared photo stays
+        try:
+            active = sm.get_active_chat_name()
+        except Exception:
+            active = None
+        foreign = bool(chat and chat != active)
+        _pub(Events.VOICE_TURN_START, {"message_id": mid, "user_text": text,
+                                          "chat": chat, "foreign": foreign, "source": source})
+        rows_before = _live_row_count(sm, chat)
         for ev in stream.chat_stream(text, images=images or None):
             if not isinstance(ev, dict):
                 continue
+            if on_event is not None:
+                try:
+                    on_event(ev)
+                except Exception as e:
+                    logger.debug(f"[CADENCE] on_event hook failed: {e}")
             et = ev.get('type')
             if et == 'content':
                 parts.append(ev.get('text') or '')
-                publish(Events.VOICE_TURN_CHUNK, {"message_id": mid, "text": ev.get('text', ''),
+                _pub(Events.VOICE_TURN_CHUNK, {"message_id": mid, "text": ev.get('text', ''),
                                                   "chat": chat, "foreign": foreign})
             elif et == 'thinking':
                 thinking_chars += len(ev.get('text') or '')
+            elif et == 'tool_start':
+                # the words before a tool are a round of their own; the engine
+                # starts the next round's prose from nothing, and its `final`
+                # carries only the last round (Blue saw half of Purple, 2026-10-03)
+                if visible_text(''.join(parts)):
+                    blocks.append(''.join(parts))
+                parts = []
+                # the tab paints the accordion as it happens - before this the
+                # tools of an agent-report turn appeared only after a refresh
+                # (Krem, 2026-10-08). Same exposure class as the chunks above.
+                _pub(Events.VOICE_TURN_TOOL, {"message_id": mid, "chat": chat, "foreign": foreign, "phase": "start",
+                                                 "id": ev.get('id'), "name": ev.get('name'), "args": ev.get('args')})
             elif et == 'tool_end':
                 tools_ran = True
+                tools.append(str(ev.get('name') or '?'))
+                _pub(Events.VOICE_TURN_TOOL, {"message_id": mid, "chat": chat, "foreign": foreign, "phase": "end",
+                                                 "id": ev.get('id'), "name": ev.get('name'),
+                                                 "result": ev.get('result'), "error": bool(ev.get('error'))})
+            elif et == 'tts_chunk':
+                sentences += 1
             elif et == 'final':
                 cancelled = bool(ev.get('cancelled'))
+                finish = ev.get('finish')
                 if ev.get('error'):
                     # a refused turn (🔒 chat unreachable): the engine yields
                     # its notice as content — that is NOT her answer; it used
                     # to be captioned and spoken aloud (scout 3, 2026-09-10)
                     errored = ev.get('text') or 'turn refused'
-                    parts = []
+                    parts, blocks = [], []
                 elif ev.get('text'):
-                    parts = [ev['text']]
+                    parts = [ev['text']]          # the last round as the engine kept it (prefill, post_llm)
             elif et == 'error':
                 errored = ev.get('text') or 'stream error'
             # the thinking budget: in-content <think> that never closes, or
@@ -306,21 +443,46 @@ def run_turn(chat, text, images=None, speak=None, source='cadence'):
         # the browser — which only clears its voice-turn latch on END — sat
         # wedged in Stop with every refresh suppressed (broadsword H8). The
         # error still surfaces: END carries it, then the raise below fires.
-        errored = errored or f"{type(e).__name__}: {e}"
+        from core.chat.chat import friendly_llm_error
+        # in words where the error has a known shape (the app's one voice for
+        # these, core/chat/chat.py): a room's notice and a door's asker read the
+        # cause, not a provider's dump (a seat with no model loaded, 2026-10-13)
+        errored = errored or friendly_llm_error(e) or f"{type(e).__name__}: {e}"
     finally:
+        # The history work happens HERE, while this turn still holds the chat:
+        # _drop_last_turn removes the last N live rows whoever wrote them, and
+        # after end_stream the next turn (the inbox drains the instant the chat
+        # frees up) may already have written its user row (scout A, 2026-10-06).
+        try:
+            rounds = [visible_text(b) for b in blocks + [''.join(parts)]]
+            final = '\n\n'.join(r for r in rounds if r) if not cancelled or overthought else ''
+            if overthought or (not final and not errored and not tools_ran):
+                # no answer (a think loop, an empty reply): nothing to show or speak
+                final = ''
+                if not keep_prompt:
+                    # ...or keep: cadence's own prompt rows go. A door's content
+                    # row (keep_prompt) stays - Stop on an agent's report used to
+                    # erase the report itself (day-ruiner scout, 2026-10-07).
+                    rows_after = _live_row_count(sm, chat)
+                    added = (rows_after - rows_before) if (rows_before is not None and rows_after is not None) else None
+                    dropped = _drop_last_turn(chat, 'thinking never finished' if overthought else 'empty answer', added)
+        except Exception as e:
+            logger.warning(f"[CADENCE] '{chat}': end-of-turn history work failed: {e}")
         llm.end_stream(sid, chat_name)
-    final = visible_text(''.join(parts)) if not cancelled or overthought else ''
-    dropped = False
-    if overthought or (not final and not errored and not tools_ran):
-        # no answer (a think loop, an empty reply): nothing to show, speak, or keep
-        final = ''
-        rows_after = _live_row_count(sm, chat)
-        added = (rows_after - rows_before) if (rows_before is not None and rows_after is not None) else None
-        dropped = _drop_last_turn(chat, 'thinking never finished' if overthought else 'empty answer', added)
-    publish(Events.VOICE_TURN_END, {"message_id": mid, "chat": chat, "foreign": foreign,
+    why = silence(final, errored, cancelled, overthought, finish, tools)
+    if why and not overthought:                         # the budget cut warned above as it happened
+        (logger.warning if 'token limit' in why else logger.info)(f"[CADENCE] '{chat}': no answer - {why}")
+    if on_event is not None:
+        # the turn's report, after the engine's own events: what she said, why she
+        # said nothing, the tools that ran - for the asker at a door (an MCP ask)
+        try:
+            on_event({'type': 'turn_report', 'text': final, 'why': why, 'tools': list(tools), 'finish': finish})
+        except Exception as e:
+            logger.debug(f"[CADENCE] on_event hook failed: {e}")
+    _pub(Events.VOICE_TURN_END, {"message_id": mid, "chat": chat, "foreign": foreign,
                                     "text": final,
                                     "speak": (speak if (final and not errored) else None),
-                                    "source": source, "dropped": dropped})
+                                    "source": source, "dropped": dropped, "why": why, "tools": list(tools)})
     if errored:
         raise RuntimeError(errored)
     if speak == 'speakers' and final:
@@ -333,12 +495,26 @@ def run_turn(chat, text, images=None, speak=None, source='cadence'):
             system.tts.speak(final, chat_settings=gate_settings)
         except Exception as e:
             logger.warning(f"[CADENCE] speakers lane failed: {e}")
+    elif isinstance(speak, str) and speak.startswith('device:') and final and not sentences:
+        # the device lane: the reply is spoken on the satellite that heard
+        # the question, whole, when none of it was spoken as it was made.
+        # Same gate rule as above - THIS chat's settings.
+        try:
+            from core.devices import voice
+            gate_settings = sm.get_settings_for(chat) or {'private_chat': True}
+            said, ok = voice.say(speak[len('device:'):], final, chat_settings=gate_settings)
+            if not ok:
+                logger.warning(f"[CADENCE] device lane: {said}")
+        except Exception as e:
+            logger.warning(f"[CADENCE] device lane failed: {e}")
     return final
 
 
 def fire_once(chat, text, images=None, speak=None, source='cadence'):
-    """A single unprompted turn now (a session-end summary). Raises ChatBusy
-    if the chat is mid-turn."""
+    """A single unprompted turn now. Raises ChatBusy if the chat is mid-turn.
+    A caller that would rather wait its turn than fail uses the inbox
+    (core/chat/inbox.py tell/ask) - every machine door moved there 2026-10-06;
+    this stays for a caller that wants the refusal."""
     return run_turn(chat, text, images=images, speak=speak, source=source)
 
 
@@ -417,10 +593,22 @@ def _loop():
             logger.warning(f"[CADENCE] tick failed: {e}")
 
 
+def _on_turn_end(event):
+    """Bus listener (publisher's thread, returns at once): a turn ended on
+    some chat — if that chat is armed, her clock restarts."""
+    chat = ((event or {}).get('data') or {}).get('chat')
+    if chat and chat in _records:
+        touch(chat)
+
+
 def start(system):
-    global _system, _thread
+    global _system, _thread, _listening
     _system = system
     _stop.clear()
+    if not _listening:
+        from core.event_bus import get_event_bus
+        get_event_bus().on([Events.AI_TYPING_END], _on_turn_end)
+        _listening = True
     if _thread and _thread.is_alive():
         return
     _thread = threading.Thread(target=_loop, daemon=True, name='cadence-organ')

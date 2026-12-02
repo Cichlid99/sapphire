@@ -1,7 +1,8 @@
 // features/scene.js - Scene state polling, LLM indicator, spice status
 import * as api from '../api.js';
 import * as audio from '../audio.js';
-import { getElements, setTtsEnabled, setSttEnabled, setSttReady, setPromptPrivacyRequired } from '../core/state.js';
+import { getElements, setTtsEnabled, setSttEnabled, setSttReady, setPromptPrivacyRequired, setPrivateGate } from '../core/state.js';
+import { gateFrom } from '../shared/private-picker.js';
 
 // Provider meta (key → {display_name, is_local}) for the badge. The tint is
 // the privacy affordance: it used to key on a hardcoded name list
@@ -9,29 +10,86 @@ import { getElements, setTtsEnabled, setSttEnabled, setSttReady, setPromptPrivac
 // 🏠 sidebar (V6, 2026-09-21). Fetched once, lazily; repaints when it lands.
 let _providerMeta = null;
 let _providerMetaPending = null;
+let _metaSeq = 0;                // newest roster wins: a reset mid-fetch drops the older answer
 let _lastBadge = null;
+function _repaint() {
+    if (_roomBadge) _paintRoomBadge();
+    else if (_lastBadge) _paintBadge(_lastBadge[0], _lastBadge[1]);
+}
 function _loadProviderMeta() {
     if (_providerMeta || _providerMetaPending) return;
+    const mine = ++_metaSeq;
     _providerMetaPending = fetch('/api/llm/providers')
-        .then(r => r.ok ? r.json() : null)
+        .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
         .then(data => {
-            _providerMeta = {};
-            for (const p of (data?.providers || [])) _providerMeta[p.key] = p;
-            if (_lastBadge) updateSendButtonLLM(_lastBadge[0], _lastBadge[1]);
+            if (mine !== _metaSeq) return;
+            _providerMetaPending = null;
+            setProviderMeta(data?.providers);
         })
-        .catch(() => { _providerMetaPending = null; });
+        // a failed answer is never cached as an empty roster (every provider
+        // painted cloud until a provider setting changed): the next paint retries
+        .catch(() => { if (mine === _metaSeq) _providerMetaPending = null; });
 }
+// The roster changed (a provider added, renamed, removed): forget it, and refetch
+// now if a badge is up (it was loaded once and never invalidated, so a new
+// provider showed a prettified key and a cloud tint until reload).
+export function resetProviderMeta() {
+    _metaSeq++;
+    _providerMeta = null;
+    _providerMetaPending = null;
+    if (_lastBadge || _roomBadge) _loadProviderMeta();
+}
+// A fresh roster from a caller that already fetched it (the chat sidebar): adopt it and repaint.
 export function setProviderMeta(list) {
+    if (!Array.isArray(list)) return;
+    _metaSeq++;
+    _providerMetaPending = null;
     _providerMeta = {};
-    for (const p of (list || [])) _providerMeta[p.key] = p;
+    for (const p of list) _providerMeta[p.key] = p;
+    _repaint();
+}
+
+// A chat room holding the composer (views/rooms.js): the badge is its SEATS' brains,
+// not the chat the Chat view had open (Krem 2026-11-04: "Claude" under Send while every
+// seat ran on LM Studio). [[primary, model], ...] or null; null = the chat's badge again.
+let _roomBadge = null;
+export function setRoomBadge(pairs) {
+    _roomBadge = Array.isArray(pairs) && pairs.length ? pairs : null;
+    if (_roomBadge) _paintRoomBadge();
+    else if (_lastBadge) updateSendButtonLLM(_lastBadge[0], _lastBadge[1]);
+}
+
+function _paintRoomBadge() {
+    const keys = [...new Set(_roomBadge.map(p => p[0]))];
+    if (keys.length === 1) {                               // every seat on one provider: that one
+        const models = new Set(_roomBadge.map(p => p[1]));
+        return _paintBadge(keys[0], models.size === 1 ? _roomBadge[0][1] : '');
+    }
+    const sendBtn = document.getElementById('send-btn');
+    const indicator = document.getElementById('llm-indicator');
+    if (!sendBtn) return;
+    if (!_providerMeta) _loadProviderMeta();
+    // mixed: the auto gradient when any seat may leave the machine (the privacy tint
+    // stays honest), the local glow when every seat is local
+    const local = keys.every(k => k === 'none' || !!(_providerMeta && _providerMeta[k]?.is_local));
+    sendBtn.classList.remove('llm-local', 'llm-cloud', 'llm-auto');
+    sendBtn.classList.add(local ? 'llm-local' : 'llm-auto');
+    const names = keys.map(k => (_providerMeta && _providerMeta[k]?.display_name) || k);
+    sendBtn.title = `Send - the seats run on: ${names.join(', ')}`;
+    if (indicator) { indicator.classList.toggle('cloud', !local); indicator.textContent = 'Mixed'; }
 }
 
 // Call this when chat's primary LLM is known (from chat-manager, chat-settings)
 export function updateSendButtonLLM(primary, model = '') {
+    _lastBadge = [primary, model];
+    if (_roomBadge) return _paintRoomBadge();             // the room holds it; the chat's is kept for after
+    _paintBadge(primary, model);
+}
+
+function _paintBadge(primary, model = '') {
     const sendBtn = document.getElementById('send-btn');
     const indicator = document.getElementById('llm-indicator');
     if (!sendBtn) return;
-    _lastBadge = [primary, model];
     if (!_providerMeta && primary && primary !== 'auto' && primary !== 'none') _loadProviderMeta();
 
     // Remove all mode classes first
@@ -101,10 +159,13 @@ export async function updateScene() {
                 micBtn.classList.toggle('stt-disabled', !canRecord);
                 micBtn.classList.toggle('stt-needs-restart', needsRestart);
                 // Update title for clarity
+                // the press says these too (mic.js), so a click explains itself
+                micBtn.dataset.sttWhy = status.stt_why || '';
                 if (!status.stt_enabled) {
-                    micBtn.dataset.sttTitle = 'STT disabled';
+                    micBtn.dataset.sttTitle = 'Speech-to-text is off';
                 } else if (!status.stt_ready) {
-                    micBtn.dataset.sttTitle = 'STT loading — downloading speech model';
+                    micBtn.dataset.sttTitle = status.stt_why ? "Speech-to-text couldn't start"
+                        : 'Speech model loading…';
                 } else {
                     micBtn.dataset.sttTitle = 'Hold to record';
                 }
@@ -124,9 +185,11 @@ export async function updateScene() {
         const eye = document.getElementById('sb-privacy-eye');
         const vaultOpen = !!status?.vault?.exists && !!status?.vault?.unlocked;
         const vaultAsleep = priv && !!status?.vault?.exists && !status?.vault?.unlocked;
+        // The private gate's client half (server: chat_streaming.private_gate).
+        setPrivateGate(gateFrom(status));
         if (eye) {
             // Eyeball = VAULT STATE, one job (Krem's ruling 2026-08-14):
-            // blue = private mode armed (talking marks chats private);
+            // blue = private mode on (public chats ask before a send);
             // amber = standing in a private chat while sealed (the rare
             // failed-eviction edge). Per-CHAT privacy shows on the chatbg
             // border and the 🗝 in the dropdown, never on the toggle.
@@ -137,7 +200,7 @@ export async function updateScene() {
             // S3 #5, hunt 2026-08-30.)
             eye.textContent = vaultOpen ? '\u{1F513}︎' : '\u{1F512}︎';
             eye.title = vaultAsleep ? 'Private chat, vault locked — click to unlock'
-                : vaultOpen ? 'Private mode ON — talking marks the chat private; click to lock'
+                : vaultOpen ? 'Private mode ON — your private chats are visible; click to lock'
                 : 'Private mode off — click to unlock the vault';
         }
         // Privacy border on the chat area: blue glow = private + vault open

@@ -5,6 +5,7 @@ import { listPersonas, getPersona, createPersona, updatePersona, deletePersona,
          avatarUrl, avatarImg, avatarFallback } from '../shared/persona-api.js';
 import { confirmPersonaImport, extractBundleFromPng } from '../shared/persona-import-confirm.js';
 import { PERSONA_TABS } from '../shared/persona-tabs.js';
+import { escapeHtml } from '../shared/modal.js';
 import { deferWhileEditing, snapScroll } from '../shared/dom-guard.js';
 
 // Rename's roster repaint, held while the user is typing elsewhere in the
@@ -28,17 +29,27 @@ import {
     readScopeSettingsFromDom
 } from '../shared/scope-dropdowns.js';
 import { showExportDialog, showImportDialog } from '../shared/import-export.js';
+import { providerOptions, refreshModelControls, readModel } from '../shared/llm-picker.js';
 import * as ui from '../ui.js';
 import { updateScene } from '../features/scene.js';
 import { applyTrimColor } from '../features/chat-settings.js';
 import { switchView } from '../core/router.js';
 import * as eventBus from '../core/event-bus.js';
+import { saveUrl } from '../shared/download.js';
 
 let container = null;
+let viewVisible = false;
 let personas = [];
 let selectedName = null;
 let selectedData = null;
 let saveTimer = null;
+// The settings keys the person changed since the last save. A save sends
+// THESE, never the whole form: the form also shows what was never chosen (a
+// scope nobody picked, a prompt renamed in another tab while a field here had
+// focus), and sending it all wrote those back over the record - an untouched
+// Sapphire lost her email at the first tagline edit (scout hunt 2026-11-13).
+let touched = new Set();
+let touchedFor = null;      // the persona those keys belong to
 let defaultPersona = '';
 
 function updateSliderFill(slider) {
@@ -64,6 +75,15 @@ export default {
         window.addEventListener('persona-select', e => {
             if (e.detail?.name) selectedName = e.detail.name;
         });
+        // A prompt renamed/deleted elsewhere re-points personas server-side;
+        // an open editor still held the old name and its next save wrote it
+        // back (scout S4, 2026-11-08). Refresh — deferred while editing.
+        const promptMoved = () => {
+            if (!viewVisible) return;
+            loadData().then(() => softRender());
+        };
+        eventBus.on(eventBus.Events.PROMPT_CHANGED, promptMoved);
+        eventBus.on(eventBus.Events.PROMPT_DELETED, promptMoved);
         eventBus.on('settings_changed', async (data) => {
             if (data?.key !== 'TTS_PROVIDER') return;
             try {
@@ -73,17 +93,15 @@ export default {
             // Re-render voice select if persona editor is visible
             const voiceSel = container?.querySelector('#pa-s-voice');
             if (voiceSel && voicesData) {
-                const current = voiceSel.value;
-                const voices = voicesData.voices || [];
-                const validCurrent = voices.some(v => v.voice_id === current);
-                voiceSel.innerHTML = renderVoiceOptions(validCurrent ? current : (voicesData.default_voice || ''));
-                if (!validCurrent && voicesData.default_voice) {
-                    voiceSel.value = voicesData.default_voice;
-                }
+                // Re-list for the new provider; a saved voice it doesn't know
+                // stays visible as "(not in this TTS provider)" — swapping in
+                // the provider default here got saved on the next edit.
+                voiceSel.innerHTML = renderVoiceOptions(selectedData?.settings?.voice || '');
             }
         });
     },
     async show() {
+        viewVisible = true;
         if (window._pendingPersonaSelect) {
             selectedName = window._pendingPersonaSelect;
             delete window._pendingPersonaSelect;
@@ -93,6 +111,8 @@ export default {
         render();
     },
     hide() {
+        viewVisible = false;
+        flushSave();   // reads the DOM synchronously, before the next show() wipes it
         // Restore active chat's trim color when leaving persona view
         fetch('/api/status').then(r => r.ok ? r.json() : null).then(d => {
             applyTrimColor(d?.chat_settings?.trim_color || '');
@@ -147,6 +167,10 @@ async function loadData() {
             llmMetadata = llmData.metadata || {};
         }
         scopeFetchedData = scopeResp.status === 'fulfilled' ? scopeResp.value : {};
+        if (await releasePhantomScopes()) {
+            try { personas = (await listPersonas())?.personas || personas; } catch {}
+            personas.sort((a, b) => a.name.localeCompare(b.name));
+        }
         voicesData = ttsResp.status === 'fulfilled' ? ttsResp.value : null;
 
         if (!selectedName && personas.length) selectedName = personas[0].name;
@@ -214,6 +238,7 @@ function render() {
             idPrefix: 'pa-s-',
             enabledPlugins,
             cssClasses: { field: 'pa-field', fieldRow: 'pa-field-row' },
+            unsetValue: 'none',   // a persona scope nobody picked is off, not 'default'
         };
         const settings = selectedData?.settings || {};
         renderScopeDropdowns(scopeContainer, scopeDeclarations, settings, rendererOptions);
@@ -252,7 +277,7 @@ function renderDetail(p, isActive) {
                             <input class="pa-name-input" id="pa-name" value="${esc(p.name)}" placeholder="Name" spellcheck="false">
                             <input class="pa-tagline-input" id="pa-tagline" value="${esc(p.tagline || '')}" placeholder="Tagline...">
                         </div>
-                        <input type="color" id="pa-s-trim_color" class="pa-trim-swatch" value="${trim}" data-key="trim_color" title="Trim color">
+                        <input type="color" id="pa-s-trim_color" class="pa-trim-swatch" value="${esc(trim)}" data-key="trim_color" title="Trim color">
                     </div>
                     <div class="pa-header-actions">
                         <button class="btn-primary" id="pa-load">Activate</button>
@@ -414,9 +439,13 @@ function _refsVaultPrompt(p) {
 
 // value isn't in the (possibly stale) list, show it as a synthetic selected
 // option rather than letting the <select> silently fall to the first option.
-function _withMissing(opts, list, current, keyFn) {
+function _withMissing(opts, list, current, keyFn, why = 'missing') {
     if (current && !list.some(keyFn)) {
-        opts.unshift(`<option value="${current}" selected>${current}</option>`);
+        opts.unshift(`<option value="${esc(current)}" selected>${esc(current)} (${why})</option>`);
+    } else if (!current && opts.length) {
+        // Unset (e.g. an imported card never carried it): say so instead of
+        // showing option 0 as if chosen. collectSettings leaves '' out.
+        opts.unshift('<option value="" selected>— not set —</option>');
     }
     return opts;
 }
@@ -424,7 +453,7 @@ function _withMissing(opts, list, current, keyFn) {
 function renderPromptOptions(current) {
     const list = initData?.prompts?.list || [];
     const opts = list.map(p =>
-        `<option value="${p.name}"${p.name === current ? ' selected' : ''}>${p.name}${p.vault ? ' \u{1F5DD}' : ''}</option>`
+        `<option value="${esc(p.name)}"${p.name === current ? ' selected' : ''}>${esc(p.name)}${p.vault ? ' \u{1F5DD}' : ''}</option>`
     );
     // Dangling vault name (locked): label the synthesized option so the
     // reference reads as asleep, not broken — and stays removable here.
@@ -436,101 +465,71 @@ function renderPromptOptions(current) {
         const label = current in vrefs ? '\u{1F5DD} vault prompt (locked)'
             : hidden[current] === 'story' ? `${current} \u{1F4D6} (story)`
             : current;
-        opts.unshift(`<option value="${current}" selected>${label}</option>`);
+        opts.unshift(`<option value="${esc(current)}" selected>${esc(label)}</option>`);
         return opts.join('');
     }
+    if (!current && opts.length) opts.unshift('<option value="" selected>— not set —</option>');
     return opts.join('')
-        || `<option value="${current || 'default'}">${current || 'default'}</option>`;
+        || `<option value="${esc(current || 'default')}">${esc(current || 'default')}</option>`;
 }
 
 function renderToolsetOptions(current) {
     const list = (initData?.toolsets?.list || []).filter(t => t.type !== 'module');
     const opts = list.map(t =>
-        `<option value="${t.name}"${t.name === current ? ' selected' : ''}>${t.name} (${t.function_count})</option>`
+        `<option value="${esc(t.name)}"${t.name === current ? ' selected' : ''}>${esc(t.name)} (${t.function_count})</option>`
     );
     return _withMissing(opts, list, current, t => t.name === current).join('')
-        || `<option value="${current || 'all'}">${current || 'all'}</option>`;
+        || `<option value="${esc(current || 'all')}">${esc(current || 'all')}</option>`;
 }
 
 function renderSpiceSetOptions(current) {
     const list = initData?.spice_sets?.list || [];
     const opts = list.map(s =>
-        `<option value="${s.name}"${s.name === current ? ' selected' : ''}>${s.emoji ? s.emoji + ' ' : ''}${s.name}</option>`
+        `<option value="${esc(s.name)}"${s.name === current ? ' selected' : ''}>${s.emoji ? esc(s.emoji) + ' ' : ''}${esc(s.name)}</option>`
     );
     return _withMissing(opts, list, current, s => s.name === current).join('')
-        || `<option value="${current || 'default'}">${current || 'default'}</option>`;
+        || `<option value="${esc(current || 'default')}">${esc(current || 'default')}</option>`;
 }
 
 function renderVoiceOptions(current) {
     const voices = voicesData?.voices || [];
     if (!voices.length) {
         // Fallback: show current saved voice as placeholder
-        return current ? `<option value="${current}" selected>${current}</option>` : '<option value="">No TTS active</option>';
+        return current ? `<option value="${esc(current)}" selected>${esc(current)}</option>` : '<option value="">No TTS active</option>';
     }
-    return voices.map(v =>
-        `<option value="${v.voice_id}"${v.voice_id === current ? ' selected' : ''}>${v.name}${v.category ? ' (' + v.category + ')' : ''}</option>`
-    ).join('');
+    const opts = voices.map(v =>
+        `<option value="${esc(v.voice_id)}"${v.voice_id === current ? ' selected' : ''}>${esc(v.name)}${v.category ? ' (' + esc(v.category) + ')' : ''}</option>`
+    );
+    // A voice from another TTS provider (or a shared card) used to show as
+    // option 0 and get saved on the next unrelated edit.
+    return _withMissing(opts, voices, current, v => v.voice_id === current, 'not in this TTS provider').join('');
 }
 
+// THE picker (shared/llm-picker.js): the same list, model rule and read as
+// the chat sidebar — this editor used to carry a flat copy with no 🏠/☁️
+// marks and no custom-provider divider.
 function renderProviderOptions(current) {
-    let html = '<option value="auto">Auto</option><option value="none">None</option>';
-    html += llmProviders.filter(p => p.enabled).map(p =>
-        `<option value="${p.key}"${p.key === current ? ' selected' : ''}>${p.display_name}</option>`
-    ).join('');
-    return html;
+    return providerOptions({ providers: llmProviders, metadata: llmMetadata }, current || 'auto');
 }
 
 // renderScopeField deleted in Phase 2e — persona Mind Scopes are now rendered by
 // the shared scope-dropdowns.js module driven by /api/init scope_declarations.
 
+function _llmEls() {
+    return {
+        select: container.querySelector('#pa-s-llm_model'),
+        group: container.querySelector('#pa-model-group'),
+        custom: container.querySelector('#pa-s-llm_model_custom'),
+        customGroup: container.querySelector('#pa-model-custom-group'),
+    };
+}
+
 function updateModelSelector(providerKey, currentModel) {
-    const group = container.querySelector('#pa-model-group');
-    const customGroup = container.querySelector('#pa-model-custom-group');
-    const select = container.querySelector('#pa-s-llm_model');
-    const custom = container.querySelector('#pa-s-llm_model_custom');
-
-    if (group) group.style.display = 'none';
-    if (customGroup) customGroup.style.display = 'none';
-
-    if (providerKey === 'auto' || providerKey === 'none' || !providerKey) return;
-
-    const meta = llmMetadata[providerKey];
-    const conf = llmProviders.find(p => p.key === providerKey);
-
-    if (meta?.model_options && Object.keys(meta.model_options).length > 0) {
-        const defaultModel = conf?.model || '';
-        const defaultLabel = defaultModel ?
-            `Default (${meta.model_options[defaultModel] || defaultModel})` : 'Default';
-
-        select.innerHTML = `<option value="">${defaultLabel}</option>` +
-            Object.entries(meta.model_options).map(([k, v]) =>
-                `<option value="${k}" ${k === currentModel ? 'selected' : ''}>${v}</option>`
-            ).join('');
-
-        if (currentModel && !meta.model_options[currentModel]) {
-            select.innerHTML += `<option value="${currentModel}" selected>${currentModel}</option>`;
-        }
-        if (group) group.style.display = '';
-    } else {
-        if (custom) custom.value = currentModel || '';
-        if (customGroup) customGroup.style.display = '';
-    }
+    refreshModelControls({ providers: llmProviders, metadata: llmMetadata }, _llmEls(), providerKey, currentModel);
 }
 
 function getSelectedModel() {
-    const provider = container.querySelector('#pa-s-llm_primary')?.value;
-    if (provider === 'auto' || provider === 'none') return '';
-
-    const group = container.querySelector('#pa-model-group');
-    if (group && group.style.display !== 'none') {
-        return container.querySelector('#pa-s-llm_model')?.value || '';
-    }
-
-    const customGroup = container.querySelector('#pa-model-custom-group');
-    if (customGroup && customGroup.style.display !== 'none') {
-        return (container.querySelector('#pa-s-llm_model_custom')?.value || '').trim();
-    }
-    return '';
+    return readModel(_llmEls(), container.querySelector('#pa-s-llm_primary')?.value);
 }
 
 function bindEvents() {
@@ -583,6 +582,7 @@ function bindEvents() {
     bindPanelList(container, {
         onSelect: async (name, e) => {
             if (e?.target?.closest('.pa-fav-star')) { await toggleFavorite(name); return; }
+            await flushSave();
             selectedName = name;
             try { selectedData = await getPersona(selectedName); } catch { selectedData = null; }
             render();
@@ -590,16 +590,20 @@ function bindEvents() {
         onAdd: async () => {
             const name = prompt('New persona name (from current chat settings):');
             if (!name?.trim()) return;
+            await flushSave();
             try {
-                await createFromChat(name.trim());
-                selectedName = name.trim().replace(/\s+/g, '_').toLowerCase();
+                const res = await createFromChat(name.trim());
+                selectedName = res?.name || selectedName;   // the server's name, never a guess
                 await loadData();
                 render();
-                ui.showToast(`Created: ${name.trim()}`, 'success');
-            } catch (e) { ui.showToast(e.message || 'Failed', 'error'); }
+                ui.showToast(`Created: ${selectedName}`, 'success');
+            } catch (e) { ui.showToast(e.message || "That didn't work. Try again.", 'error'); }
         },
         onDelete: async () => {
             if (!confirm(`Delete persona "${selectedName}"?`)) return;
+            if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }   // edits to a doomed persona
+            touched = new Set();
+            if (_savePromise) await _savePromise;
             try {
                 await deletePersona(selectedName);
                 selectedName = null;
@@ -607,74 +611,82 @@ function bindEvents() {
                 await loadData();
                 render();
                 ui.showToast('Deleted', 'success');
-            } catch (e) { ui.showToast(e.message || 'Failed', 'error'); }
+            } catch (e) { ui.showToast(e.message || "That didn't work. Try again.", 'error'); }
         },
     });
 
     // Load persona
     container.querySelector('#pa-load')?.addEventListener('click', async () => {
         if (!selectedName) return;
+        await flushSave();   // activate what the editor shows, not the last save
         try {
             await loadPersona(selectedName);
             ui.showToast(`Loaded: ${selectedName}`, 'success');
             updateScene();
             // Refresh sidebar easy mode
             window.dispatchEvent(new CustomEvent('persona-loaded', { detail: { name: selectedName } }));
-        } catch (e) { ui.showToast(e.message || 'Failed', 'error'); }
+        } catch (e) { ui.showToast(e.message || "That didn't work. Try again.", 'error'); }
     });
 
     // Set as default
     container.querySelector('#pa-set-default')?.addEventListener('click', async () => {
         if (!selectedName) return;
         try {
-            await fetch('/api/personas/default', {
+            const r = await fetch('/api/personas/default', {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ name: selectedName })
             });
+            if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || 'Default not saved');
+            await refreshInitData();   // loadData reads the default from the init cache — the ⭐ snapped back
             defaultPersona = selectedName;
             render();
             ui.showToast(`${selectedName} set as default`, 'success');
-        } catch (e) { ui.showToast(e.message || 'Failed', 'error'); }
+        } catch (e) { ui.showToast(e.message || "That didn't work. Try again.", 'error'); }
     });
 
     // Clear default
     container.querySelector('#pa-clear-default')?.addEventListener('click', async () => {
         try {
             const csrf = document.querySelector('meta[name="csrf-token"]')?.content || '';
-            await fetch('/api/personas/default', { method: 'DELETE', headers: { 'X-CSRF-Token': csrf } });
+            const r = await fetch('/api/personas/default', { method: 'DELETE', headers: { 'X-CSRF-Token': csrf } });
+            if (!r.ok) throw new Error('Default not cleared');
+            await refreshInitData();
             defaultPersona = '';
             render();
             ui.showToast('Default cleared', 'success');
-        } catch (e) { ui.showToast(e.message || 'Failed', 'error'); }
+        } catch (e) { ui.showToast(e.message || "That didn't work. Try again.", 'error'); }
     });
 
     // Duplicate
     container.querySelector('#pa-duplicate')?.addEventListener('click', async () => {
         const newName = prompt(`Duplicate "${selectedName}" as:`, selectedName + '-copy');
         if (!newName?.trim()) return;
+        await flushSave();
         try {
-            await duplicatePersona(selectedName, newName.trim());
-            selectedName = newName.trim().replace(/\s+/g, '_').toLowerCase();
+            const res = await duplicatePersona(selectedName, newName.trim());
+            selectedName = res?.name || selectedName;
             await loadData();
             render();
-            ui.showToast(`Duplicated`, 'success');
-        } catch (e) { ui.showToast(e.message || 'Failed', 'error'); }
+            ui.showToast(res?.prompt
+                ? `Duplicated, with its own prompt "${res.prompt}". Edit its character piece to make it yours.`
+                : 'Duplicated', 'success');
+        } catch (e) { ui.showToast(e.message || "That didn't work. Try again.", 'error'); }
     });
 
     // Export — downloads a PNG character card (avatar pixels + embedded bundle)
-    container.querySelector('#pa-export')?.addEventListener('click', () => {
+    container.querySelector('#pa-export')?.addEventListener('click', async () => {
         if (!selectedName) return;
-        const a = document.createElement('a');
-        a.href = `/api/personas/${encodeURIComponent(selectedName)}/export.png`;
-        a.download = `${selectedName}.png`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+        await flushSave();
+        saveUrl(`/api/personas/${encodeURIComponent(selectedName)}/export.png`, `${selectedName}.png`);
+        // The card is deliberately partial (privacy) — say so, it was silent.
+        ui.showToast('Card carries the prompt, its pieces, voice, colour and tagline. '
+                   + 'Toolset, model, scopes, scene and custom context stay here.', 'info');
     });
 
     // Import (accepts both persona bundles and plain prompt exports)
-    container.querySelector('#pa-import')?.addEventListener('click', () => {
+    container.querySelector('#pa-import')?.addEventListener('click', async () => {
+        await flushSave();   // import's onDone switches the selection
         // Collision + overwrite (with the piece-preview) is handled by
         // confirmPersonaImport — the dialog is just the file picker now.
         // onImport/onImportFile return false so the dialog skips its own toast.
@@ -708,8 +720,8 @@ function bindEvents() {
                 await confirmPersonaImport({
                     bundle,
                     doImport: (flags) => importPersona({ ...bundle, ...flags }),
-                    onDone: async () => {
-                        selectedName = name.replace(/\s+/g, '_').toLowerCase();
+                    onDone: async (res) => {
+                        if (res?.name) selectedName = res.name;
                         await loadData(); render();
                     },
                 });
@@ -720,8 +732,8 @@ function bindEvents() {
                 await confirmPersonaImport({
                     bundle,
                     doImport: (flags) => importPersonaCard(file, flags),
-                    onDone: async () => {
-                        selectedName = (bundle.name || '').replace(/\s+/g, '_').toLowerCase();
+                    onDone: async (res) => {
+                        if (res?.name) selectedName = res.name;
                         await loadData(); render();
                     },
                 });
@@ -739,7 +751,10 @@ function bindEvents() {
             const file = e.target.files[0];
             if (!file || !selectedName) return;
             try {
-                await uploadAvatar(selectedName, file);
+                const res = await uploadAvatar(selectedName, file);
+                if (selectedData) selectedData.avatar = res?.avatar || true;
+                const row = personas.find(p => p.name === selectedName);
+                if (row) row.avatar = res?.avatar || true;
                 const bust = '?t=' + Date.now();
                 // Refresh main avatar
                 const img = container.querySelector('#pa-avatar');
@@ -760,7 +775,7 @@ function bindEvents() {
             selectedData.avatar = null;
             render();
             ui.showToast('Avatar removed', 'success');
-        } catch (e) { ui.showToast(e.message || 'Failed', 'error'); }
+        } catch (e) { ui.showToast(e.message || "That didn't work. Try again.", 'error'); }
     });
 
     // TTS test button
@@ -807,7 +822,7 @@ function bindEvents() {
     if (providerSelect) {
         providerSelect.addEventListener('change', () => {
             updateModelSelector(providerSelect.value, '');
-            debouncedSave();
+            debouncedSave(...keysOf(providerSelect));
         });
     }
 
@@ -826,7 +841,7 @@ function bindEvents() {
             }
             if (el.type === 'range') updateSliderFill(el);
             if (el.id === 'pa-s-trim_color') applyTrimColor(el.value);
-            debouncedSave();
+            debouncedSave(...keysOf(el));
         });
     });
 
@@ -845,10 +860,19 @@ function bindEvents() {
             onSelect: (name) => {
                 const hidden = container.querySelector('#pa-s-background');
                 if (hidden) hidden.value = name;
-                debouncedSave();
+                debouncedSave('background');
             }
         });
     }
+}
+
+// The settings key(s) a form control stands for: its data-key, or the scope
+// its dropdown belongs to. The brain is a pair - provider and model go together.
+function keysOf(el) {
+    const scope = el.closest?.('[data-scope-key]')?.dataset.scopeKey;
+    const key = scope ? `${scope}_scope` : el.dataset?.key;
+    if (!key) return [];
+    return key.startsWith('llm_') ? ['llm_primary', 'llm_model'] : [key];
 }
 
 function collectSettings() {
@@ -859,13 +883,17 @@ function collectSettings() {
     // attribute discovery. Supports all 9 scopes dynamically — pre-existing silent
     // bug fixed for free (telegram_scope and discord_scope can now be saved on personas).
     const scopeContainer = container.querySelector('#pa-scope-dropdowns');
-    const scopeFields = readScopeSettingsFromDom(scopeContainer, { missingValue: 'default' });
+    const scopeFields = readScopeSettingsFromDom(scopeContainer, { missingValue: 'none' });
 
+    // '' = "— not set —": left out, and the server's merge keeps the
+    // record as it is instead of persisting whatever option 0 was.
+    const picked = {};
+    for (const k of ['prompt', 'toolset', 'spice_set', 'voice']) {
+        const v = get(k);
+        if (v) picked[k] = v;
+    }
     return {
-        prompt: get('prompt'),
-        toolset: get('toolset'),
-        spice_set: get('spice_set') || 'default',
-        voice: get('voice'),
+        ...picked,
         pitch: parseFloat(get('pitch')) || 0.98,
         speed: parseFloat(get('speed')) || 1.3,
         spice_enabled: getChecked('spice_enabled'),
@@ -880,46 +908,124 @@ function collectSettings() {
     };
 }
 
-function debouncedSave() {
+// The pending save reads the editor DOM, which belongs to selectedName only
+// until the next selection. Every path that switches (or acts on) the
+// selection awaits flushSave() first — a timer firing mid-switch wrote one
+// persona's settings into the other (playwright hunt 2026-11-08).
+let _savePromise = null;
+
+function debouncedSave(...keys) {
+    // keys left by a save that failed belong to the persona it was for
+    if (touchedFor !== selectedName) { touched = new Set(); touchedFor = selectedName; }
+    keys.forEach(k => touched.add(k));
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(async () => {
+    saveTimer = setTimeout(() => {
         saveTimer = null;   // the softRender hold reads this — never nulled before = held forever
-        if (!selectedName || !selectedData) return;
-        const data = {
-            tagline: container.querySelector('#pa-tagline')?.value || '',
-            settings: collectSettings()
-        };
-        // Check for name change
-        const nameInput = container.querySelector('#pa-name');
-        if (nameInput && nameInput.value.trim() && nameInput.value.trim() !== selectedName) {
-            data.name = nameInput.value.trim();
-        }
-        _saveInFlight++;
-        try {
-            await updatePersona(selectedName, data);
-            // Update local state
-            if (data.name && data.name !== selectedName) {
-                selectedName = data.name.replace(/\s+/g, '_').toLowerCase();
-                await loadData();
-                // Rename repaints the roster — but the user has usually tabbed on
-                // to the tagline by now; a full render() here yanked the cursor.
-                // Deferred until they leave the field (DOM-refresh hunt 2026-09-08).
-                softRender();
-            } else {
-                selectedData.tagline = data.tagline;
-                selectedData.settings = data.settings;
-            }
-        } catch (e) {
-            console.warn('Persona save failed:', e);
-        } finally {
-            _saveInFlight--;
-            softRender.kick();   // a repaint held by this save catches up now
-        }
+        queueSave();
     }, 600);
 }
 
+// Saves run one at a time: a second save started while a rename was in
+// flight bound the OLD name, 404'd, and its catch wrote the old name back
+// into the field — the next edit renamed it back (scout S3, 2026-11-08).
+function queueSave() {
+    _savePromise = (_savePromise || Promise.resolve()).then(doSave);
+    return _savePromise;
+}
+
+async function flushSave() {
+    if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+        queueSave();
+    }
+    if (_savePromise) await _savePromise;
+}
+
+async function doSave() {
+    const name = selectedName;   // bound before any await
+    if (!name || !selectedData) return;
+    const keys = touched;
+    touched = new Set();
+    const shown = collectSettings();
+    const data = {
+        tagline: container.querySelector('#pa-tagline')?.value || '',
+        settings: Object.fromEntries([...keys].filter(k => k in shown).map(k => [k, shown[k]]))
+    };
+    // Check for name change
+    // Name commits on blur only — a tagline/slider save firing while the
+    // user is mid-typing in Name renamed the persona to the half-typed text.
+    const nameInput = container.querySelector('#pa-name');
+    if (nameInput && document.activeElement !== nameInput
+            && nameInput.value.trim() && nameInput.value.trim() !== name) {
+        data.name = nameInput.value.trim();
+    }
+    _saveInFlight++;
+    try {
+        const res = await updatePersona(name, data);
+        // Update local state
+        const finalName = res?.name || name;   // the server owns the name
+        if (nameInput && data.name) nameInput.value = finalName;
+        if (finalName !== name) {
+            selectedName = finalName;
+            if (touchedFor === name) touchedFor = finalName;   // edits made during the rename ride along
+            await loadData();
+            // Rename repaints the roster — but the user has usually tabbed on
+            // to the tagline by now; a full render() here yanked the cursor.
+            // Deferred until they leave the field (DOM-refresh hunt 2026-09-08).
+            softRender();
+        } else {
+            selectedData.tagline = data.tagline;
+            selectedData.settings = { ...selectedData.settings, ...data.settings };
+        }
+    } catch (e) {
+        // Nothing was saved: these keys still wait (unless the selection moved on).
+        if (selectedName === name) keys.forEach(k => touched.add(k));
+        // A refused rename (409/400) refuses the whole save — put the real
+        // name back so the next edit doesn't resend the bad one, and send the
+        // rest again without it: the edits made beside the rename were lost.
+        if (nameInput && data.name) {
+            nameInput.value = name;
+            if (selectedName === name) queueSave();
+        }
+        ui.showToast(e.message || 'Persona not saved', 'error');
+    } finally {
+        _saveInFlight--;
+        softRender.kick();   // a repaint held by this save catches up now
+    }
+}
+
+// One-time per install (server marker): account scopes saved as a 'default'
+// that doesn't exist become None — the old dropdown offered 'default' on every
+// scope and saved it. Lists are the ones this view just fetched; an empty list
+// (failed fetch or no accounts) is skipped server-side. True = personas changed.
+let _phantomChecked = false;
+async function releasePhantomScopes() {
+    if (_phantomChecked) return false;
+    _phantomChecked = true;
+    const lists = {};
+    for (const d of scopeDeclarations) {
+        const items = scopeFetchedData[d.key];
+        if (!Array.isArray(items) || !items.length) continue;
+        const vf = d.value_field || 'name';
+        lists[d.key] = items.map(i => i?.[vf]).filter(v => v != null).map(String);
+    }
+    try {
+        const r = await fetch('/api/personas/release-phantom-scopes', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ lists }),
+        });
+        const res = r.ok ? await r.json() : null;
+        const names = Object.keys(res?.changed || {});
+        if (names.length) {
+            ui.showToast(`Set ${names.length} persona(s) to None on scopes pointing at a 'default' account that doesn't exist`, 'info');
+            return true;
+        }
+    } catch { /* next page load tries again */ _phantomChecked = false; }
+    return false;
+}
+
+// Quote-safe: imported persona values land inside value="..." (hunt 19).
 function esc(str) {
-    const d = document.createElement('div');
-    d.textContent = str || '';
-    return d.innerHTML;
+    return escapeHtml(String(str || ''));
 }

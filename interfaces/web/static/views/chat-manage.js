@@ -15,6 +15,10 @@ import { getIsProc } from '../core/state.js';
 import { switchView } from '../core/router.js';
 import { vaultStatus } from '../shared/vault-api.js';
 import { snapScroll } from '../shared/dom-guard.js';
+import { responseError, errWords } from '../shared/fetch.js';
+import { saveBlob, saveJson } from '../shared/download.js';
+import { openCompressModal, resumeCompressPollIfRunning, watchCompress } from '../shared/compress-modal.js';
+import { openTrimModal, openRepairModal } from '../shared/chat-tools-modal.js';
 
 let container = null;
 let chats = [];
@@ -51,6 +55,7 @@ const chatTab = c => {
     if (c.private_chat) return 'private';
     const m = c.mode || c.settings?.mode;
     if (m === 'game') return 'game';
+    if (m === 'room' || m === 'seat') return 'room';   // Chat > Chat Room's; a seat's own chat sits under its room (core/rooms.py)
     // mode stamp = new plumbing (librarian stamps at claim since 2026-08-05);
     // the name regex stays for the pre-stamp generations.
     if (m === 'librarian' || LIB_RE.test(c.name)) return 'librarian';
@@ -58,7 +63,7 @@ const chatTab = c => {
 };
 const isStory = c => ((c.settings?.game_id) || '').startsWith('story:');
 const TAB_LABELS = { chat: '\u{1F4AC} Chats', private: '\u{1F5DD} Private',
-                     game: '\u{1F3B2} Game Room',
+                     game: '\u{1F3B2} Game Room', room: '\u{1FA91} Chat Rooms',
                      librarian: '\u{1F4DA} Librarian', archive: '\u{1F4E6} Archive' };
 
 function matchesSearch(c) {
@@ -93,15 +98,7 @@ function daysOld(iso) {
 }
 
 function downloadJSON(data, filename) {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    saveJson(filename, data);
 }
 
 function confirmList(verb, names) {
@@ -138,7 +135,7 @@ async function refresh() {
         for (const s of [...selected]) if (!names.has(s)) selected.delete(s);
     } catch (e) {
         console.error('[chat-manage] list failed:', e);
-        ui.showToast('Failed to load chat list', 'error');
+        ui.showToast(`Couldn't load chat list. ${errWords(e, 'Try again.')}`, 'error');
         chats = [];
     }
     render();
@@ -146,13 +143,26 @@ async function refresh() {
 
 function sortedChats() {
     const key = sortKey;
-    return visibleChats().sort((a, b) => {
+    const sorted = visibleChats().sort((a, b) => {
         let va = a[key], vb = b[key];
         if (key === 'display_name') { va = (va || '').toLowerCase(); vb = (vb || '').toLowerCase(); }
         if (va == null) va = 0;
         if (vb == null) vb = 0;
         return (va < vb ? -1 : va > vb ? 1 : 0) * sortDir;
     });
+    if (tab !== 'room') return sorted;
+    // a seat's own chat (core/rooms.py, 2026-10-12) sits under its room whatever the sort
+    const isSeat = c => (c.mode ?? c.settings?.mode) === 'seat';
+    const seatsOf = new Map();
+    for (const c of sorted) if (isSeat(c)) {
+        const r = c.settings?.room || '';
+        if (!seatsOf.has(r)) seatsOf.set(r, []);
+        seatsOf.get(r).push(c);
+    }
+    const out = [];
+    for (const c of sorted) if (!isSeat(c)) { out.push(c, ...(seatsOf.get(c.name) || [])); seatsOf.delete(c.name); }
+    for (const left of seatsOf.values()) out.push(...left);    // a seat whose room is gone (the boot sweep takes it)
+    return out;
 }
 
 function render() {
@@ -163,8 +173,8 @@ function render() {
     });
 
     // Per-tab totals (and match counts while a search is narrowing things)
-    const counts = { chat: 0, private: 0, game: 0, librarian: 0, archive: 0 };
-    const matched = { chat: 0, private: 0, game: 0, librarian: 0, archive: 0 };
+    const counts = { chat: 0, private: 0, game: 0, room: 0, librarian: 0, archive: 0 };
+    const matched = { chat: 0, private: 0, game: 0, room: 0, librarian: 0, archive: 0 };
     for (const c of chats) {
         const t = chatTab(c);
         counts[t]++;
@@ -204,7 +214,7 @@ function render() {
         const canVault = !vaultState.exists || vaultState.unlocked;
         return `<tr data-name="${esc(c.name)}" class="${checked ? 'cm-sel' : ''}">
             <td><input type="checkbox" class="cm-check" ${checked}></td>
-            <td class="cm-name"><span class="cm-open" title="Open this chat">${esc(c.display_name)}</span>${(c.mode ?? c.settings?.mode) === 'game' ? (isStory(c) ? ' <span class="cm-badge">\u{1F4D6} story</span>' : ' <span class="cm-badge">\u{1F3B2} game</span>') : ''}${c.private_chat ? ` <span class="cm-badge">\u{1F5DD} ${c.vaulted ? 'encrypted' : 'private'}</span>` : ''}${c.degraded ? ' <span class="cm-badge" title="Some messages could not be read — chat is read-only until repaired">⚠ degraded</span>' : ''}${c.is_active ? ' <span class="cm-badge">active</span>' : ''}${hits ? ` <span class="cm-hits">${hits} hit${hits === 1 ? '' : 's'}</span>` : ''}</td>
+            <td class="cm-name"${(c.mode ?? c.settings?.mode) === 'seat' ? ' style="padding-left:28px"' : ''}><span class="cm-open" title="Open this chat">${esc(c.display_name)}</span>${(c.mode ?? c.settings?.mode) === 'game' ? (isStory(c) ? ' <span class="cm-badge">\u{1F4D6} story</span>' : ' <span class="cm-badge">\u{1F3B2} game</span>') : ''}${(c.mode ?? c.settings?.mode) === 'room' ? ' <span class="cm-badge">\u{1FA91} room</span>' : ''}${(c.mode ?? c.settings?.mode) === 'seat' ? ' <span class="cm-badge" title="A seat\'s own chat: her tools, her memory, her rows">\u{1FA91} seat</span>' : ''}${c.private_chat ? ` <span class="cm-badge">\u{1F5DD} ${c.vaulted ? 'encrypted' : 'private'}</span>` : ''}${c.degraded ? ' <span class="cm-badge" title="Some messages could not be read — chat is read-only until repaired">⚠ degraded</span>' : ''}${c.is_active ? ' <span class="cm-badge">active</span>' : ''}${hits ? ` <span class="cm-hits">${hits} hit${hits === 1 ? '' : 's'}</span>` : ''}</td>
             <td class="cm-num">${c.message_count}</td>
             <td class="cm-num">${c.turn_count ?? '—'}</td>
             <td class="cm-num">${humanSize(c.size_bytes)}</td>
@@ -292,16 +302,8 @@ async function doBulkExport() {
             headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
             body: JSON.stringify({ names: pubNames })
         });
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const blob = await resp.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `sapphire_chats_${new Date().toISOString().slice(0, 10)}.zip`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        if (!resp.ok) throw await responseError(resp);
+        saveBlob(await resp.blob(), `sapphire_chats_${new Date().toISOString().slice(0, 10)}.zip`);
         const skipped = privCount
             ? ` — ${privCount} private skipped (export those per-row)` : '';
         ui.showToast(`Exported ${pubNames.length} chat(s) as zip${skipped}`,
@@ -316,6 +318,18 @@ async function doBulkExport() {
 // chat-activated event) — all of it targets persistent DOM, so it runs fine
 // from this view; then we navigate to the freshly painted transcript.
 async function openChat(name) {
+    const c = chats.find(x => x.name === name);
+    const mode = c?.mode ?? c?.settings?.mode;
+    if (mode === 'room') {        // a room opens in Chat Room, never the chat view (no pointer switch: its bots may be talking)
+        localStorage.setItem('sapphire-room-last', name);
+        switchView('rooms');
+        return;
+    }
+    if (mode === 'seat' && c?.settings?.room) {              // a seat's own chat opens as her room: a turn typed there would run her bare (2026-10-13)
+        localStorage.setItem('sapphire-room-last', c.settings.room);
+        switchView('rooms');
+        return;
+    }
     if (getIsProc()) {
         ui.showToast('Cannot switch chats while generating', 'error');
         return;
@@ -392,11 +406,11 @@ async function doRowAction(act, name) {
         }
         await refresh();
     } else if (act === 'trim') {
-        openTrimModal(name);
+        openTrimModal(name, chats.find(c => c.name === name), refresh);
     } else if (act === 'repair') {
-        openRepairModal(name);
+        openRepairModal(name, chats.find(c => c.name === name), refresh);
     } else if (act === 'compress') {
-        openCompressModal(name);
+        openCompressModal(name, chats.find(c => c.name === name));
     } else if (act === 'delete') {
         if (!confirmList('Delete', [name])) return;
         try {
@@ -412,315 +426,17 @@ async function doRowAction(act, name) {
     }
 }
 
-/* ── trim + compress modals (v1b) ────────────────────────────────────── */
-
-function openModal(html) {
-    const overlay = container.querySelector('#cm-modal');
-    overlay.querySelector('#cm-modal-box').innerHTML = html;
-    overlay.style.display = '';
-    return overlay;
-}
-
-function closeModal() {
-    const overlay = container.querySelector('#cm-modal');
-    overlay.style.display = 'none';
-    overlay.querySelector('#cm-modal-box').innerHTML = '';
-}
-
-// Vault hunt U4 (the P4 second gate, now shared): the vault can LOCK while
-// a dialog sits open (idle-lock, another tab). The server refuses anyway
-// (the chat is hidden = nonexistent), but "Chat not found" is a lying error
-// for a chat the user is looking at — re-check and say what happened.
-// Returns true when it's safe to proceed; closes the modal otherwise.
-async function ensureVaultOpenFor(chat, verb) {
-    if (!chat?.private_chat) return true;
-    try {
-        const v = await vaultStatus();   // null (unreachable) → server is the gate
-        if (v && v.exists && !v.unlocked) {
-            ui.showToast(`The vault locked while this dialog was open — unlock it to ${verb} this chat`, 'error');
-            closeModal();
-            return false;
-        }
-    } catch (e) { /* status unknown — let the server be the gate */ }
-    return true;
-}
-
-function openTrimModal(name) {
-    const chat = chats.find(c => c.name === name);
-    const overlay = openModal(`
-        <h3>✂️ Trim "${esc(chat?.display_name || name)}"</h3>
-        <p class="cm-hint">A turn = your message + everything until your next one.
-        Tool chains never split. The middle gets deleted.</p>
-        <div id="cm-trim-shape" class="cm-hint" style="font-weight:600"></div>
-        <div class="cm-form-row">
-            Keep first <input type="number" id="cm-trim-first" value="0" min="0" style="width:4.5em">
-            and last <input type="number" id="cm-trim-last" value="40" min="1" style="width:4.5em"> turns
-        </div>
-        <div id="cm-trim-preview" class="cm-hint"></div>
-        <div class="cm-modal-btns">
-            <button class="cm-btn" id="cm-trim-cancel">Cancel</button>
-            <button class="cm-btn cm-danger" id="cm-trim-go">Trim</button>
-        </div>`);
-    const vals = () => ({
-        keep_first_turns: parseInt(overlay.querySelector('#cm-trim-first').value, 10) || 0,
-        keep_last_turns: parseInt(overlay.querySelector('#cm-trim-last').value, 10) || 1,
-    });
-    const preview = async () => {
-        const out = overlay.querySelector('#cm-trim-preview');
-        if (!out) return null;   // modal closed while a debounced preview was pending
-        try {
-            const r = await api.trimChat(name, { ...vals(), preview: true });
-            overlay.querySelector('#cm-trim-shape').textContent =
-                `This chat: ${r.messages_total} messages · ${r.turns_total} turns`;
-            const asked = r.kept_first_turns + r.kept_last_turns;
-            out.textContent = r.no_op
-                ? `Keep ${r.kept_first_turns} + ${r.kept_last_turns} = ${asked} turns, `
-                  + `but this chat only has ${r.turns_total} — nothing would be deleted.`
-                : `Deletes ${r.deleted_messages} of ${r.messages_total} messages `
-                  + `(~${(r.deleted_tokens_est / 1000).toFixed(1)}k tokens). `
-                  + `${r.messages_after} messages remain.`;
-            return r;
-        } catch (e) {
-            out.textContent = `Preview failed: ${e.message}`;
-            return null;
-        }
-    };
-    // Live preview: numbers on open, fresh numbers as you type
-    let previewTimer = null;
-    const debouncedPreview = () => {
-        clearTimeout(previewTimer);
-        previewTimer = setTimeout(preview, 350);
-    };
-    overlay.querySelector('#cm-trim-first').addEventListener('input', debouncedPreview);
-    overlay.querySelector('#cm-trim-last').addEventListener('input', debouncedPreview);
-    preview();
-    overlay.querySelector('#cm-trim-cancel').addEventListener('click', closeModal);
-    overlay.querySelector('#cm-trim-go').addEventListener('click', async () => {
-        if (!await ensureVaultOpenFor(chat, 'trim')) return;   // U4 second gate
-        const p = await preview();          // fresh numbers, never stale
-        if (!p) return;
-        if (p.no_op) { ui.showToast('Nothing to trim', 'warning'); return; }
-        if (!confirm(`Delete ${p.deleted_messages} messages from "${name}"?`)) return;
-        try {
-            const r = await api.trimChat(name, { ...vals(), preview: false });
-            ui.showToast(`Trimmed ${name}: ${r.deleted_messages} messages removed`, 'success');
-            closeModal();
-            // Local dispatch too — the open-chat transcript must refresh even
-            // if the SSE echo of this event is missed (reconnect gap etc.)
-            eventBus.dispatch('chat_trimmed', { chat_name: name });
-            await refresh();
-        } catch (e) {
-            ui.showToast(`Trim failed: ${e.message}`, 'error');
-        }
-    });
-}
-
-function openRepairModal(name) {
-    const chat = chats.find(c => c.name === name);
-    const overlay = openModal(`
-        <h3>🔧 Repair "${esc(chat?.display_name || name)}"</h3>
-        <p class="cm-hint">Unreadable messages move to a quarantine (kept verbatim
-        — recoverable if a matching vault backup returns), the rest are kept and
-        re-numbered, and the chat can save again.</p>
-        <div id="cm-repair-preview" class="cm-hint">Diagnosing…</div>
-        <div class="cm-modal-btns">
-            <button class="cm-btn" id="cm-repair-cancel">Cancel</button>
-            <button class="cm-btn cm-danger" id="cm-repair-go" disabled>Repair</button>
-        </div>`);
-    let plan = null;
-    const goBtn = overlay.querySelector('#cm-repair-go');
-    const out = overlay.querySelector('#cm-repair-preview');
-    const preview = async () => {
-        try {
-            plan = await api.repairChat(name, { preview: true });
-            if (plan.vault_mismatch) {
-                out.innerHTML = `⚠ <b>Most of this chat can't be decrypted `
-                    + `(${plan.bad.length} of ${plan.total} rows).</b> That usually means `
-                    + `the vault changed — <b>restoring the matching vault backup recovers `
-                    + `everything</b>; repair would quarantine most of the chat. Only `
-                    + `proceed if you're sure there's no matching backup.`;
-            } else if (!plan.bad.length && !plan.gap_count) {
-                out.textContent = 'Nothing to repair — this chat reads clean now.';
-            } else {
-                const dec = plan.bad.filter(b => b.reason === 'decrypt').length;
-                const par = plan.bad.length - dec;
-                out.textContent = `${plan.total} rows: ${plan.ok} healthy · `
-                    + `${par} corrupt · ${dec} undecryptable`
-                    + (plan.gap_count ? ` · ${plan.gap_count} sequence gap(s)` : '')
-                    + `. Repair keeps ${plan.ok} messages and quarantines ${plan.bad.length}.`;
-            }
-            goBtn.disabled = false;
-        } catch (e) {
-            out.textContent = `Diagnosis failed: ${e.message}`;
-        }
-    };
-    preview();
-    overlay.querySelector('#cm-repair-cancel').addEventListener('click', closeModal);
-    goBtn.addEventListener('click', async () => {
-        if (!plan) return;
-        const force = !!plan.vault_mismatch;
-        if (force && !confirm(`Really quarantine ${plan.bad.length} of ${plan.total} `
-                + `messages in "${name}"? A matching vault backup would recover them all.`)) return;
-        if (!force && plan.bad.length
-                && !confirm(`Quarantine ${plan.bad.length} unreadable message(s) from "${name}"?`)) return;
-        try {
-            const r = await api.repairChat(name, { preview: false, force });
-            ui.showToast(r.no_op ? `${name}: nothing to repair`
-                : `Repaired ${name}: ${r.quarantined} quarantined, ${r.kept} kept`, 'success');
-            closeModal();
-            eventBus.dispatch('chat_repaired', { chat_name: name });
-            await refresh();
-        } catch (e) {
-            ui.showToast(`Repair failed: ${e.message}`, 'error');
-        }
-    });
-}
-
-let _llmCache = null;   // {providers, metadata} from /api/llm/providers
-
-async function openCompressModal(name) {
-    const chat = chats.find(c => c.name === name);
-    let chatLLM = { primary: '', model: '' };
-    try {
-        if (!_llmCache) {
-            _llmCache = await fetch('/api/llm/providers').then(r => r.ok ? r.json() : null);
-        }
-        const s = await api.getChatSettings(name);
-        chatLLM = { primary: s?.settings?.llm_primary || '', model: s?.settings?.llm_model || '' };
-    } catch (e) { /* pickers fall back to first enabled provider */ }
-    // Private chats only compress through local providers (backend enforces too)
-    const provs = (_llmCache?.providers || []).filter(p => p.enabled && (!chat?.private_chat || p.is_local));
-    if (!provs.length) {
-        ui.showToast(chat?.private_chat
-            ? 'This chat is private — enable a local provider to compress it'
-            : 'No enabled LLM providers — configure one in Settings first', 'error');
-        return;
-    }
-    const defaultProv = provs.some(p => p.key === chatLLM.primary) ? chatLLM.primary : provs[0].key;
-
-    const overlay = openModal(`
-        <h3>\u{1F5DC}️ Compress "${esc(chat?.display_name || name)}"</h3>
-        <p class="cm-hint">Older history becomes AI-written summaries; the recent
-        tail stays verbatim. Runs in the background — minutes on a local model.</p>
-        <div class="cm-hint" style="font-weight:600">This chat: ${chat?.message_count ?? '?'} messages · ${chat?.turn_count ?? '?'} turns</div>
-        <div class="cm-form-row">
-            <label><input type="radio" name="cm-cmode" value="whole" checked> One summary</label>
-            <label><input type="radio" name="cm-cmode" value="chunked"> Timeline chunks (one summary pair per ~6k tokens)</label>
-        </div>
-        <div class="cm-form-row">
-            Model: <select id="cm-c-prov">${provs.map(p =>
-                `<option value="${esc(p.key)}"${p.key === defaultProv ? ' selected' : ''}>${esc(p.display_name)}${p.is_local ? ' 🏠' : ' ☁️'}</option>`).join('')}
-            </select>
-            <select id="cm-c-model"></select>
-        </div>
-        <div class="cm-form-row">
-            Target size: <select id="cm-c-target">
-                <option value="2000">~2k tokens</option>
-                <option value="5000" selected>~5k tokens</option>
-                <option value="10000">~10k tokens</option>
-            </select>
-            · keep last <input type="number" id="cm-c-keep" value="10" min="1" style="width:4.5em"> turns verbatim
-        </div>
-        <div class="cm-form-row">
-            <label><input type="checkbox" id="cm-c-backup" checked> Back up full JSON to user/history/exports/ first (skipped for private chats)</label>
-        </div>
-        <div class="cm-modal-btns">
-            <button class="cm-btn" id="cm-c-cancel">Cancel</button>
-            <button class="cm-btn cm-danger" id="cm-c-go">Compress</button>
-        </div>`);
-
-    // Buttons bind BEFORE any data-dependent population — a populate failure
-    // must never leave the modal with dead buttons (learned 2026-07-10:
-    // model_options is a DICT {id: label}; the old list-shaped .map() threw
-    // in fillModels and killed the cancel/go bindings queued after it).
-    const modelSel = overlay.querySelector('#cm-c-model');
-    overlay.querySelector('#cm-c-cancel').addEventListener('click', closeModal);
-    overlay.querySelector('#cm-c-go').addEventListener('click', async () => {
-        const opts = {
-            mode: overlay.querySelector('input[name="cm-cmode"]:checked').value,
-            provider: overlay.querySelector('#cm-c-prov').value,
-            model: modelSel.value,
-            target_tokens: parseInt(overlay.querySelector('#cm-c-target').value, 10),
-            keep_last_turns: parseInt(overlay.querySelector('#cm-c-keep').value, 10) || 10,
-            backup: overlay.querySelector('#cm-c-backup').checked,
-        };
-        // Second gate (P4) — shared helper, see ensureVaultOpenFor.
-        if (!await ensureVaultOpenFor(chat, 'compress')) return;
-        try {
-            await api.compressChat(name, opts);
-            ui.showToast(`Compress started on ${name} — running in background`, 'success');
-            closeModal();
-            startCompressPoll();
-        } catch (e) {
-            ui.showToast(`Compress failed to start: ${e.message}`, 'error');
-        }
-    });
-
-    const fillModels = (provKey) => {
-        // model_options is a dict {model_id: label} for core providers,
-        // null for custom ones (same consumer shape as chat.js sidebar)
-        const opts = Object.entries(_llmCache?.metadata?.[provKey]?.model_options || {});
-        const prov = provs.find(p => p.key === provKey);
-        const def = prov?.model ? ` (${prov.model.split('/').pop()})` : '';
-        modelSel.innerHTML = `<option value="">Provider default${def}</option>`
-            + opts.map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join('');
-        if (provKey === chatLLM.primary && chatLLM.model
-            && opts.some(([id]) => id === chatLLM.model)) modelSel.value = chatLLM.model;
-    };
-    fillModels(defaultProv);
-    overlay.querySelector('#cm-c-prov').addEventListener('change', e => fillModels(e.target.value));
-}
-
-let _compressPoll = null;
-
-function startCompressPoll() {
-    if (_compressPoll) return;
-    _compressPoll = setInterval(async () => {
-        let s;
-        try { s = await api.compressStatus(); } catch (e) { return; }
-        const summary = container?.querySelector('#cm-summary');
-        if (s.running) {
-            if (summary) summary.textContent =
-                `\u{1F5DC}️ compressing ${s.chat}${s.progress ? ` — ${s.progress}` : ''}…`;
-            return;
-        }
-        clearInterval(_compressPoll);
-        _compressPoll = null;
-        if (!s.done) {
-            // Not running AND not done while we were watching a live job:
-            // the job state reset — almost always a server restart mid-job.
-            // Write-last means the chat is untouched; say so instead of
-            // silently never delivering the toast the user is waiting on.
-            ui.showToast('Compress job vanished — the server likely restarted mid-job. '
-                + 'The chat is untouched; re-run the compress.', 'error', 10000);
-            return;
-        }
-        if (s.ok) {
-            const r = s.result || {};
-            ui.showToast(`Compressed ${r.chat}: ${r.messages_before} → ${r.messages_after} messages `
-                + `(${r.summary_pairs} summary pair${r.summary_pairs === 1 ? '' : 's'})`, 'success', 8000);
-            // Local dispatch — refresh the open-chat transcript without
-            // depending on the SSE echo arriving
-            eventBus.dispatch('chat_compressed', { chat_name: s.chat });
-        } else {
-            ui.showToast(`Compress failed: ${s.error}`, 'error', 10000);
-        }
-        refresh();
-    }, 2500);
-}
-
-async function resumeCompressPollIfRunning() {
-    try {
-        const s = await api.compressStatus();
-        if (s.running) startCompressPoll();
-    } catch (e) { /* status is best-effort */ }
-}
-
 /* ── view module ─────────────────────────────────────────────────────── */
 
 export default {
     init(el) {
         container = el;
+        watchCompress(s => {
+            if (!s.running) { refresh(); return; }
+            const summary = container.querySelector('#cm-summary');
+            if (summary) summary.textContent =
+                `\u{1F5DC}️ compressing ${s.chat}${s.progress ? ` — ${s.progress}` : ''}…`;
+        });
         el.innerHTML = `
         <style>
             /* .view is a flex column with min-height:0 — the wrap must claim
@@ -763,28 +479,13 @@ export default {
                       opacity: 0.55; padding: 2px 4px; }
             .cm-act:hover { opacity: 1; }
             .cm-actions { white-space: nowrap; text-align: right; }
-            .cm-btn { padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border-color, #444);
-                      background: transparent; color: var(--text-primary, #ddd); cursor: pointer; }
-            .cm-btn:hover { border-color: var(--accent, #4a9eff); }
-            .cm-btn.cm-danger:hover { border-color: #e5534b; color: #e5534b; }
-            #cm-modal { position: fixed; inset: 0; background: rgba(0,0,0,0.55);
-                        display: flex; align-items: center; justify-content: center; z-index: 1000; }
-            #cm-modal-box { background: var(--bg-primary, #1c1c22); border: 1px solid var(--border-color, #444);
-                            border-radius: 10px; padding: 18px 22px; max-width: 520px; width: 92%;
-                            max-height: 85vh; overflow-y: auto; }
-            #cm-modal-box h3 { margin: 0 0 8px; }
-            .cm-hint { color: var(--text-muted); font-size: var(--font-sm); margin: 6px 0; min-height: 1em; }
-            .cm-form-row { margin: 10px 0; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-            .cm-form-row input[type="number"], .cm-form-row select {
-                background: var(--bg-secondary, #26262e); color: var(--text-primary, #ddd);
-                border: 1px solid var(--border-color, #444); border-radius: 5px; padding: 3px 6px; }
-            .cm-modal-btns { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
         </style>
         <div id="cm-wrap">
             <div id="cm-tabs">
                 <button class="cm-tab" data-tab="chat"></button>
                 <button class="cm-tab" data-tab="private"></button>
                 <button class="cm-tab" data-tab="game"></button>
+                <button class="cm-tab" data-tab="room"></button>
                 <button class="cm-tab" data-tab="librarian"></button>
                 <button class="cm-tab" data-tab="archive"></button>
             </div>
@@ -824,22 +525,12 @@ export default {
                 </tr></thead>
                 <tbody id="cm-body"></tbody>
             </table>
-        </div>
-        <div id="cm-modal" style="display:none"><div id="cm-modal-box"></div></div>`;
-
-        // Backdrop click closes the modal (box clicks don't bubble past it)
-        el.querySelector('#cm-modal').addEventListener('click', e => {
-            if (e.target.id === 'cm-modal') closeModal();
-        });
+        </div>`;
 
         // Vault hunt U2: lock/unlock changes WHICH CHATS EXIST — without
         // ears here, private names lingered on this table indefinitely
         // after an idle-lock (the walk-up exposure the vault exists to
         // prevent). Same PROMPT_CHANGED/action ride main.js uses.
-        // Provider add/delete/edit → forget the compress modal's roster (scout U6)
-        eventBus.on(eventBus.Events.SETTINGS_CHANGED, (data) => {
-            if (['LLM_PROVIDERS', 'LLM_CUSTOM_PROVIDERS'].includes(data?.key)) _llmCache = null;
-        });
         eventBus.on(eventBus.Events.PROMPT_CHANGED, (data) => {
             if (data?.action === 'vault_changed' && visible) refresh();
         });

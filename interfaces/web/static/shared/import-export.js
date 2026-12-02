@@ -1,7 +1,8 @@
 // shared/import-export.js — Universal import/export dialogs for Sapphire
 // Used by personas, prompts, toolsets, spices, etc.
 import * as ui from '../ui.js';
-import { setupModalClose } from './modal.js';
+import { setupModalClose, escapeHtml } from './modal.js';
+import { saveJson } from './download.js';
 
 /**
  * Show export dialog with copy-to-clipboard and download options.
@@ -17,12 +18,12 @@ import { setupModalClose } from './modal.js';
 export function showExportDialog(opts) {
     const modal = _createOverlay();
     const checksHtml = (opts.checkboxes || []).map(c =>
-        `<label class="io-option"><input type="checkbox" id="io-x-${c.id}" ${c.checked ? 'checked' : ''}> ${c.label}</label>`
+        `<label class="io-option"><input type="checkbox" id="io-x-${c.id}" ${c.checked ? 'checked' : ''}> ${escapeHtml(String(c.label || ''))}</label>`
     ).join('');
 
     modal.querySelector('.io-modal').innerHTML = `
         <div class="io-header">
-            <h3>Export ${opts.type}: ${opts.name}</h3>
+            <h3>Export ${escapeHtml(String(opts.type || ''))}: ${escapeHtml(String(opts.name || ''))}</h3>
             <button class="btn-icon io-close">\u2715</button>
         </div>
         <div class="io-body">
@@ -162,11 +163,7 @@ export function showImportDialog(opts) {
 
 /** Download JSON data as a file. */
 export function downloadJson(filename, data) {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url; a.download = filename; a.click();
-    URL.revokeObjectURL(url);
+    saveJson(filename, data);
 }
 
 // ── Internal ──

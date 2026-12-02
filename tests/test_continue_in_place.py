@@ -32,7 +32,8 @@ PREFILL = "Half a sent"
 # ─── engine harness (shape of tests/test_llm_done_split._run) ───────────────
 
 def _run(provider_events=(), *, continue_from="T1", prefill=PREFILL, raise_exc=None,
-         cancel_on=None, cancel_at_start=False, hook_stub=None, provider_side_effect=None):
+         cancel_on=None, cancel_at_start=False, hook_stub=None, provider_side_effect=None,
+         continues=True, resumes=True):
     mock_main = MagicMock()
     mock_main.system = None
     fm = mock_main.function_manager
@@ -54,6 +55,7 @@ def _run(provider_events=(), *, continue_from="T1", prefill=PREFILL, raise_exc=N
     provider = MagicMock()
     provider.provider_name = "test"
     provider.model = "test-model"
+    provider.continues_reply.return_value = resumes   # the server's own answer to the probe
     if raise_exc is not None:
         provider.chat_completion_stream.side_effect = raise_exc
     elif provider_side_effect is not None:
@@ -70,6 +72,9 @@ def _run(provider_events=(), *, continue_from="T1", prefill=PREFILL, raise_exc=N
         patch.object(config, 'TTS_STREAMING_ENABLED', False, create=True),
         patch('core.voice_privacy.tts_gate_reason', return_value=""),
         patch('core.chat.chat_streaming.publish', lambda *a, **k: None),
+        # the fake 'test' provider resumes replies unless a test says otherwise
+        patch('core.chat.llm_providers.resolve.continues_in_place', return_value=continues),
+        patch('core.chat.llm_providers.resolve.display_name', return_value="Test"),
     ]
     if hook_stub is not None:
         patches.append(patch('core.chat.chat_streaming.hook_runner', hook_stub))
@@ -185,6 +190,32 @@ class TestEngine:
         assert notices and "unchanged" in notices[0]["message"]
         assert _final(out)["text"] == PREFILL
 
+    def test_refused_up_front_when_the_provider_cant_continue(self):
+        """A provider that answers fresh (hosted OpenAI-style) is never sent the
+        continuation: words, history untouched (resolve.continues_in_place)."""
+        _, out, main, provider = _run([{"type": "done", "response": None}], continues=False)
+        provider.chat_completion_stream.assert_not_called()
+        main.session_manager.continue_assistant.assert_not_called()
+        notices = [e for e in out if isinstance(e, dict) and e.get("type") == "notice"]
+        assert notices and "can't continue a reply in place" in notices[0]["message"]
+        assert _final(out)["error"] is True
+
+    def test_refused_when_the_server_answers_the_probe_fresh(self):
+        """A local server that opens a new turn instead of resuming (vLLM
+        without its flags, an engine that ignores them) is refused with
+        words: its fresh reply would be spliced onto the row."""
+        _, out, main, provider = _run([{"type": "done", "response": None}], resumes=False)
+        provider.chat_completion_stream.assert_not_called()
+        main.session_manager.continue_assistant.assert_not_called()
+        notices = [e for e in out if isinstance(e, dict) and e.get("type") == "notice"]
+        assert notices and "starts a new reply" in notices[0]["message"]
+        assert _final(out)["error"] is True
+
+    def test_no_evidence_from_the_probe_still_attempts(self):
+        _, out, _, provider = _run([{"type": "content", "text": " more"},
+                                    {"type": "done", "response": None}], resumes=None)
+        provider.chat_completion_stream.assert_called_once()
+
     def test_refused_when_the_turn_is_not_the_last_prose_row(self):
         _, out, main, provider = _run([{"type": "done", "response": None}], prefill=None)
         provider.chat_completion_stream.assert_not_called()
@@ -208,7 +239,9 @@ class TestEngine:
             fm = mock_main.function_manager
             fm.snapshot_scopes.return_value = {}
             fm.snapshot_executors.return_value = {}
-            fm.enabled_tools = []
+            # the turn is OFFERED tool "t": with no tools offered, tool-shaped
+            # text is just text (hunt 2026-11-12)
+            fm.enabled_tools = [{"type": "function", "function": {"name": "t", "parameters": {}}}]
             fm.last_dangling_toolset = None
             sm = mock_main.session_manager
             sm.get_chat_settings.return_value = {}
@@ -229,12 +262,13 @@ class TestEngine:
             te = mock_main.tool_engine
             te.extract_function_call_from_text.side_effect = [
                 {"function_call": {"name": "t", "arguments": {}}}, None, None, None]
-            te.execute_text_based_tool_call.return_value = (None, [])
+            te.execute_text_based_tool_call.return_value = (None, [], "", True)
             sc = StreamingChat(mock_main)
             with patch.object(config, 'TTS_ENABLED', False, create=True), \
                  patch.object(config, 'TTS_STREAMING_ENABLED', False, create=True), \
                  patch('core.voice_privacy.tts_gate_reason', return_value=""), \
-                 patch('core.chat.chat_streaming.publish', lambda *a, **k: None):
+                 patch('core.chat.chat_streaming.publish', lambda *a, **k: None), \
+                 patch('core.chat.llm_providers.resolve.continues_in_place', return_value=True):
                 out = list(sc.chat_stream("", continue_from="T1"))
         sm.continue_assistant.assert_not_called()
         # tool row content = this stream's prose only (the prefill row stands)
@@ -301,6 +335,24 @@ class TestHistory:
         ts = mgr2.get_messages()[-1]["timestamp"]
         assert mgr2.continue_target(ts) is None     # last row carries tool_calls
 
+    def test_a_failed_turns_row_is_never_continued(self, mgr_factory):
+        """Its words aren't hers: continued, they became her reply and lost the
+        marker, so the model read the error forever after (scouts 2026-10-24)."""
+        mgr = mgr_factory()
+        mgr.add_user_message("hi")
+        mgr.add_assistant_final("Can't reach LM Studio.", metadata={"error": {"detail": "x", "go": None}})
+        assert mgr.continue_target(mgr.get_messages()[-1]["timestamp"]) is None
+
+    def test_editing_a_failed_turns_row_makes_it_a_reply(self, mgr_factory):
+        mgr = mgr_factory()
+        mgr.add_user_message("hi")
+        mgr.add_assistant_final("Can't reach LM Studio.", metadata={"error": {"detail": "x", "go": None}})
+        ts = mgr.get_messages()[-1]["timestamp"]
+        assert mgr.edit_message_by_timestamp("assistant", ts, "Hello!")
+        row = mgr.get_messages()[-1]
+        assert row["content"] == "Hello!" and "error" not in (row.get("metadata") or {})
+        assert mgr.get_messages_for_llm()[-1]["content"] == "Hello!"
+
     def test_unknown_timestamp_refuses(self, mgr_factory):
         mgr = mgr_factory()
         _tool_turn(mgr)
@@ -343,7 +395,7 @@ class TestWiring:
     def test_route_passes_continue_from_to_the_engine(self):
         src = _src("core/routes/chat.py")
         assert "data.get('continue_from')" in src
-        assert "continue_from=continue_from" in src
+        assert "continue_from=cont_in" in src        # the inbox body's captured copy (wave I-2)
 
     def test_client_no_longer_pops_the_row_or_resends_the_user_text(self):
         chat_js = _src("interfaces/web/static/chat.js")
@@ -359,6 +411,17 @@ class TestWiring:
         ui_js = _src("interfaces/web/static/ui.js")
         stream_js = _src("interfaces/web/static/ui-streaming.js")
         assert "export const continueStreaming" in ui_js
-        assert "act === 'continue' && !(role === 'assistant' && idx === total - 1)" in ui_js
+        assert "act === 'continue' && (failed || !(role === 'assistant' && idx === total - 1))" in ui_js
         assert "state.paraBuf = adopt.seed" in stream_js
         assert "if (!adopt) container.appendChild(messageElement)" in stream_js
+
+
+def test_a_server_on_the_lan_continues_without_the_privacy_tick():
+    """Hunt 20: Continue rode the 'private server' box, refusing every
+    hand-added llama.cpp / vLLM / Kobold on another machine."""
+    from core.chat.llm_providers.resolve import continues_in_place
+    for url in ('http://192.168.1.5:8080/v1', 'http://localhost:1234/v1', 'http://gpu-box:5000/v1',
+                'http://100.101.3.4:8000/v1', 'http://tower.local:11434/v1'):
+        assert continues_in_place('x', {'template': 'openai', 'base_url': url}), url
+    assert not continues_in_place('x', {'template': 'openai', 'base_url': 'https://api.fireworks.ai/inference/v1'})
+    assert continues_in_place('x', {'template': 'openai', 'base_url': 'https://my.host.example/v1', 'is_local': True})

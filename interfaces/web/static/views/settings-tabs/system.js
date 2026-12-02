@@ -2,25 +2,25 @@
 import { resetAllSettings, resetPrompts, mergeUpdates, resetChatDefaults } from '../../shared/settings-api.js';
 import * as ui from '../../ui.js';
 import { updateScene } from '../../features/scene.js';
+import { wordsOf, responseError } from '../../shared/fetch.js';
 
 // \u2500\u2500\u2500 API Tokens helpers (kept local; small surface, no need to break out) \u2500\u2500\u2500
 
 async function listApiTokens() {
     const res = await fetch('/api/system/api-tokens', { credentials: 'same-origin' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw await responseError(res);
     return (await res.json()).tokens || [];
 }
 
-async function createApiToken(name) {
+async function createApiToken(name, persona) {
     const res = await fetch('/api/system/api-tokens', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name })
+        body: JSON.stringify({ name, persona: persona || null })
     });
     if (!res.ok) {
-        const err = await res.json().catch(() => ({ detail: `HTTP ${res.status}` }));
-        throw new Error(err.detail || `HTTP ${res.status}`);
+        throw await responseError(res);
     }
     return await res.json();
 }
@@ -30,7 +30,7 @@ async function revokeApiToken(id) {
         method: 'DELETE',
         credentials: 'same-origin'
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw await responseError(res);
 }
 
 function _escapeHtml(s) {
@@ -57,7 +57,7 @@ async function _renderTokenList(listEl) {
                 <div style="flex:1;min-width:0">
                     <div style="font-weight:600;font-size:var(--font-sm)">${_escapeHtml(t.name)}</div>
                     <div class="text-muted" style="font-size:var(--font-xs);font-family:var(--mono,monospace)">
-                        sk_\u2026${_escapeHtml(t.last4)} \u00B7 created ${_fmtDate(t.created_at)} \u00B7 last used ${_fmtDate(t.last_used_at)}
+                        sk_\u2026${_escapeHtml(t.last4)} \u00B7 created ${_fmtDate(t.created_at)} \u00B7 last used ${_fmtDate(t.last_used_at)}${t.persona ? ` \u00B7 MCP only, speaks as ${_escapeHtml(t.persona)}` : ' \u00B7 master key'}
                     </div>
                 </div>
                 <button class="btn-sm danger" data-revoke-id="${_escapeHtml(t.id)}">Revoke</button>
@@ -84,7 +84,7 @@ export default {
             <div class="system-tools" style="margin:20px 0;padding:16px;border:1px solid var(--border);border-radius:var(--radius)">
                 <h4 style="margin:0 0 10px;font-size:var(--font-sm)">Tools</h4>
                 <button class="btn-primary" id="sys-setup-wizard">Run Setup Wizard</button>
-                <p class="text-muted" style="font-size:var(--font-xs);margin:4px 0 0">Configure LLM, audio, voice, and identity settings step by step.</p>
+                <p class="text-muted" style="font-size:var(--font-xs);margin:4px 0 0">Easy: one page of what fits this computer. Advanced: her brain, voice, ears, audio, plugins and look, step by step.</p>
             </div>
 
             <div class="integrity-check" style="margin:20px 0;padding:16px;border:1px solid var(--border);border-radius:var(--radius)">
@@ -104,8 +104,7 @@ export default {
                 <h4 style="margin:0 0 8px;font-size:var(--font-sm)">Login Password</h4>
                 <p class="text-muted" style="font-size:var(--font-xs);margin:0 0 12px">
                     The password for this web UI. This tab stays logged in after changing it;
-                    every other device is logged out. Scripts sending the old hash as
-                    <code>X-API-Key</code> need the new one — API Keys below are unaffected.
+                    every other device is logged out. API Keys below are unaffected.
                     Forgot it? The install guide covers the reset.
                 </p>
                 <form id="pw-form" autocomplete="off" style="display:flex;flex-direction:column;gap:8px;max-width:360px">
@@ -125,12 +124,20 @@ export default {
                     Named bearer tokens for external integrations (mods, scripts, automation).
                     Tokens are shown ONCE at creation \u2014 save it then.
                     Independent of your login password. Revocable per-token.
+                    A key with no persona is a <b>master key</b>: it opens everything your login does,
+                    settings and plugin installs included. Keep those for your own scripts.
+                    Give a key a persona and it opens the MCP door only: an MCP client that uses it
+                    speaks in that persona's voice and keeps that persona's memory.
                 </p>
 
                 <div style="display:flex;gap:8px;margin-bottom:12px">
                     <input id="apitok-new-name" type="text" placeholder="Token name (e.g. valheim-mod)"
                            maxlength="64"
                            style="flex:1;padding:6px 10px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text);font-size:var(--font-sm)" />
+                    <select id="apitok-new-persona" title="The persona this key speaks as at the MCP door"
+                            style="padding:6px 10px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text);font-size:var(--font-sm)">
+                        <option value="">No persona</option>
+                    </select>
                     <button class="btn-primary" id="apitok-add">+ Add</button>
                 </div>
 
@@ -172,11 +179,7 @@ export default {
 
     attachListeners(ctx, el) {
         el.querySelector('#sys-setup-wizard')?.addEventListener('click', () => {
-            if (window.sapphireSetupWizard) {
-                window.sapphireSetupWizard.open(true);
-            } else {
-                ui.showToast('Setup wizard plugin not loaded', 'error');
-            }
+            import('../../core/router.js').then(r => r.switchView('setup'));
         });
 
         // ─── Install Integrity ──────────────────────────────────────────
@@ -264,7 +267,7 @@ export default {
                     body: JSON.stringify({ current: cur.value, new: nw.value })
                 });
                 const body = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(body.detail || `HTTP ${res.status}`);
+                if (!res.ok) throw new Error(wordsOf(body, res.status));
                 pwForm.reset();
                 ui.showToast('Password changed — other devices are logged out', 'success');
             } catch (e) {
@@ -278,12 +281,26 @@ export default {
         // ─── API Keys section ───────────────────────────────────────────
         const listEl = el.querySelector('#apitok-list');
         const nameInput = el.querySelector('#apitok-new-name');
+        const personaSelect = el.querySelector('#apitok-new-persona');
         const addBtn = el.querySelector('#apitok-add');
         const revealBox = el.querySelector('#apitok-reveal');
         const revealValue = el.querySelector('#apitok-reveal-value');
 
         // Initial load
         if (listEl) _renderTokenList(listEl);
+        if (personaSelect) {
+            fetch('/api/personas', { credentials: 'same-origin' })
+                .then(r => r.ok ? r.json() : { personas: [] })
+                .then(d => {
+                    for (const p of d.personas || []) {
+                        const o = document.createElement('option');
+                        o.value = p.name;
+                        o.textContent = `Speaks as ${p.name}`;
+                        personaSelect.appendChild(o);
+                    }
+                })
+                .catch(() => {});
+        }
 
         // Create
         addBtn?.addEventListener('click', async () => {
@@ -293,11 +310,12 @@ export default {
                 return;
             }
             try {
-                const created = await createApiToken(name);
+                const created = await createApiToken(name, personaSelect?.value || '');
                 // Reveal the full token ONCE
                 revealValue.textContent = created.token;
                 revealBox.style.display = 'block';
                 nameInput.value = '';
+                if (personaSelect) personaSelect.value = '';
                 await _renderTokenList(listEl);
                 ui.showToast('Token created — copy and save it now', 'success');
             } catch (e) {
@@ -337,7 +355,7 @@ export default {
                 await _renderTokenList(listEl);
                 ui.showToast(`Revoked ${name}`, 'success');
             } catch (e) {
-                ui.showToast(`Revoke failed: ${e.message}`, 'error');
+                ui.showToast(`Couldn't revoke the token. ${e.message}`, 'error');
             }
         });
 
@@ -349,7 +367,7 @@ export default {
                 await resetAllSettings();
                 ui.showToast('All settings reset. Restart to apply.', 'success');
                 ctx.refreshTab();
-            } catch { ui.showToast('Failed', 'error'); }
+            } catch (e) { ui.showToast(`Couldn't reset settings. ${e.message}`, 'error'); }
         });
 
         el.querySelector('#dz-reset-prompts')?.addEventListener('click', async () => {
@@ -360,7 +378,7 @@ export default {
                 await resetPrompts();
                 ui.showToast('Prompts reset', 'success');
                 updateScene();
-            } catch { ui.showToast('Failed', 'error'); }
+            } catch (e) { ui.showToast(`Couldn't reset prompts. ${e.message}`, 'error'); }
         });
 
         el.querySelector('#dz-merge-updates')?.addEventListener('click', async () => {
@@ -382,7 +400,7 @@ export default {
                 }
                 updateScene();
                 window.dispatchEvent(new CustomEvent('prompts-changed'));
-            } catch { ui.showToast('Import failed', 'error'); }
+            } catch (e) { ui.showToast(`Couldn't import the new prompts and personas. ${e.message}`, 'error'); }
         });
 
         el.querySelector('#dz-reset-chat')?.addEventListener('click', async () => {
@@ -392,7 +410,7 @@ export default {
             try {
                 await resetChatDefaults();
                 ui.showToast('Chat defaults reset', 'success');
-            } catch { ui.showToast('Failed', 'error'); }
+            } catch (e) { ui.showToast(`Couldn't reset chat defaults. ${e.message}`, 'error'); }
         });
     }
 };

@@ -10,6 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, Request, Depends, HTTPException
 
 import config
+from core.http_words import server_error
 from core.auth import require_login
 from core.api_fastapi import get_system, _apply_chat_settings
 from core.event_bus import publish, Events
@@ -18,8 +19,9 @@ from core import prompts
 # The LLM provider maps are read-modify-written whole by every provider
 # route (PUT field, add, delete, reorder). Two overlapping PUTs — the UI
 # fires one per field change — deep-copied the same map and the second
-# write silently reverted the first (scouts S15/F10, 2026-09-20).
-_PROVIDER_MAP_LOCK = threading.Lock()
+# write silently reverted the first (scouts S15/F10, 2026-09-20). The lock
+# lives with the registry: core writers (core/launcher_llm.py) share it.
+from core.chat.llm_providers import PROVIDER_MAP_LOCK as _PROVIDER_MAP_LOCK
 from core.fs_utils import replace_with_retry
 
 logger = logging.getLogger(__name__)
@@ -125,7 +127,34 @@ async def get_all_settings(request: Request, _=Depends(require_login)):
             "unrestricted": settings.is_unrestricted(),
         }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise server_error("load settings", e)
+
+
+def _writable():
+    """Every settings write refuses while user/settings.json is unreadable
+    (hunt 21, Krem 4a): it used to "save" in memory and lose it at restart.
+    Reset (the fix) stays open."""
+    from core.settings_manager import settings
+    if getattr(settings, 'corrupt_error', None):
+        raise HTTPException(status_code=409, detail=settings.corrupt_error)
+
+
+def _key_saved(ok):
+    """A key that did not reach the disk says so. The setters keep it in
+    memory and return False (an unreadable credentials file refuses every
+    save); three routes dropped that and answered "saved" - the key worked
+    all session and was gone at the next boot (scout hunt 2026-11-13)."""
+    if not ok:
+        from core.credentials_manager import credentials
+        raise HTTPException(status_code=409, detail=getattr(credentials, 'corrupt_error', None)
+                            or "The key could not be saved to disk (see the log).")
+
+
+def _keys_writable():
+    """Refuse BEFORE a key is put in memory while the credentials file is unreadable."""
+    from core.credentials_manager import credentials
+    if getattr(credentials, 'corrupt_error', None):
+        raise HTTPException(status_code=409, detail=credentials.corrupt_error)
 
 
 @router.post("/api/settings/reload")
@@ -170,6 +199,7 @@ async def get_tiers(request: Request, _=Depends(require_login)):
 @router.put("/api/settings/batch")
 async def update_settings_batch(request: Request, _=Depends(require_login)):
     """Update multiple settings at once."""
+    _writable()
     from core.settings_manager import settings
     data = await request.json()
     if not data or 'settings' not in data:
@@ -191,23 +221,41 @@ async def update_settings_batch(request: Request, _=Depends(require_login)):
     # `confirm_embedding_swap: true` when the swap would invalidate vectors.
     # Scout finding #3 — 2026-04-20.
     # One gate for both doors — the single-key PUT below shares it (M-C9).
+    # A wake word model listens at its own threshold (its sidecar in the library, core/wakeword/
+    # library.py): a switch from the dropdown takes it along, as the Wakeword Maker's Install does.
+    # A threshold the person set in the same save wins. 2026-10-19.
+    if 'WAKEWORD_MODEL' in settings_dict and 'WAKEWORD_THRESHOLD' not in settings_dict \
+            and str(settings_dict['WAKEWORD_MODEL'] or '') != str(getattr(config, 'WAKEWORD_MODEL', '') or ''):   # a change of model, not a re-save
+        try:
+            from core.wakeword import library
+            own = library.threshold_of(str(settings_dict['WAKEWORD_MODEL'] or ''), 'onnx')
+        except Exception as e:
+            logger.warning(f"the wake word's own threshold could not be read: {e}")
+            own = None
+        if own is not None:
+            settings_dict['WAKEWORD_THRESHOLD'] = own
     if 'EMBEDDING_PROVIDER' in settings_dict:
         await _guard_embedding_swap(settings, settings_dict['EMBEDDING_PROVIDER'],
                                     bool(data.get('confirm_embedding_swap')))
     results = []
-    # Defer provider switches until after all settings are applied
-    # (e.g. API key must be in config before provider init reads it)
-    deferred_actions = []
-    deferred_keys = set()
     persisted_keys = {}  # Collect keys for single disk write
-    # Provider-switch keys that must only persist AFTER their deferred switch
-    # succeeds. Previously all keys persisted eagerly and the switch ran
-    # afterward — if the switch raised (e.g. re-embed running blocked the
-    # swap), settings.json had the new provider but `_embedder` singleton was
-    # still old. Next process restart would boot with the wrong provider
-    # silently. These get added to persisted_keys in the deferred-action loop
-    # only on successful switch. Scout race #4 — 2026-04-21.
-    _PROVIDER_SWITCH_KEYS = {'STT_PROVIDER', 'TTS_PROVIDER', 'EMBEDDING_PROVIDER'}
+    # Provider switches are JOBS (core/provider_switch.py, 2026-10-22): the request
+    # returns at once, each switch runs in a thread under a notification row, the
+    # provider key lands in config only when the switch succeeded, and
+    # settings_changed fires on finish. STT_ENABLED / TTS_ENABLED are the legacy
+    # toggles: the same job, by provider key (and skipped when the provider key is
+    # in the same save). Both wake word keys in one save: the toggle's cold start
+    # reads WAKEWORD_MODEL from config, so the model lands as a plain key here and
+    # the toggle job does the rest.
+    from core import provider_switch
+    # A key already switching to something else refuses the whole save, before a
+    # plain key is written (hunt 2026-11-15: the name saved, then "Save failed").
+    try:
+        provider_switch.check([it for it in (provider_switch.item_for(k, v) for k, v in settings_dict.items()) if it])
+    except provider_switch.SwitchInProgress as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    switch_items, switch_key_of = [], {}
+    plain_wakeword_model = 'WAKE_WORD_ENABLED' in settings_dict and 'WAKEWORD_MODEL' in settings_dict
     for key, value in settings_dict.items():
         try:
             # Route service API keys to credentials, not settings.json (one
@@ -216,46 +264,20 @@ async def update_settings_batch(request: Request, _=Depends(require_login)):
                 results.append({"key": key, "status": "success", "tier": "hot"})
                 continue
             tier = settings.validate_tier(key)
-            # Skip reload callback for provider-switch keys — the deferred
-            # action below runs the switch explicitly. Without skip, callback
-            # + explicit switch double-fire (see voice-prep review #J).
-            settings.set(
-                key, value,
-                persist=False,
-                _skip_callbacks=(key in _PROVIDER_SWITCH_KEYS),
-            )
-            # Provider-switch keys defer their persist until post-switch success.
-            if persist and key not in _PROVIDER_SWITCH_KEYS:
+            if (key == 'STT_ENABLED' and 'STT_PROVIDER' in settings_dict) or \
+                    (key == 'TTS_ENABLED' and 'TTS_PROVIDER' in settings_dict):
+                results.append({"key": key, "status": "skipped", "tier": tier})
+                continue
+            item = None if (key == 'WAKEWORD_MODEL' and plain_wakeword_model) else provider_switch.item_for(key, value)
+            if item:
+                switch_items.append(item)
+                switch_key_of[key] = item[0]
+                results.append({"key": key, "status": "started", "tier": tier})
+                continue
+            settings.set(key, value, persist=False)
+            if persist:
                 persisted_keys[key] = value
             results.append({"key": key, "status": "success", "tier": tier})
-            if key == 'WAKE_WORD_ENABLED':
-                deferred_actions.append(('toggle_wakeword', value, key, tier))
-                deferred_keys.add(key)
-            if key == 'WAKEWORD_MODEL':
-                # Skip if WAKE_WORD_ENABLED is in the same batch — the
-                # toggle_wakeword cold-start already reads WAKEWORD_MODEL
-                # from settings. Avoids a double-init.
-                if 'WAKE_WORD_ENABLED' not in settings_dict:
-                    deferred_actions.append(('reload_wakeword_model', value, key, tier))
-                deferred_keys.add(key)
-            if key == 'STT_PROVIDER':
-                deferred_actions.append(('switch_stt_provider', value, key, tier))
-                deferred_keys.add(key)
-            if key == 'STT_ENABLED':
-                if 'STT_PROVIDER' not in settings_dict:
-                    deferred_actions.append(('toggle_stt', value, key, tier))
-                deferred_keys.add(key)
-            if key == 'TTS_PROVIDER':
-                deferred_actions.append(('switch_tts_provider', value, key, tier))
-                deferred_keys.add(key)
-            if key == 'TTS_ENABLED':
-                # Skip if TTS_PROVIDER is in the same batch (it already handles the switch)
-                if 'TTS_PROVIDER' not in settings_dict:
-                    deferred_actions.append(('toggle_tts', value, key, tier))
-                deferred_keys.add(key)
-            if key == 'EMBEDDING_PROVIDER':
-                deferred_actions.append(('switch_embedding', value, key, tier))
-                deferred_keys.add(key)
             if key == 'ALLOW_UNSIGNED_PLUGINS' and not value:
                 try:
                     from core.plugin_loader import plugin_loader
@@ -264,14 +286,12 @@ async def update_settings_batch(request: Request, _=Depends(require_login)):
                         logger.info(f"Unsigned policy enforced, disabled: {disabled}")
                 except Exception as e:
                     logger.warning(f"Failed to enforce unsigned policy: {e}")
-            # Defer SETTINGS_CHANGED for provider keys until after switch completes
-            if key not in deferred_keys:
-                # origin lets the writing tab skip its own SSE echo (event-bus
-                # self-skip, same as CHAT_SETTINGS_CHANGED) -- without it a
-                # favorites drag repainted the strip it had just reordered
-                # (S2 #4). Deferred provider keys stay unstamped.
-                publish(Events.SETTINGS_CHANGED, {"key": key, "value": value, "tier": tier,
-                                                  "origin": request.headers.get('X-Session-ID')})
+            # origin lets the writing tab skip its own SSE echo (event-bus
+            # self-skip, same as CHAT_SETTINGS_CHANGED) -- without it a
+            # favorites drag repainted the strip it had just reordered
+            # (S2 #4). The switch jobs publish their own, unstamped, on finish.
+            publish(Events.SETTINGS_CHANGED, {"key": key, "value": value, "tier": tier,
+                                              "origin": request.headers.get('X-Session-ID')})
         except Exception as e:
             results.append({"key": key, "status": "error", "error": str(e)})
     # SOCKS session cache: the single-key PUT clears it, but this batch route
@@ -282,78 +302,26 @@ async def update_settings_batch(request: Request, _=Depends(require_login)):
     if any(k in settings_dict for k in ('SOCKS_ENABLED', 'SOCKS_HOST', 'SOCKS_PORT', 'SOCKS_TIMEOUT', 'SOCKS_ROUTE_LLM', 'SOCKS_REMOTE_DNS', 'SOCKS_NO_PROXY_EXTRA')):
         from core.socks_proxy import clear_session_cache
         clear_session_cache()
-    # Execute deferred provider switches (runtime values are already set via
-    # settings.set above; persistence for provider-switch keys is held until
-    # we confirm the switch succeeded, then written to persisted_keys below.
-    # Scout race #4 — persist-before-switch caused settings.json / singleton
-    # divergence on switch failure).
-    #
-    # Sequence wake word init LAST. 2026-04-25 user report: heap corruption
-    # SIGABRT when wake word starts during a multi-component boot batch
-    # (TTS/STT/embedding loading from worker threads in the same window).
-    # Manual single-toggle works fine because nothing else competes — proves
-    # the issue is concurrency-with-other-C-extension-init, not wake word
-    # itself. Stable sort: non-wakeword actions keep their original order;
-    # wakeword(s) drop to the end so they init on a fully-settled environment.
-    deferred_actions.sort(key=lambda a: a[0] in ('toggle_wakeword', 'reload_wakeword_model'))
-    system = get_system()
-    for action, value, key, tier in deferred_actions:
-        switch_ok = False
-        try:
-            if action == 'switch_embedding':
-                from core.embeddings import switch_embedding_provider
-                switch_embedding_provider(value)
-            else:
-                result = await asyncio.to_thread(getattr(system, action), value)
-                # switch_*/toggle_* report failure by RETURNING False, not
-                # raising (HDF scout, 2026-07-19) — without this, a failed
-                # provider switch persisted as success and the UI toasted OK
-                # while the runtime sat on the fallback.
-                if result is False:
-                    raise RuntimeError(f"{action} reported failure "
-                                       f"(returned False)")
-            switch_ok = True
-        except Exception as e:
-            logger.error(f"Deferred action {action} failed: {e}")
-            # Switch failed — undo the runtime set so the runtime layer stays
-            # aligned with what's actually persisted (the old value).
-            if key in _PROVIDER_SWITCH_KEYS:
-                try:
-                    # set() wrote _config directly and get() READS _config —
-                    # popping the runtime layer alone left the failed value
-                    # live for every later reader (S4; the old comment here
-                    # claiming a fallback was wrong). Restore from the
-                    # persisted layers, which we did NOT touch.
-                    with settings._lock:
-                        settings._runtime.pop(key, None)
-                        _old = settings._user.get(key, settings._defaults.get(key))
-                        if _old is not None:
-                            settings._config[key] = _old
-                except Exception as rollback_err:
-                    logger.warning(f"Runtime rollback for {key} failed: {rollback_err}")
-            # Record the failure in results so the UI can surface it.
-            results.append({"key": key, "status": "error", "error": f"{action}: {e}"})
-        if switch_ok and persist and key in _PROVIDER_SWITCH_KEYS:
-            # Only now does this provider key earn its seat in persisted_keys.
-            persisted_keys[key] = value
-    # Persist all settings in ONE disk write, now that provider switches have
-    # had a chance to succeed/fail and update persisted_keys accordingly.
+    # Persist the plain keys in ONE disk write, before the switch jobs start: an
+    # API key or a model size saved alongside its provider must be in config when
+    # the provider's init reads it.
     if persist and persisted_keys:
         with settings._lock:
             settings._user.update(persisted_keys)
             for key in persisted_keys:
                 settings._runtime.pop(key, None)
             settings.save()
-    # Re-apply chat settings so voice gets validated for new provider
-    if any(a[0].startswith('switch_tts') or a[0] == 'toggle_tts' for a in deferred_actions):
+    jobs = {}
+    if switch_items:
         try:
-            chat_settings = system.llm_chat.session_manager.get_chat_settings()
-            _apply_chat_settings(system, chat_settings)
-        except Exception as e:
-            logger.warning(f"Failed to re-apply chat settings after TTS switch: {e}")
-    # Now publish SETTINGS_CHANGED for deferred keys (provider is ready)
-    for _, value, key, tier in deferred_actions:
-        publish(Events.SETTINGS_CHANGED, {"key": key, "value": value, "tier": tier})
+            # wake_providers: the setup wizard's Easy step, whose page named what gets
+            # installed and turned on (core/provider_switch.py, the header)
+            jobs = provider_switch.start(switch_items, persist=persist, wake=data.get('wake_providers') is True)
+        except provider_switch.SwitchInProgress as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        for r in results:
+            if r.get("status") == "started":
+                r["job"] = jobs.get(switch_key_of.get(r["key"]))
     # Vault idle-timeout hot-apply: re-arm the running timer with the new
     # value (a SHRUNK timeout would otherwise apply up to one old-timeout
     # late). No-op while locked or with no vault.
@@ -363,7 +331,7 @@ async def update_settings_batch(request: Request, _=Depends(require_login)):
             prompt_vault.rearm()
         except Exception:
             pass
-    return {"status": "success", "results": results}
+    return {"status": "success", "results": results, "jobs": jobs}
 
 
 @router.get("/api/settings/help")
@@ -412,6 +380,7 @@ async def get_chat_defaults(request: Request, _=Depends(require_login)):
 @router.put("/api/settings/chat-defaults")
 async def save_chat_defaults(request: Request, _=Depends(require_login)):
     """Save chat defaults."""
+    _writable()
     data = await request.json()
     defaults_path = PROJECT_ROOT / "user" / "settings" / "chat_defaults.json"
     defaults_path.parent.mkdir(parents=True, exist_ok=True)
@@ -425,6 +394,7 @@ async def save_chat_defaults(request: Request, _=Depends(require_login)):
 @router.delete("/api/settings/chat-defaults")
 async def reset_chat_defaults(request: Request, _=Depends(require_login)):
     """Reset chat defaults."""
+    _writable()
     defaults_path = PROJECT_ROOT / "user" / "settings" / "chat_defaults.json"
     if defaults_path.exists():
         defaults_path.unlink()
@@ -481,7 +451,8 @@ def _store_service_key(key, value) -> bool:
     """True when `key` is a service API key and was stored in credentials."""
     if key in _SERVICE_CRED_MAP and value and isinstance(value, str) and value.strip():
         from core.credentials_manager import credentials
-        credentials.set_service_api_key(_SERVICE_CRED_MAP[key], value.strip())
+        _keys_writable()
+        _key_saved(credentials.set_service_api_key(_SERVICE_CRED_MAP[key], value.strip()))
         return True
     return False
 
@@ -506,8 +477,9 @@ async def _guard_embedding_swap(settings, new_provider, confirmed: bool):
         tables = report.get('tables', {}) or {}
         def _count(t):
             return (t.get('matching_active') or 0) + (t.get('legacy_unstamped') or 0)
-        affected = sum(_count(tables.get(t, {})) for t in ('memories', 'knowledge_entries', 'people'))
-        if affected > 0:
+        affected = sum(_count(tables.get(t, {})) for t in ('memories', 'knowledge_entries', 'people', 'palace_chunks'))
+        uncounted = [t for t, v in tables.items() if isinstance(v, dict) and v.get('error')]
+        if affected > 0 or uncounted:
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -515,8 +487,9 @@ async def _guard_embedding_swap(settings, new_provider, confirmed: bool):
                     "affected_vectors": affected,
                     "message": (
                         f"Swapping EMBEDDING_PROVIDER would make {affected} stored "
-                        "vectors invisible to semantic search until re-embedded. "
-                        "Resubmit with `confirm_embedding_swap: true` to proceed."
+                        "vectors invisible to semantic search until re-embedded"
+                        + (f" (and {', '.join(uncounted)} could not be counted)" if uncounted else "")
+                        + ". Resubmit with `confirm_embedding_swap: true` to proceed."
                     ),
                 },
             )
@@ -550,6 +523,7 @@ async def _guard_embedding_swap(settings, new_provider, confirmed: bool):
 @router.put("/api/settings/{key}")
 async def update_setting(key: str, request: Request, _=Depends(require_login)):
     """Update a setting."""
+    _writable()
     from core.settings_manager import settings
     from core.socks_proxy import clear_session_cache
     if settings.is_locked(key):
@@ -569,167 +543,32 @@ async def update_setting(key: str, request: Request, _=Depends(require_login)):
         await _guard_embedding_swap(settings, value, bool(data.get('confirm_embedding_swap')))
     persist = data.get('persist', True)
     tier = settings.validate_tier(key)
-    # Provider-switch keys: defer persist until after switch verifies. Pre-fix,
-    # persist happened FIRST then switch ran — if switch raised (bad API key,
-    # provider plugin missing), settings.json had the new value, runtime had
-    # the new value, but the live singleton stayed on the old provider. Next
-    # restart booted with the wrong provider silently. Voice mode hammers
-    # this endpoint per provider/voice swap so the failure rate compounds.
-    # Mirrors the batch endpoint's deferred-persist pattern (race #4 fix).
-    # Day-ruiner scout 2026-05-07 #3.
-    _PROVIDER_SWITCH_KEYS = {'STT_PROVIDER', 'TTS_PROVIDER', 'EMBEDDING_PROVIDER'}
-    is_provider_switch = key in _PROVIDER_SWITCH_KEYS
-    # Skip the reload callback — this route runs the switch explicitly below.
-    # Without _skip_callbacks=True, the callback fires here AND the explicit
-    # _do_*_switch fires later, double-running the switch (Kokoro restart
-    # twice, STT recorder flap risk). Voice-prep review 2026-05-07 #J.
-    # Captured for honest rollback: toggle/switch failures below must be
-    # able to restore what the user actually had.
-    _prev_value = settings.get(key)
-    settings.set(
-        key, value,
-        persist=(persist and not is_provider_switch),
-        _skip_callbacks=is_provider_switch,
-    )
+    # A provider switch (STT/TTS/EMBEDDING_PROVIDER, the wake word keys, and the
+    # legacy STT_/TTS_ENABLED toggles) is a JOB with a notification row
+    # (core/provider_switch.py, 2026-10-22): this returns at once, the provider
+    # key lands in config only when the switch succeeded, settings_changed fires
+    # on finish. The old `?async=true` lane (persist first, fire and forget, no
+    # failure report) is gone with it.
+    from core import provider_switch
+    item = provider_switch.item_for(key, value)
+    if item:
+        try:
+            jobs = provider_switch.start([item], persist=persist)
+        except provider_switch.SwitchInProgress as e:
+            raise HTTPException(status_code=409, detail=str(e))
+        return {"status": "started", "key": key, "value": value, "tier": tier,
+                "persisted": False, "job": jobs.get(item[0])}
+    settings.set(key, value, persist=persist)
     if key in {'SOCKS_ENABLED', 'SOCKS_HOST', 'SOCKS_PORT', 'SOCKS_TIMEOUT', 'SOCKS_ROUTE_LLM', 'SOCKS_REMOTE_DNS', 'SOCKS_NO_PROXY_EXTRA'}:
         clear_session_cache()
-    # Tracks switch outcome so we know whether to persist + rollback.
-    # Defined BEFORE the first toggle site that can set it.
-    switch_ok = {'value': True}  # default True; set False on switch failure
-    if key == 'WAKE_WORD_ENABLED':
-        system = get_system()
-        ok = await asyncio.to_thread(system.toggle_wakeword, value)
-        if ok is False:
-            # toggle_* report failure by RETURN, not raise (scout,
-            # 2026-07-20 — same class as the batch-route fix).
-            switch_ok['value'] = False
-    # Provider switches: fire-and-forget when ?async=true (setup wizard uses this)
-    run_async = request.query_params.get('async') == 'true'
-
-    async def _do_stt_switch(val):
-        try:
-            ok = await asyncio.to_thread(get_system().switch_stt_provider, val)
-            if ok is False:
-                # switch_* reports failure by RETURN, not raise (HDF scout,
-                # 2026-07-19) — without this a failed switch persisted as OK.
-                raise RuntimeError("switch_stt_provider returned False")
-        except Exception as e:
-            logger.error(f"Background STT switch failed: {e}")
-            switch_ok['value'] = False
-
-    async def _do_tts_switch(val):
-        try:
-            ok = await asyncio.to_thread(get_system().switch_tts_provider, val)
-            if ok is False:
-                raise RuntimeError("switch_tts_provider returned False")
-            try:
-                system = get_system()
-                chat_settings = system.llm_chat.session_manager.get_chat_settings()
-                _apply_chat_settings(system, chat_settings)
-            except Exception as e:
-                logger.warning(f"Failed to re-apply chat settings after TTS switch: {e}")
-        except Exception as e:
-            logger.error(f"Background TTS switch failed: {e}")
-            switch_ok['value'] = False
-
-    async def _do_embedding_switch(val):
-        try:
-            from core.embeddings import switch_embedding_provider
-            await asyncio.to_thread(switch_embedding_provider, val)
-        except Exception as e:
-            logger.error(f"Background embedding switch failed: {e}")
-            switch_ok['value'] = False
-
-    if key == 'STT_PROVIDER':
-        if run_async:
-            # async path: persist optimistically since we can't await the result.
-            # Worse than sync but matches prior behavior and is opt-in via ?async=true.
-            if persist:
-                with settings._lock:
-                    settings._user[key] = value
-                    settings._runtime.pop(key, None)
-                    settings.save()
-            asyncio.create_task(_do_stt_switch(value))
-        else:
-            await _do_stt_switch(value)
-    if key == 'STT_ENABLED':
-        ok = await asyncio.to_thread(get_system().toggle_stt, value)
-        if ok is False:
-            switch_ok['value'] = False
-    if key == 'TTS_PROVIDER':
-        if run_async:
-            if persist:
-                with settings._lock:
-                    settings._user[key] = value
-                    settings._runtime.pop(key, None)
-                    settings.save()
-            asyncio.create_task(_do_tts_switch(value))
-        else:
-            await _do_tts_switch(value)
-    if key == 'EMBEDDING_PROVIDER':
-        if run_async:
-            if persist:
-                with settings._lock:
-                    settings._user[key] = value
-                    settings._runtime.pop(key, None)
-                    settings.save()
-            asyncio.create_task(_do_embedding_switch(value))
-        else:
-            await _do_embedding_switch(value)
-    if key == 'TTS_ENABLED':
-        ok = await asyncio.to_thread(get_system().toggle_tts, value)
-        if ok is False:
-            switch_ok['value'] = False
-        if value:
-            try:
-                system = get_system()
-                chat_settings = system.llm_chat.session_manager.get_chat_settings()
-                _apply_chat_settings(system, chat_settings)
-            except Exception as e:
-                logger.warning(f"Failed to re-apply chat settings after TTS toggle: {e}")
-    # Audio toggles: switch_ok was SET here for two hunts but consumed by
-    # nobody — the value persisted at the top, HTTP said 200, and the
-    # checkbox stayed green on a dead feature (hunt 2026-08-17 S3).
-    if key in {'WAKE_WORD_ENABLED', 'STT_ENABLED', 'TTS_ENABLED'} and not switch_ok['value']:
-        try:
-            with settings._lock:
-                settings._config[key] = _prev_value
-                settings._runtime.pop(key, None)
-                if persist:
-                    settings._user[key] = _prev_value
-                    settings.save()
-        except Exception as e:
-            logger.error(f"Rollback after failed {key} toggle also failed: {e}")
-        raise HTTPException(status_code=500,
-                            detail=f"Toggle failed for {key} — setting reverted")
-    # Provider keys: persist now (on success) or rollback runtime (on failure).
-    # Async paths persisted optimistically above and skip this block.
-    persisted = persist
-    if is_provider_switch and persist and not run_async:
-        if switch_ok['value']:
-            with settings._lock:
-                settings._user[key] = value
-                settings._runtime.pop(key, None)
-                settings.save()
-        else:
-            # Switch failed — drop the runtime override AND restore _config
-            # (set() wrote it directly; get() reads _config, so popping the
-            # runtime layer alone left the failed value live — S4).
-            try:
-                with settings._lock:
-                    settings._runtime.pop(key, None)
-                    settings._config[key] = _prev_value
-            except Exception:
-                pass
-            persisted = False
-            raise HTTPException(status_code=500, detail=f"Provider switch failed for {key} — value not persisted")
     publish(Events.SETTINGS_CHANGED, {"key": key, "value": value, "tier": tier})
-    return {"status": "success", "key": key, "value": value, "tier": tier, "persisted": persisted}
+    return {"status": "success", "key": key, "value": value, "tier": tier, "persisted": persist}
 
 
 @router.delete("/api/settings/{key}")
 async def delete_setting(key: str, request: Request, _=Depends(require_login)):
     """Remove user override for a setting."""
+    _writable()
     from core.settings_manager import settings
     if settings.is_locked(key):
         raise HTTPException(status_code=403, detail=f"Setting '{key}' is locked in managed mode")
@@ -865,6 +704,7 @@ async def get_llm_providers(request: Request, _=Depends(require_login)):
 @router.put("/api/llm/providers/{provider_key}")
 async def update_llm_provider(provider_key: str, request: Request, _=Depends(require_login)):
     """Update LLM provider settings (core or custom)."""
+    _writable()
     from core.settings_manager import settings
     from core.chat.llm_providers import provider_registry
     data = await request.json()
@@ -873,7 +713,8 @@ async def update_llm_provider(provider_key: str, request: Request, _=Depends(req
     api_key = data.pop('api_key', None)
     if api_key is not None and api_key.strip():
         from core.credentials_manager import credentials
-        credentials.set_llm_api_key(provider_key, api_key.strip())
+        _keys_writable()
+        _key_saved(credentials.set_llm_api_key(provider_key, api_key.strip()))
 
     # Determine if core or custom — one lock around each read-modify-write
     with _PROVIDER_MAP_LOCK:
@@ -894,19 +735,42 @@ async def update_llm_provider(provider_key: str, request: Request, _=Depends(req
                 prov.pop('api_key', None)
             settings.set('LLM_CUSTOM_PROVIDERS', custom, persist=True)
 
+    # An edited provider (new port, new model) is judged fresh, not on a
+    # verdict or a found model from before the edit.
+    from core.chat.llm_providers.resolve import clear_health_cache
+    from core.chat.llm_providers import openai_compat
+    clear_health_cache(provider_key)
+    openai_compat._FOUND_MODEL.clear()
     publish(Events.SETTINGS_CHANGED, {"key": "LLM_PROVIDERS", "value": provider_key})
     return {"status": "success", "provider": provider_key}
+
+
+@router.get("/api/llm/generation-params")
+async def llm_generation_params(provider: str = '', model: str = '', _=Depends(require_login)):
+    """What a provider card's blank Temperature / Max Tokens / Top P inherit
+    for this model: the backend resolver itself (instance params left out),
+    so the card's placeholders never re-derive the layering in JS."""
+    from core.chat.llm_providers import provider_registry
+    gen = provider_registry.get_generation_params(provider, model, {provider: {}})
+    return {k: gen.get(k) for k in ('temperature', 'top_p', 'max_tokens')}
 
 
 @router.put("/api/llm/fallback-order")
 async def update_fallback_order(request: Request, _=Depends(require_login)):
     """Update LLM fallback order."""
+    _writable()
     from core.settings_manager import settings
     data = await request.json()
-    order = data.get('order', [])
+    sent = data.get('order', [])
+    if not isinstance(sent, list) or not all(isinstance(k, str) for k in sent):
+        raise HTTPException(status_code=400, detail="order must be a list of provider keys")
     with _PROVIDER_MAP_LOCK:
+        from core.chat.llm_providers import merge_order
+        order = merge_order(sent, settings.get('LLM_FALLBACK_ORDER', []) or [],
+                            {**settings.get('LLM_PROVIDERS', {}), **settings.get('LLM_CUSTOM_PROVIDERS', {})})
         settings.set('LLM_FALLBACK_ORDER', order, persist=True)
     return {"status": "success", "order": order}
+
 
 
 def _probe_budget_note(probe_ok: bool, probe_s: float, configured: float) -> str:
@@ -985,6 +849,8 @@ async def test_llm_provider(provider_key: str, request: Request, _=Depends(requi
             # alone passed boxes that couldn't complete and failed boxes that
             # could (0.3s models.list vs working completions). 2026-08-06.
             model = str(test_config.get('model') or getattr(provider, 'model', '') or '').strip()
+            if not model and probe_ok and getattr(provider, 'ensure_model', None) and provider.ensure_model():
+                model = provider.model           # what a reply would send: the model its server names
             if model:
                 try:
                     from core.chat.llm_providers import get_generation_params
@@ -1011,7 +877,6 @@ async def test_llm_provider(provider_key: str, request: Request, _=Depends(requi
 # is to give the model every excuse to think, so a lack of thinking is meaningful.
 _THINKING_PROBE = ("Reason through this step by step using your thinking, then give a "
                    "one-line final answer: is 91 a prime number?")
-_THINK_TAG_RE = re.compile(r'<think>(.*?)</think>', re.DOTALL | re.IGNORECASE)
 
 
 def _clean_llm_error(e) -> str:
@@ -1032,11 +897,11 @@ def _analyze_thinking(resp) -> dict:
     content = resp.content or ''
     reasoning = (getattr(resp, 'thinking', None) or '').strip()
     prose = content
-    m = _THINK_TAG_RE.search(content)
-    if m:
-        if not reasoning:
-            reasoning = m.group(1).strip()
-        prose = _THINK_TAG_RE.sub('', content).strip()
+    from core import think
+    answer, inline = think.split(content)
+    if inline:
+        reasoning = reasoning or inline
+        prose = answer
     usage = getattr(resp, 'usage', None) or {}
     return {
         'had_reasoning': bool(reasoning),
@@ -1136,6 +1001,7 @@ async def test_llm_thinking(provider_key: str, request: Request, _=Depends(requi
 @router.post("/api/llm/custom-providers")
 async def add_custom_provider(request: Request, _=Depends(require_login)):
     """Create a new custom provider instance."""
+    _writable()
     from core.settings_manager import settings
     from core.chat.llm_providers import provider_registry
     data = await request.json()
@@ -1163,14 +1029,15 @@ async def add_custom_provider(request: Request, _=Depends(require_login)):
     if template not in provider_registry._classes:
         raise HTTPException(status_code=400, detail=f"Unknown provider template '{template}'")
     base_url = (data.get('base_url') or '').strip()
-    if not base_url:
+    if not base_url and 'base_url' in provider_registry.template_required_fields(template):
         raise HTTPException(status_code=400, detail="A base URL is required for a custom provider")
 
     # Route API key to credentials
     api_key = data.pop('api_key', None)
     if api_key and api_key.strip():
         from core.credentials_manager import credentials
-        credentials.set_llm_api_key(name, api_key.strip())
+        _keys_writable()
+        _key_saved(credentials.set_llm_api_key(name, api_key.strip()))
     provider_config = {
         'template': template,
         'display_name': data.get('display_name', name),
@@ -1183,9 +1050,9 @@ async def add_custom_provider(request: Request, _=Depends(require_login)):
     }
     # Optional fields
     for field in ('api_key_env', 'generation_params', 'auto_discover_models',
-                  'session_affinity', 'strip_penalties', 'suggested_models',
+                  'strip_penalties', 'suggested_models',
                   'thinking_enabled', 'thinking_budget', 'reasoning_effort',
-                  'supports_images', 'disable_thinking', 'extra_body'):
+                  'supports_images', 'disable_thinking', 'extra_body', 'extra_headers'):
         if field in data:
             provider_config[field] = data[field]
 
@@ -1204,9 +1071,23 @@ async def add_custom_provider(request: Request, _=Depends(require_login)):
     return {"status": "success", "name": name, "config": provider_config}
 
 
+@router.post("/api/llm/launcher/check")
+async def launcher_llm_check(request: Request, _=Depends(require_login)):
+    """The wizard's Brain step: add the Sapphire Launcher's LLM if it came up
+    after boot (core/launcher_llm.py, once only), then say how it stands."""
+    _writable()
+    from core import launcher_llm
+
+    def _work():
+        added = launcher_llm.adopt()
+        return {**launcher_llm.status(), 'added_now': bool(added)}
+    return await asyncio.to_thread(_work)
+
+
 @router.delete("/api/llm/custom-providers/{provider_key}")
 async def delete_custom_provider(provider_key: str, request: Request, _=Depends(require_login)):
     """Remove a custom provider instance."""
+    _writable()
     from core.settings_manager import settings
     from core.chat.llm_providers import provider_registry
 
@@ -1303,26 +1184,60 @@ async def discover_models(provider_key: str, request: Request, _=Depends(require
 # PROVIDER REGISTRY ENDPOINTS (TTS, STT, Embedding)
 # =============================================================================
 
-@router.get("/api/tts/providers")
-async def get_tts_providers(request: Request, _=Depends(require_login)):
-    """List available TTS providers (core + plugin)."""
-    from core.tts.providers import tts_registry
-    active = tts_registry.get_active_key()
-    providers = tts_registry.get_all()
+def _dormant_providers(system_name, registered):
+    """Providers a plugin declares while that plugin is OFF: the provider card can
+    turn the plugin on (and install its packages first). The loader keeps every
+    scanned manifest, enabled or not. A plugin that is on but failed to load is
+    the plugin manager's problem, not a card's (its toggle would turn it off)."""
+    out = []
+    try:
+        from core.plugin_loader import plugin_loader
+        for info in plugin_loader.get_all_plugin_info():
+            if info.get('enabled'):
+                continue
+            manifest = info.get('manifest') or {}
+            decl = ((manifest.get('capabilities') or {}).get('providers') or {}).get(system_name)
+            if not isinstance(decl, dict) or not decl.get('key') or decl['key'] in registered:
+                continue
+            out.append({
+                'key': decl['key'],
+                'display_name': decl.get('display_name') or decl['key'],
+                'is_core': False,
+                'plugin_name': info['name'],
+                'plugin_enabled': False,
+                'requires_api_key': bool(decl.get('requires_api_key', False)),
+                'api_key_env': decl.get('api_key_env', ''),
+                'is_local': bool(decl.get('is_local', False)),
+                'description': decl.get('description', ''),
+                'missing_deps': list(plugin_loader._check_dependencies(manifest) or []),
+            })
+    except Exception as e:
+        logger.debug(f"dormant {system_name} providers not listed: {e}")
+    return out
+
+
+def _providers_payload(registry, system_name):
+    active = registry.get_active_key()
+    providers = registry.get_all()
     for p in providers:
         p['is_active'] = p['key'] == active
+    providers += _dormant_providers(system_name, {p['key'] for p in providers})
     return {"providers": providers, "active": active}
+
+
+@router.get("/api/tts/providers")
+async def get_tts_providers(request: Request, _=Depends(require_login)):
+    """List TTS providers: core + plugin, and the ones a disabled plugin declares
+    (`plugin_enabled: false`, with `missing_deps`), so a card can offer them."""
+    from core.tts.providers import tts_registry
+    return _providers_payload(tts_registry, 'tts')
 
 
 @router.get("/api/stt/providers")
 async def get_stt_providers(request: Request, _=Depends(require_login)):
-    """List available STT providers (core + plugin)."""
+    """List STT providers (core + plugin + dormant, see get_tts_providers)."""
     from core.stt.providers import stt_registry
-    active = stt_registry.get_active_key()
-    providers = stt_registry.get_all()
-    for p in providers:
-        p['is_active'] = p['key'] == active
-    return {"providers": providers, "active": active}
+    return _providers_payload(stt_registry, 'stt')
 
 
 @router.get("/api/embedding/providers")
@@ -1335,8 +1250,4 @@ async def get_embedding_providers(request: Request, _=Depends(require_login)):
     'Disabled' because the current value doesn't match any hardcoded option.
     2026-04-21."""
     from core.embeddings import embedding_registry
-    active = embedding_registry.get_active_key()
-    providers = embedding_registry.get_all()
-    for p in providers:
-        p['is_active'] = p['key'] == active
-    return {"providers": providers, "active": active}
+    return _providers_payload(embedding_registry, 'embedding')

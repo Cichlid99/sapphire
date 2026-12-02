@@ -8,6 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 import config
 from core.audio import convert_to_mono, resample_audio
 from core.event_bus import publish, Events
+from core.devices import wake as room     # one listener answers a wake word: this app first
+from core.stt.providers.base import STTFailed
 
 logger = logging.getLogger(__name__)
 
@@ -217,9 +219,28 @@ class WakeWordDetector:
             logger.debug("Wakeword detected but WAKE_WORD_ENABLED=False, ignoring")
             return
 
+        # Easy setup's "say it" test (core/setup_easy.py hear_wake): the
+        # detection is the whole answer. Nothing is recorded, nobody is told.
+        probe = getattr(self, 'probe', None)
+        if probe is not None:
+            self.probe = None
+            probe.set()
+            logger.info("Wakeword heard by the setup test - not listening further")
+            self._reset_detection_state()
+            return
+
         # Suppress during web UI activity (recording/chatting)
         if self.system and getattr(self.system, '_web_active', False):
             logger.info("Wakeword detected but web UI active, suppressing")
+            self._reset_detection_state()
+            return
+
+        # The wake word while she is speaking on this machine is the stop
+        # button: she goes quiet, nothing is recorded. Say it again to talk.
+        # (It also means her own voice tripping the detector can only cut her
+        # short, never record her and answer herself.)
+        if self._stop_her_voice():
+            logger.info("Wakeword heard while she was speaking - stopped her voice, not listening")
             self._reset_detection_state()
             return
 
@@ -240,6 +261,32 @@ class WakeWordDetector:
         # Audio buffer accumulated during processing, OWW has stale feature state
         self._reset_detection_state()
                 
+    def _stop_her_voice(self) -> bool:
+        """If her voice is playing on this machine's speakers, stop it (the
+        speakers, the active chat's speech pump, and any face that plays it).
+        True when there was something to stop."""
+        system = self.system
+        tts = getattr(system, 'tts', None) if system else None
+        if tts is None or getattr(tts, '_is_playing', False) is not True:
+            return False
+        try:
+            tts.stop()
+        except Exception as e:
+            logger.warning(f"Wakeword stop: tts.stop failed: {e}")
+        try:
+            chat = system.llm_chat.session_manager.get_active_chat_name()
+            mgr = getattr(system, '_conversation_manager', None)
+            calls = mgr.external_chats() if mgr else set()      # a phone call's voice is not ours to stop
+            if chat not in calls:
+                system.llm_chat.stop_tts_streams(chat_name=chat, exclude_chats=(None if chat else calls))
+                from core.hooks import hook_runner, HookEvent
+                if hook_runner.has_handlers("tts_stop"):
+                    hook_runner.fire("tts_stop", HookEvent(config=config, metadata={
+                        "stream_id": None, "chat_wide": True, "chat": chat, "system": system}))
+        except Exception as e:
+            logger.warning(f"Wakeword stop: could not mute the speech stream: {e}")
+        return True
+
     def wake_word_detected(self):
         """Handle wake word detection by recording and processing user speech."""
         from core.stt.utils import can_transcribe
@@ -268,6 +315,13 @@ class WakeWordDetector:
         start_time.value = time.time()
         logger.info("Wake word detected! Starting to listen...")
 
+        # The room is this app's now: a satellite that heard the same words
+        # stands down (core/devices/wake.py). Never allowed to break the wake.
+        try:
+            room.claim(room.MAIN)
+        except Exception as e:
+            logger.debug(f"wake claim failed: {e}")
+
         # Stop wakeword audio stream to avoid conflict with STT recorder
         # Both use the same audio device - running simultaneously causes heap corruption
         if self.audio_recorder:
@@ -293,9 +347,22 @@ class WakeWordDetector:
                 self.system.speak_error(reason)
                 return
 
+            # stt_audio: plugins read the voice while Whisper reads the words.
+            # Stamped with the chat the turn lands in (a room, when one is open).
+            from core.stt.utterance import heard
+            try:
+                from core.chat.history import landing_chat
+                _landing = landing_chat(self.system.llm_chat.session_manager)
+            except Exception:
+                _landing = None
+            utterance = heard(audio_file, chat=_landing, lane='wake')
+
             process_time = time.time()
             try:
                 text = self.system.whisper_client.transcribe_file(audio_file)
+            except STTFailed:
+                self.system.speak_error('stt_failed')
+                return
             finally:
                 try:
                     os.unlink(audio_file)
@@ -315,11 +382,15 @@ class WakeWordDetector:
             from core.hooks import hook_runner, HookEvent
             if hook_runner.has_handlers("post_stt"):
                 stt_event = HookEvent(input=text, config=config,
-                                      metadata={"system": self.system})
+                                      metadata={"system": self.system, "utterance": utterance})
                 hook_runner.fire("post_stt", stt_event)
                 text = stt_event.input
 
             logger.info(f"Transcribed: user text hidden")
+            try:
+                room.heard(room.MAIN, text)
+            except Exception:
+                pass
             # voice_turn: stream the reply into any open web page live
             # (VOICE_TURN events) + make the Stop button work on this turn.
             self.system.process_llm_query(text, voice_turn=True)
@@ -328,14 +399,21 @@ class WakeWordDetector:
             logger.error(f"Error during recording: {e}")
             self.system.speak_error('recording')
         finally:
+            try:
+                room.release(room.MAIN)
+            except Exception:
+                pass
             logger.info(f"Total wake word handling took: {(time.time() - start_time.value)*1000:.1f}ms")
 
             # Wait for TTS to finish before restarting wakeword audio —
             # avoids PortAudio device contention between TTS OutputStream
             # and the wakeword InputStream on backends that don't support
             # simultaneous streams on the same device
+            # 300 s, not 60: a long reply still playing at 60 s reopened the mic
+            # on her own voice, and a false wake on it had her answer herself
+            # (hunt 21). The cap only guards a playing flag that never clears.
             try:
-                self.system.tts.wait(timeout=60)
+                self.system.tts.wait(timeout=300)
             except Exception:
                 pass
 
@@ -346,7 +424,19 @@ class WakeWordDetector:
             if (self.audio_recorder and self.running
                     and threading.current_thread() is self.listen_thread):
                 logger.debug("Restarting wakeword audio stream after STT/TTS")
-                self.audio_recorder.start_recording()
+                # Settled, and loud when it still can't: one failed reopen
+                # left her deaf for good while every status said ON (hunt 21).
+                if not self.audio_recorder.start_recording_settled():
+                    logger.error("[WAKE] the microphone did not reopen after a wake turn — not listening")
+                    try:
+                        from core import notify
+                        notify.notify("Wake word stopped listening", level='error', source='wakeword',
+                                      key='wakeword-mic-reopen',
+                                      body="The microphone didn't reopen after she answered. Turn the wake word "
+                                           "off and on in Settings › Wakeword, or check the microphone.",
+                                      go={'view': 'settings', 'tab': 'wakeword'})
+                    except Exception:
+                        pass
 
     def _listen_loop(self):
         """Main listening loop - polls OWW for predictions."""

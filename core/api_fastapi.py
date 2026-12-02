@@ -1,11 +1,13 @@
 # api_fastapi.py - FastAPI app setup, middleware, page routes, and router includes
 import os
+import asyncio
 import re
 import json
 import time
 import secrets
 import logging
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, Any
 
@@ -73,8 +75,17 @@ IMPORT_MAP = _build_import_map()
 # APP SETUP
 # =============================================================================
 
+@asynccontextmanager
+async def _lifespan(app):
+    from core import loop_watch
+    watch = asyncio.create_task(loop_watch.run())   # logs event-loop stalls (core/loop_watch.py)
+    yield
+    watch.cancel()
+
+
 app = FastAPI(
     title="Sapphire",
+    lifespan=_lifespan,
     docs_url=None,  # Disable swagger UI
     redoc_url=None,  # Disable redoc
     openapi_url=None  # Disable openapi.json
@@ -86,7 +97,22 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     """Log unhandled exceptions to app logger instead of just stderr."""
     logger.error(f"Unhandled {type(exc).__name__} on {request.method} {request.url.path}: {exc}", exc_info=True)
     from starlette.responses import JSONResponse
-    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+    from core.http_words import AGAIN
+    return JSONResponse(status_code=500, content={"detail": f"Something went wrong inside Sapphire. {AGAIN}"})
+
+
+from fastapi.exceptions import RequestValidationError
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request_handler(request: Request, exc: RequestValidationError):
+    """422 as one sentence: FastAPI's list-shaped detail read "[object Object]"."""
+    # loc + msg only: an error's `input` is the whole failing value (a key, a password)
+    logger.warning(f"422 on {request.method} {request.url.path}: "
+                   f"{[(e.get('loc'), e.get('msg')) for e in exc.errors()]}")
+    from starlette.responses import JSONResponse
+    from core.http_words import invalid_request
+    return JSONResponse(status_code=422, content={"detail": invalid_request(exc.errors())})
 
 
 # Session middleware added after HTTP middleware decorators below (outermost = LIFO)
@@ -124,9 +150,17 @@ CORE_WIDGETS_DIR = PROJECT_ROOT / "core" / "dashboard_builtins" / "web"
 CORE_WIDGETS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/core-widgets", StaticFiles(directory=str(CORE_WIDGETS_DIR)), name="core-widgets")
 
-# Plugin web assets — serves from plugins/{name}/web/ and user/plugins/{name}/web/
-SYSTEM_PLUGINS_DIR = PROJECT_ROOT / "plugins"
-USER_PLUGINS_DIR_WEB = PROJECT_ROOT / "user" / "plugins"
+# Notification center — load the store and hook the bus NOW, before sapphire.py
+# runs the plugin scan, so boot-time load errors become rows (core/notify.py).
+try:
+    from core import notify as _notify
+    _notify.init()
+except Exception as _n_e:
+    import logging as _logging
+    _logging.getLogger(__name__).warning(f"notification center init failed: {_n_e}")
+
+# Plugin web assets — serves <plugin dir>/web/ from either band
+from core.paths import SYSTEM_PLUGINS_DIR, USER_PLUGINS_DIR as USER_PLUGINS_DIR_WEB
 
 import mimetypes
 
@@ -364,7 +398,7 @@ async def serve_avatar_asset(filename: str, _=Depends(require_login)):
     """Serve avatar files from user/avatar/."""
     avatar_dir = (PROJECT_ROOT / "user" / "avatar").resolve()
     file_path = (avatar_dir / filename).resolve()
-    if not str(file_path).startswith(str(avatar_dir)) or not file_path.exists():
+    if not file_path.is_relative_to(avatar_dir) or not file_path.is_file():
         return JSONResponse({"error": "Not found"}, status_code=404)
     content_type = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
     return FileResponse(file_path, media_type=content_type)
@@ -458,18 +492,19 @@ async def log_requests(request: Request, call_next):
 
 @app.middleware("http")
 async def csrf_protection(request: Request, call_next):
-    """Validate CSRF token on state-changing requests from browser sessions."""
+    """Validate CSRF token on state-changing requests from browser sessions.
+
+    The one rule: a logged-in session cookie needs the token. No header
+    exempts it — a Bearer caller has no cookie, so it never lands here."""
     if request.method not in ("GET", "HEAD", "OPTIONS"):
-        # API key auth (internal/tool calls) — skip CSRF
-        if not request.headers.get('X-API-Key'):
-            # Form-based endpoints handle their own CSRF
-            if request.url.path not in ("/login", "/setup"):
-                if request.session.get('logged_in'):
-                    csrf_header = request.headers.get('X-CSRF-Token')
-                    session_token = request.session.get('csrf_token')
-                    if not csrf_header or not session_token or csrf_header != session_token:
-                        from starlette.responses import JSONResponse
-                        return JSONResponse(status_code=403, content={"detail": "CSRF validation failed"})
+        # Form-based endpoints handle their own CSRF
+        if request.url.path not in ("/login", "/setup"):
+            if request.session.get('logged_in'):
+                csrf_header = request.headers.get('X-CSRF-Token')
+                session_token = request.session.get('csrf_token')
+                if not csrf_header or not session_token or csrf_header != session_token:
+                    from starlette.responses import JSONResponse
+                    return JSONResponse(status_code=403, content={"detail": "This page is out of date. Reload it and try again."})
     return await call_next(request)
 
 
@@ -512,11 +547,15 @@ async def security_headers(request: Request, call_next):
     # basis-universal, etc.). blob: URLs are ephemeral and same-origin
     # by construction — no exfiltration risk added.
     #
+    # 'wasm-unsafe-eval' lets a page compile WebAssembly (a Game Room emulator
+    # core). It allows WASM only, never JS eval, and connect-src still pins
+    # where any code may talk.
+    #
     # Tightening to strict CSP requires cleaning up the inline handlers across
     # the codebase first — out of scope.
     response.headers['Content-Security-Policy'] = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' https://esm.sh https://cdn.jsdelivr.net https://unpkg.com; "
+        "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://esm.sh https://cdn.jsdelivr.net https://unpkg.com; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob: https:; "
         "media-src 'self' blob:; "
@@ -882,6 +921,11 @@ def _apply_chat_settings_unlocked(system, settings: dict):
         if "spice_set" in settings:
             from core.spice_sets import spice_set_manager
             set_name = settings["spice_set"]
+            if not spice_set_manager.set_exists(set_name) and spice_set_manager.set_exists('default'):
+                # The chat's set was deleted: without this it kept whatever
+                # pool the previous chat left behind.
+                logger.warning(f"Spice set '{set_name}' no longer exists - using 'default'")
+                set_name = 'default'
             if spice_set_manager.set_exists(set_name):
                 categories = spice_set_manager.get_categories(set_name)
                 all_cats = set(prompts.prompt_manager.spices.keys())
@@ -980,14 +1024,24 @@ from core.routes.agents import router as agents_router
 from core.routes.docs import router as docs_router
 from core.routes.store import router as store_router
 from core.routes.dashboard import router as dashboard_router
-from core.routes.body import router as body_router
 from core.routes.videos import router as videos_router
 from core.routes.backgrounds import router as backgrounds_router
 from core.routes.fonts import router as fonts_router
 from core.routes.conversation import router as conversation_router
 from core.routes.vault import router as vault_router
+from core.routes.devices import router as devices_router
+from core.routes.wakeword import router as wakeword_router
+from core.routes.ir import router as ir_router
+from core.routes.mcp import router as mcp_router
+from core.routes.rooms import router as rooms_router
+from core.routes.commands import router as commands_router
+from core.routes.worker_door import router as worker_door_router
+from core.routes.notifications import router as notifications_router
+from core.routes.setup import router as setup_router
 
 app.include_router(chat_router)
+app.include_router(notifications_router)
+app.include_router(setup_router)
 app.include_router(tts_router)
 app.include_router(settings_router)
 app.include_router(content_router)
@@ -1000,10 +1054,16 @@ app.include_router(agents_router)
 app.include_router(docs_router)
 app.include_router(store_router)
 app.include_router(dashboard_router)
-app.include_router(body_router)
 app.include_router(videos_router)
 app.include_router(backgrounds_router)
 app.include_router(fonts_router)
 app.include_router(conversation_router)
 app.include_router(vault_router)
+app.include_router(devices_router)
+app.include_router(wakeword_router)
+app.include_router(ir_router)
+app.include_router(mcp_router)
+app.include_router(rooms_router)
+app.include_router(commands_router)
+app.include_router(worker_door_router)
 

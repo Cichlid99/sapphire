@@ -2,6 +2,7 @@
 import * as audio from '../audio.js';
 import { getElements, getIsProc, getSttEnabled, getSttReady, getConvo } from '../core/state.js';
 import { setConvo } from './convo.js';
+import { flash, showActionToast, goTo } from '../shared/notify.js';
 
 // Conversation mode owned by THIS machine (local server mic or this browser's
 // mic). A phone call is source 'phone' and doesn't touch the mic button.
@@ -13,25 +14,25 @@ export function updateMicButtonState() {
     const { micBtn } = getElements();
     if (!micBtn) return;
 
-    // Conversation on: the mic IS the live-session indicator (tap = end).
-    // Outranks tts-playing — her speech is the conversation's.
+    // Conversation on: the mic IS the live-session indicator (tap = end),
+    // except while she speaks: then it's Stop TTS like outside it, and the
+    // conversation goes on listening after.
     const conv = getConvo();
     const on = convoOn();
-    micBtn.classList.toggle('convo-on', on);
-    if (on) {
+    // Check both browser TTS and local (server speaker) TTS
+    const ttsActive = audio.isTtsPlaying() || audio.isLocalTtsPlaying();
+    micBtn.classList.toggle('convo-on', on && !ttsActive);
+    if (on && !ttsActive) {
         micBtn.classList.remove('tts-playing');
         micBtn.textContent = '\u{1F399}';
         micBtn.title = `Conversation on (${conv.source} mic) \u2014 tap to end`;
         return;
     }
 
-    // Check both browser TTS and local (server speaker) TTS
-    const ttsActive = audio.isTtsPlaying() || audio.isLocalTtsPlaying();
-
     if (ttsActive) {
         micBtn.classList.add('tts-playing');
         micBtn.textContent = '⏹';
-        micBtn.title = 'Stop TTS';
+        micBtn.title = on ? 'Stop TTS (conversation stays on)' : 'Stop TTS';
     } else {
         micBtn.classList.remove('tts-playing');
         const canRecord = getSttEnabled() && getSttReady();
@@ -58,21 +59,36 @@ export function stopMicIconPolling() {
 export async function handleMicPress() {
     const { micBtn } = getElements();
 
+    // If any TTS is playing (browser or local), stop it instead of recording.
+    // In conversation mode too: the server cuts her turn the way a barge-in
+    // does (chat-wide stop -> the conversation sink) and goes on listening.
+    if (audio.isTtsPlaying() || audio.isLocalTtsPlaying()) {
+        audio.stop(true, true);
+        updateMicButtonState();
+        return;
+    }
+
     // Conversation on → this press ends it; hold-to-record is suspended
     if (convoOn()) {
         setConvo('off');
         return;
     }
-
-    // If any TTS is playing (browser or local), stop it instead of recording
-    if (audio.isTtsPlaying() || audio.isLocalTtsPlaying()) {
-        audio.stop(true);
-        updateMicButtonState();
+    
+    // STT off or not ready: say why instead of doing nothing - here, on this
+    // screen only. A press is not news for the bell (every other tab and device
+    // would toast it), and a failed load already has its own row (sapphire.py).
+    const toStt = () => goTo({ view: 'settings', tab: 'stt' });
+    if (!getSttEnabled()) {
+        showActionToast('Speech-to-text is off. Turn it on in Settings › STT to talk with the mic.',
+                        'Open Settings', toStt, 'warning', 6000);
         return;
     }
-    
-    // Block recording if STT is disabled or not initialized
-    if (!getSttEnabled() || !getSttReady()) return;
+    if (!getSttReady()) {
+        const why = micBtn.dataset.sttWhy;
+        if (why) showActionToast(why, 'Open Settings', toStt, 'error', 8000);
+        else flash('The speech model is still loading. Try again in a moment.', 'info');
+        return;
+    }
 
     // Normal recording behavior
     await audio.handlePress(micBtn);

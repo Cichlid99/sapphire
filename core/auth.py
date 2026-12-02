@@ -59,10 +59,9 @@ def validate_csrf(request: Request, token: Optional[str] = None) -> bool:
 async def require_login(request: Request):
     """Dependency that requires login. Raises HTTPException if not logged in.
 
-    Three accepted auth paths, tried in order:
+    Two accepted auth paths, tried in order:
       1. Session cookie         — browser users (request.session.logged_in)
       2. Authorization: Bearer  — external integrations (named API tokens; 2026-05-21)
-      3. X-API-Key              — internal tools / legacy callers (bcrypt password hash)
     """
     from core.setup import is_setup_complete, get_password_hash
 
@@ -94,16 +93,15 @@ async def require_login(request: Request):
         if candidate:
             try:
                 from core.api_tokens import api_tokens
-                if api_tokens.verify(candidate) is not None:
+                record = api_tokens.verify(candidate)
+                # A persona key is walled to its persona at the MCP door only;
+                # anywhere else it would be a full admin key (auth scout, HDF).
+                if record is not None and (not record.get('persona')
+                                           or request.url.path == '/mcp'):
                     return True
             except Exception as e:
                 # Don't let an api_tokens fault block auth-by-other-means
                 logger.warning(f"api_tokens.verify raised: {e!r}")
-
-    # 3. X-API-Key auth (internal/tool calls, e.g. meta.py) — bcrypt password hash
-    api_key = request.headers.get('X-API-Key')
-    if api_key and stored_hash and secrets.compare_digest(api_key, stored_hash):
-        return True
 
     # Not authenticated
     if request.url.path.startswith('/api/'):
@@ -146,6 +144,24 @@ async def require_setup(request: Request):
         raise HTTPException(status_code=307, headers={"Location": "/setup"})
 
     return True
+
+
+def mint_session_cookie() -> Optional[str]:
+    """A logged-in `sapphire_session` cookie value, as /login would stamp it -
+    for this machine's own browser (the browser plugin's self-login switch).
+    It dies with the password like any other. None before setup."""
+    import json
+    from base64 import b64encode
+    from itsdangerous import TimestampSigner
+    from core.setup import get_password_hash
+    from core.api_fastapi import _get_session_secret
+    stored = get_password_hash()
+    if not stored:
+        return None
+    import config
+    data = {'logged_in': True, 'pw': stored[:29], 'username': getattr(config, 'AUTH_USERNAME', 'user')}
+    signed = TimestampSigner(str(_get_session_secret())).sign(b64encode(json.dumps(data).encode('utf-8')))
+    return signed.decode('utf-8')
 
 
 def get_client_ip(request: Request) -> str:

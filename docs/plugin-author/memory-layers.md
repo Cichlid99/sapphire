@@ -46,7 +46,7 @@ Your source of truth stays yours. The palace holds a copy keyed by your
 
 | Field | Required | Meaning |
 |---|---|---|
-| `key` | yes | Lowercase identifier — letters, digits, underscores only (must be a valid Python identifier, so no hyphens). Unique across plugins; the first registrant wins. The reserved core layers (`self`, `events`, `entities`, `knowledge`, `goals`) are refused. |
+| `key` | yes | Lowercase identifier — letters, digits, underscores only (must be a valid Python identifier, so no hyphens). Unique across plugins; the first registrant wins. The reserved core layers (`self`, `events`, `entities`, `knowledge`, `goals`, `daily`) are refused. |
 | `label` | no | Display name (tab, chips). Defaults to the key, title-cased. |
 | `icon` | no | Emoji for the tab and flyout entry. |
 | `description` | no | One line shown in the AI's search tool description and on your tab. |
@@ -82,7 +82,7 @@ def note_changed(note, scope='default'):
                    source=note.path, fields={'tags': note.tags})
 ```
 
-The API (`plugins/mindpalace/tools/layer_api.py`):
+The API (`core/plugins/mindpalace/tools/layer_api.py`, imported as `plugins.mindpalace.tools.layer_api`):
 
 - `save(content, layer, scope='default', label=None, fields=None, source=None)` → `(chunk_id, message)`. Full pipeline: inline embedding, FTS, entity-mention weaving. One ledger line per call — use for single items, not loops.
 - `bulk_save(items, layer, scope='default')` → `(ids, message)`. One transaction, embeddings deferred to the background sweep, **one** ledger summary line. Use this for syncs.
@@ -167,14 +167,14 @@ ledger lines.
 - **Lazy imports only.** `from plugins.mindpalace.tools import layer_api` at module top-level breaks under load-order changes and when Mind Palace is disabled. Inside the function, wrapped in try/except: always safe.
 - **Don't write the palace DB directly.** `layer_api` is the contract; raw SQL against `mind.db` will break across palace versions and skips the ledger, weaving, and FTS.
 - **`writable: false` still lets users edit.** The web tab lets the user delete/favorite your mirrored chunks — your next sync should tolerate missing rows (idempotent re-save by `source`).
-- **Sign after every edit** (`python tools/sign_plugin.py <your-plugin>`) like any plugin.
+- **Signing** works like any plugin: yours ships unsigned with unsigned plugins allowed; only keyholders re-sign after edits ([Signing](signing.md)).
 
 ## Reference for AI
 
 MEMORY LAYERS (plugin-declared Mind Palace layers):
-- Manifest: `capabilities.memory_layers` = [{key, label?, icon?, description?, librarian? (default false), writable? (default false), mode? ('mirror' only)}]. Key: lowercase valid identifier (no hyphens), unique across plugins, first registrant wins; reserved keys refused: self, events, entities, knowledge, goals. Registered at plugin load, unregistered at unload/disable; the AI's tool schemas update live both ways.
-- Requires the `mindpalace` plugin. Import lazily INSIDE functions: `from plugins.mindpalace.tools import layer_api` wrapped in try/except ImportError — never at module top level.
-- API (`plugins/mindpalace/tools/layer_api.py`):
+- Manifest: `capabilities.memory_layers` = [{key, label?, icon?, description?, librarian? (default false), writable? (default false), mode? ('mirror' only)}]. Key: lowercase valid identifier (no hyphens), unique across plugins, first registrant wins; reserved keys refused: self, events, entities, knowledge, goals, daily. Registered at plugin load, unregistered at unload/disable; the AI's tool schemas update live both ways.
+- Requires the `mindpalace` plugin. Import lazily INSIDE functions: `from plugins.mindpalace.tools import layer_api` wrapped in try/except ImportError — never at module top level. The ImportError is real: with Mind Palace switched off the module refuses to import, so a mirror never lands in the palace database under the other engine.
+- API (`core/plugins/mindpalace/tools/layer_api.py`; import name stays `plugins.mindpalace...`):
   - `save(content, layer, scope='default', label=None, fields=None, source=None) -> (chunk_id|None, message)` — full pipeline (inline embedding, FTS, entity weaving), one ledger line per call; single items only, never loops.
   - `bulk_save(items, layer, scope='default') -> (ids, message)` — items = [{'content', 'label'?, 'fields'?, 'source'?}]; one transaction, embeddings deferred to the background sweep, ONE ledger summary line; empty/over-length items skipped and counted; very large batches are cut off by a runaway backstop.
   - `delete_by_source(layer, source, scope='default') -> (count, message)` — reconciliation primitive; cleans graph edges; one ledger line.
@@ -182,4 +182,4 @@ MEMORY LAYERS (plugin-declared Mind Palace layers):
   - `sync_note(layer, summary, scope='default', detail=None) -> bool` — one ledger line for an out-of-band event; one per sync run maximum.
 - Invariants: layer_api writes ONLY registered plugin layers (the palace's own layers are fenced); content capped at 512 chars per chunk; ledger etiquette = one line per sync run, never per item; plugin disabled => layer goes dark (rows kept, hidden from every read path) and re-enable relights; deleting a scope deletes its plugin-layer rows.
 - Scope: read the chat's memory scope via `core.chat.function_manager.scope_memory.get()`; on error return None and disable — never fall back to 'default'.
-- Never write mind.db directly; re-sign after any edit (`python tools/sign_plugin.py <plugin>`).
+- Never write mind.db directly. Signing: third-party = no plugin.sig + unsigned plugins allowed; keyholders re-sign after edits (signing.md).

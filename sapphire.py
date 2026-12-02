@@ -5,7 +5,16 @@ import time
 import signal
 import threading
 import subprocess
+import errno
 from pathlib import Path
+
+# One Sapphire per user/ (2026-10-16): a bare `python sapphire.py` takes the
+# instance lock itself; under main.py the runner already holds it and says so
+# ("v2:<pid>"). A runner from before the lock moved (a bare pid) holds only the
+# old file, so the child takes the new lock itself (hunt 20).
+if __name__ == "__main__" and not os.environ.get('SAPPHIRE_INSTANCE_LOCK', '').startswith('v2:'):
+    from core.single_instance import acquire_or_exit as _acquire_or_exit
+    _instance_lock = _acquire_or_exit(Path(__file__).parent, who='sapphire.py')
 
 # Windows: Set event loop policy before ANY asyncio usage (imports like FastAPI trigger it)
 if sys.platform == 'win32':
@@ -20,6 +29,14 @@ if sys.platform == 'win32':
 os.environ.setdefault("TIKTOKEN_CACHE_DIR",
                       str(Path(__file__).parent / "user" / "cache" / "tiktoken"))
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+# Hugging Face serves a large file two ways. The newer one (xet) talks to a
+# second server and, when that server cannot be reached, hangs for minutes
+# with no timeout of ours (a first Whisper download: 19 minutes at 0%,
+# 2026-11-24). The classic path times out in seconds and is plenty fast for a
+# model fetched once, so it is the default for every hub call in this process
+# and its children. The downloads a person waits on go through core/hf_fetch.py,
+# which still tries xet second. setdefault: a user's own choice wins.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 # Windows MAX_PATH safety: HuggingFace's cache nests ~120 chars deep under the
 # profile dir and overflows 260 with a long username. Must be set HERE, before
 # the TTS server spawns with a copy of this env — it used to live in
@@ -39,16 +56,28 @@ logger = logging.getLogger(__name__)
 _restart_requested = False
 _shutdown_requested = False
 
+def _switches_closing():
+    """A provider switch this exit cuts short is not a failed one: its pick is
+    kept and runs again at the next boot (core/provider_switch.py). Only sets
+    a flag: safe from a signal handler."""
+    try:
+        from core import provider_switch
+        provider_switch.closing()
+    except Exception:
+        pass
+
 def request_restart():
     """Signal that a restart has been requested."""
     global _restart_requested
     _restart_requested = True
+    _switches_closing()
     logger.info("Restart requested - will exit with code 42")
 
 def request_shutdown():
     """Signal that a clean shutdown has been requested."""
     global _shutdown_requested
     _shutdown_requested = True
+    _switches_closing()
     logger.info("Shutdown requested")
 
 # Bootstrap user files before any modules try to load them
@@ -107,8 +136,8 @@ class VoiceChatSystem:
         self._processing_lock = threading.Lock()
         self._web_active_count = 0  # Ref-counted wakeword suppression during web UI activity
         self._web_active_stamp = 0.0  # last inc time -- TTL guard against stranded counts (N3)
-        # Conversation mode (v3): ephemeral per-session flag + audio-session handle.
-        # NOT persisted — resets on restart. See enter/exit_conversation_mode.
+        # Conversation mode (v3): live flag + audio-session handle. The switch's
+        # last choice persists as CONVERSATION_LAST_MODE (ConversationManager.resume).
         self.conversation_mode_enabled = False
         self.conversation_session = None
         self.conversation_source = None      # "local" | "browser" | None
@@ -120,6 +149,8 @@ class VoiceChatSystem:
 
         # Initialize TTS via provider system
         self.tts_server_manager = None
+        self._kokoro_gen = 0                  # bumped by every Kokoro start/stop: a fetch thread spawns only for its own generation
+        self._kokoro_lock = threading.Lock()
         tts_provider = getattr(config, 'TTS_PROVIDER', 'none')
         # Legacy compat: if TTS_PROVIDER missing but TTS_ENABLED is true, assume kokoro
         if tts_provider == 'none' and getattr(config, 'TTS_ENABLED', False):
@@ -165,12 +196,30 @@ class VoiceChatSystem:
         logger.info("Agent manager initialized")
 
         # Load plugins (hooks, voice commands, tools, etc.)
+        _plugins_scanned = False
         try:
             from core.plugin_loader import plugin_loader
             plugin_loader.scan(function_manager=self.llm_chat.function_manager)
+            _plugins_scanned = True
         except Exception as e:
             logger.critical(f"Plugin loader failed — ALL plugins unavailable: {e}", exc_info=True)
-            self._plugin_load_error = str(e)
+            try:
+                plugin_loader.report_load_error({
+                    'plugin': 'plugins', 'title': 'Plugins did not load',
+                    'error': f"The plugin loader failed, so no plugin is running (memory and tools included): {e}",
+                    'hint': 'see the log, then restart'})
+            except Exception:
+                pass
+
+        # Personas from before "a scope a persona doesn't name is off": write
+        # down what they had (once per personas file). Needs the plugins'
+        # scopes, so not on a boot where the loader itself failed.
+        if _plugins_scanned:
+            try:
+                from core.personas import persona_manager
+                persona_manager.pin_absent_scopes()
+            except Exception as e:
+                logger.error(f"Persona scope pin failed (tried again next boot): {e}")
 
         # Re-derive proxy env now that plugins have registered their
         # direct hosts (register_direct_hosts): the boot stamp ran
@@ -207,11 +256,14 @@ class VoiceChatSystem:
                 for _i in _pl._plugins.values()
                 if _i.get("loaded") and isinstance(_i.get("manifest", {}).get("essential"), str)
             }
+            _groups = {}      # group string -> alternates, none of which loaded
             for _name, _info in _pl._plugins.items():
                 _ess = _info.get("manifest", {}).get("essential")
                 if not _ess or _info.get("loaded"):
                     continue
-                if isinstance(_ess, str) and _ess in _loaded_groups:
+                if isinstance(_ess, str):
+                    if _ess not in _loaded_groups:
+                        _groups.setdefault(_ess, []).append(_name)
                     continue  # An alternate in the same group carries the load
                 self._missing_essential_plugins.append(_name)
                 # verify_msg is a STATUS, not a failure: a disabled plugin with
@@ -226,9 +278,53 @@ class VoiceChatSystem:
                 logger.critical(
                     f"ESSENTIAL PLUGIN NOT LOADED: '{_name}' — reason: {reason}. "
                     f"Sapphire is running in degraded mode. Fix: re-sign the plugin "
-                    f"(python tools/sign_plugin.py plugins/{_name}) or set ALLOW_UNSIGNED_PLUGINS=true."
+                    f"(python tools/sign_plugin.py core/plugins/{_name}) or set ALLOW_UNSIGNED_PLUGINS=true."
                 )
                 print(f"\n{'='*60}\nSAPPHIRE WARNING: Essential plugin '{_name}' did not load ({reason})\nRunning in degraded mode — memory/core tools unavailable.\n{'='*60}\n", flush=True)
+                # The boot-toast lane is what the UI actually shows (the event
+                # below has no consumer, row 19, 2026-10-16).
+                try:
+                    if not any(e.get('plugin') == _name for e in _pl._load_errors):
+                        _pl.report_load_error({
+                            'plugin': _name,
+                            'error': f"essential plugin did not load ({reason}); memory/core tools are unavailable",
+                            'hint': f"python tools/sign_plugin.py core/plugins/{_name}, or ALLOW_UNSIGNED_PLUGINS=true, then restart",
+                        })
+                except Exception:
+                    pass
+            for _group, _names in _groups.items():
+                # A whole group off is ONE failure, not one "re-sign the plugin"
+                # per alternate: for the memory pair it is nearly always a
+                # choice (classic turned off before the palace existed), and
+                # the fix is a switch, not a signature (hunt 2026-11-01, A7).
+                self._missing_essential_plugins.extend(_names)
+                _rows = {n: _pl._plugins[n] for n in _names}
+                _titles = " and ".join(r["manifest"].get("short_name") or n for n, r in _rows.items())
+                # Blocked, not chosen: scan already marks a blocked plugin
+                # enabled=False, so the signal is its verify_msg or a load
+                # error row (hunt of the hunt 2026-11-01, H10).
+                _broken = [n for n, r in _rows.items()
+                           if r.get("verify_msg") not in (None, "verified")
+                           or any(e.get("plugin") == n for e in _pl._load_errors)]
+                if _broken:
+                    _why = "; ".join(f"{n}: {r.get('verify_msg') if r.get('verify_msg') not in (None, 'verified') else 'load failed'}"
+                                     for n, r in _rows.items() if n in _broken)
+                    _err = f"No {_group} engine loaded ({_why}); memory tools are unavailable"
+                    _hint = (f"python tools/sign_plugin.py core/plugins/{_broken[0]}, or "
+                             "ALLOW_UNSIGNED_PLUGINS=true, then restart")
+                    logger.critical(f"ESSENTIAL GROUP NOT LOADED: {_group} — {_why}. Sapphire is running in degraded mode.")
+                    print(f"\n{'='*60}\nSAPPHIRE WARNING: no {_group} engine loaded ({_why})\nRunning in degraded mode — memory tools unavailable.\n{'='*60}\n", flush=True)
+                else:
+                    _err = f"No {_group} engine is on: {_titles} are both off, so Sapphire has no memory"
+                    _hint = "Settings › Plugins turns one on (only one runs at a time)"
+                    logger.warning(f"{_err}. {_hint}.")
+                try:   # keyed by the group, not a member's id (classic's id IS the group word)
+                    _key = f"{_group} engine"
+                    if not any(e.get('plugin') == _key for e in _pl._load_errors):
+                        _pl.report_load_error({'plugin': _key, 'error': _err, 'hint': _hint,
+                                               'title': f"No {_group} engine is running"})
+                except Exception:
+                    pass
             if self._missing_essential_plugins:
                 try:
                     from core.event_bus import publish, Events
@@ -296,11 +392,14 @@ class VoiceChatSystem:
         # the disabled plugin's provider — user sees "voice was working,
         # I disabled an unrelated plugin, now silent" with no log line.
         # subsystem-integrity scout 2026-05-07 #1.
+        # The callbacks ENQUEUE a switch job (core/provider_switch.py,
+        # 2026-10-22): they fire inside settings._lock, where a switch that
+        # persists would deadlock, and a job gets a notification row.
         try:
             from core.settings_manager import settings as _settings
-            _settings.register_reload_callback('TTS_PROVIDER', self.switch_tts_provider)
-            _settings.register_reload_callback('STT_PROVIDER', self.switch_stt_provider)
-            _settings.register_reload_callback('EMBEDDING_PROVIDER', self.switch_embedding_provider)
+            from core import provider_switch
+            for _key in ('TTS_PROVIDER', 'STT_PROVIDER', 'EMBEDDING_PROVIDER'):
+                _settings.register_reload_callback(_key, provider_switch.enqueue(_key))
             logger.info("Provider reload callbacks registered (TTS/STT/EMBEDDING)")
         except Exception as _e:
             logger.warning(f"Failed to register provider reload callbacks: {_e}")
@@ -338,13 +437,13 @@ class VoiceChatSystem:
     def _cleanup_orphaned_rag(self):
         """Remove RAG scopes for chats that no longer exist."""
         try:
-            from plugins.memory.tools import knowledge_tools as knowledge
+            from core import documents
             # include_hidden: boot always comes up vault-sealed, so the plain
             # list omits vaulted chats — treating them as orphans would DELETE
             # their RAG documents. A sweep that deletes must never run blind.
             chat_names = [c["name"] for c in
                           self.llm_chat.session_manager.list_chat_files(include_hidden=True)]
-            knowledge.cleanup_orphaned_rag_scopes(chat_names)
+            documents.sweep_orphans(chat_names)
         except Exception as e:
             logger.warning(f"RAG orphan cleanup failed: {e}", exc_info=True)
 
@@ -537,8 +636,8 @@ class VoiceChatSystem:
                 # the replay ring is never read in production, so it was
                 # guaranteed-invisible (negspace N7, 2026-08-31).
                 from core.plugin_loader import plugin_loader as _pl_boot
-                _pl_boot._load_errors.append({
-                    "plugin": "wakeword",
+                _pl_boot.report_load_error({
+                    "plugin": "wakeword", "title": "Wake word did not start",
                     "error": ("Wake word init failed -- Sapphire booted DEAF. "
                               "Check the wakeword model / settings, then "
                               "re-toggle wake word."),
@@ -548,6 +647,7 @@ class VoiceChatSystem:
         
         self.whisper_recorder = WhisperRecorder()
         self.whisper_client = NullWhisperClient()
+        self.stt_why = None          # words for why STT is down (None = off, or still loading)
 
     def stop_components(self):
         if hasattr(self, 'wake_detector') and self.wake_detector:
@@ -589,7 +689,12 @@ class VoiceChatSystem:
                 self.wake_detector = RealWakeWordDetector(model_name=config.WAKEWORD_MODEL)
                 self.wake_detector.set_audio_recorder(self.wake_word_recorder)
                 self.wake_detector.set_system(self)
-                self.wake_word_recorder.start_recording()
+                # The same check as the resume branch above: without it a mic
+                # that did not open read as "Wake word listening" on a deaf
+                # Sapphire, and every Easy setup starts cold (hunt 2026-11-15).
+                ok = self.wake_word_recorder.start_recording()
+                if ok is False or getattr(self.wake_word_recorder, 'stream', None) is None:
+                    raise RuntimeError("the microphone did not open")
                 self.wake_detector.start_listening()
                 logger.info("Wakeword hot-started successfully")
                 return True
@@ -744,7 +849,10 @@ class VoiceChatSystem:
         if isinstance(self.wake_detector, NullWakeWordDetector):
             return
         try:
-            self.wake_word_recorder.start_recording()
+            # Settled: the conversation's stream may still be releasing the
+            # device. A False here used to pass as success - deaf, shown ON.
+            if not self.wake_word_recorder.start_recording_settled():
+                raise RuntimeError("the microphone did not reopen")
             self.wake_detector.start_listening()
         except Exception as e:
             logger.error(f"[CONV] wakeword restore failed ({e}); hard reset via toggle_wakeword")
@@ -827,16 +935,27 @@ class VoiceChatSystem:
         """Hot-swap STT provider at runtime."""
         if not provider_name or provider_name == 'none':
             from core.stt.stt_null import NullAudioRecorder
+            self.stt_why = None          # off by choice: nothing failed
             if not isinstance(self.whisper_client, NullWhisperClient):
                 logger.info("STT stopped, unloading provider")
                 self._quiesce_recorder()
-                self.whisper_client = NullWhisperClient()
+                old, self.whisper_client = self.whisper_client, NullWhisperClient()
+                self._close_stt(old)
                 self.whisper_recorder = NullAudioRecorder()
             return True
 
         try:
             logger.info(f"Hot-loading STT provider: {provider_name}")
-            self.whisper_client = get_stt_provider(provider_name)
+            old, self.whisper_client = self.whisper_client, get_stt_provider(provider_name)
+            self._close_stt(old)
+            self.stt_why = None
+            if isinstance(self.whisper_client, NullWhisperClient):
+                # The registry fell back to the null client (the reason is its
+                # last_error, which the caller says): nothing was switched to, so
+                # no microphone is opened and no hook hears of a provider that
+                # never came up. The log used to say "switched" here (2026-11-24).
+                logger.warning(f"STT provider {provider_name} did not start; speech-to-text stays off")
+                return True
             # Ensure real recorder if switching from disabled (not needed for router)
             from core.stt.stt_null import NullAudioRecorder
             if provider_name == 'sapphire_router':
@@ -866,6 +985,14 @@ class VoiceChatSystem:
             self.whisper_recorder = _NullRec()
             self._publish_stt_fallback_event(provider_name, e)
             return False
+
+    @staticmethod
+    def _close_stt(old):
+        """A replaced provider ends what it runs (Whisper's worker). It waits for a
+        transcription in flight, so it never holds up the new one's first word."""
+        close = getattr(old, 'close', None)
+        if close:
+            threading.Thread(target=close, name='stt-close', daemon=True).start()
 
     def toggle_stt(self, enabled: bool):
         """Legacy compat — maps to switch_stt_provider. Persists STT_PROVIDER."""
@@ -930,14 +1057,21 @@ class VoiceChatSystem:
 
     def _start_kokoro_server(self, base_dir):
         """Start Kokoro TTS subprocess if not already running."""
-        if self.tts_server_manager and self.tts_server_manager.is_running():
-            return
+        self.kokoro_why = None      # why it was left off this time (a failed model download), for the switch that waits
+        if self.tts_server_manager:
+            if self.tts_server_manager.is_running():
+                return
+            # A manager whose child is between death and respawn: stop it (that
+            # joins its monitor) before building another, or two monitors fight
+            # over the port for good (row 11, 2026-10-16).
+            self.tts_server_manager.stop()
+            self.tts_server_manager = None
         tts_script = base_dir / "core" / "tts" / "tts_server.py"
         if not tts_script.exists():
             logger.warning(f"Kokoro server script not found: {tts_script}")
             return
         tts_port = getattr(config, 'TTS_SERVER_PORT', 5012)
-        if kill_process_on_port(tts_port):
+        if kill_process_on_port(tts_port, owner=str(tts_script)):
             logger.info(f"Cleaned up orphaned TTS process on port {tts_port}")
         logger.info("Starting Kokoro TTS server...")
 
@@ -977,19 +1111,56 @@ class VoiceChatSystem:
                     logger.debug(f"CPU thread auto-tune skipped: {e}")
             return env
 
-        self.tts_server_manager = ProcessManager(
-            script_path=tts_script, log_name="kokoro", base_dir=base_dir,
-            env_callback=_env_callback,
-        )
-        self.tts_server_manager.start()
-        self.tts_server_manager.monitor_and_restart(check_interval=10)
-        # Don't block startup — Kokoro server loads model in subprocess.
-        # KokoroTTSProvider.generate() handles connection errors gracefully
-        # if the server isn't ready yet. Brief sleep to let the process bind the port.
-        time.sleep(1)
+        def _spawn():
+            self.tts_server_manager = ProcessManager(
+                script_path=tts_script, log_name="kokoro", base_dir=base_dir,
+                env_callback=_env_callback,
+            )
+            self.tts_server_manager.start()
+            self.tts_server_manager.monitor_and_restart(check_interval=2)   # her voice: back within seconds of a restart
+            # Don't block startup — Kokoro server loads model in subprocess.
+            # KokoroTTSProvider.generate() handles connection errors gracefully
+            # if the server isn't ready yet. Brief sleep to let the process bind the port.
+            time.sleep(1)
+
+        # The model (330 MB), its config and the default voice are fetched HERE,
+        # in the parent, under a progress row in the notification center: the
+        # worker is a subprocess with no line to it, and a first boot on a slow
+        # line looked like Kokoro never coming up (user report 2026-10-20). Off
+        # the boot thread so the web UI comes up meanwhile; a stop or a provider
+        # switch during the download wins (the generation moved on). Everything
+        # cached, the usual boot: spawn at once, as before.
+        from core.tts import kokoro_files
+        need = kokoro_files.missing()
+        if not need:
+            _spawn()
+            return
+        with self._kokoro_lock:
+            self._kokoro_gen += 1
+            gen = self._kokoro_gen
+
+        def _fetch_then_spawn():
+            ok = kokoro_files.fetch(need)
+            with self._kokoro_lock:
+                if gen != self._kokoro_gen:
+                    logger.info("Kokoro start abandoned: the provider changed during the model download")
+                    return
+                if not ok:
+                    # No worker: it would fetch the same files itself, with no row,
+                    # restarted forever by its monitor. The reason is said once, on
+                    # the download's row, and to whoever waits on the switch.
+                    self.kokoro_why = kokoro_files.last_error or "its voice model could not be downloaded"
+                    logger.warning("Kokoro not started: its files did not download")
+                    return
+                _spawn()
+
+        logger.info(f"Kokoro files to fetch before the worker starts: {', '.join(need)}")
+        threading.Thread(target=_fetch_then_spawn, name='kokoro-fetch', daemon=True).start()
 
     def _stop_kokoro_server(self):
-        """Stop Kokoro subprocess if running."""
+        """Stop Kokoro subprocess if running, and void a model fetch still in flight."""
+        with self._kokoro_lock:
+            self._kokoro_gen += 1
         if self.tts_server_manager:
             self.tts_server_manager.stop()
             self.tts_server_manager = None
@@ -1000,7 +1171,10 @@ class VoiceChatSystem:
         flag them and wait (bounded) so the engine's finally lands its row and
         counters instead of leaving a dangling user message. 2026-09-15."""
         llm = getattr(self, 'llm_chat', None)
-        if llm is None or not getattr(llm, 'any_streaming', lambda: False)():
+        if llm is None:
+            return
+        llm.closing = True      # begin_stream refuses new turns (inbox, cadence, continuity) from here on
+        if not getattr(llm, 'any_streaming', lambda: False)():
             return
         n = llm.cancel_streams()
         logger.info(f"Shutdown: cancelled {n} live turn(s), waiting up to {timeout}s for their writes")
@@ -1060,6 +1234,11 @@ class VoiceChatSystem:
         logger.info(f"Switching TTS provider to: {provider_name}")
         base_dir = Path(__file__).parent.resolve()
         ok = self._init_tts_provider(provider_name, base_dir)
+        try:    # a voice plugin's model server runs only while its voice is the one in use
+            from core.plugin_loader import plugin_loader
+            plugin_loader.sync_voice_services(provider_name if ok else 'none')
+        except Exception as e:
+            logger.warning(f"Voice plugin services not synced: {e}")
         if ok and provider_name and provider_name != 'none':
             try:
                 self._apply_initial_chat_settings()
@@ -1100,6 +1279,7 @@ class VoiceChatSystem:
         error_messages = {
             'file': "File creation error",
             'speech': "No speech heard",
+            'stt_failed': "Speech recognition failed. The bell says why.",
             'recording': "Recording error",
             'processing': "Processing error",
             # New keys mapped from recorder.last_failure_reason. These
@@ -1110,6 +1290,16 @@ class VoiceChatSystem:
             'save_failed': "Could not save audio file.",
         }
         self.tts.speak(error_messages.get(error_type, "Error"))
+
+    def _landed_in_room(self):
+        """Whether a wake turn's words went to an open chat room (the landing
+        chat) rather than to her."""
+        try:
+            from core.chat.history import landing_chat
+            from core import rooms
+            return rooms.is_room(landing_chat(self.llm_chat.session_manager))
+        except Exception:
+            return False
 
     def process_llm_query(self, query, skip_tts=False, voice_turn=False):
         """Blocking turn for the non-streaming doors.
@@ -1176,6 +1366,11 @@ class VoiceChatSystem:
                         logger.warning(
                             "[VOICE] active chat changed during the turn "
                             "(vault eviction) — reply withheld from TTS")
+                    elif self._landed_in_room():
+                        # The words went into an open room as the person's line:
+                        # the answer is the room's note ("Posted to the room..."),
+                        # never speech. The seats speak their own turns (hunt 21).
+                        logger.info("[VOICE] wake line landed in a room — the seats answer, nothing spoken here")
                     else:
                         self.tts.speak(response_text)
                 return response_text
@@ -1205,17 +1400,24 @@ class VoiceChatSystem:
         return None
 
     def _publish_stt_fallback_event(self, provider_name, exc):
-        """Emit CONTINUITY_TASK_ERROR when STT fell back to null — mirrors the
-        wakeword pattern in init_components so the UI can surface 'STT silently
-        deaf' instead of lying that it's enabled. H7 fix 2026-04-22."""
+        """A notification when STT fell back to null, so the UI surfaces 'STT
+        silently deaf' instead of lying that it's enabled (H7 fix 2026-04-22).
+        The words also stay on stt_why: the mic button says them when pressed."""
+        if isinstance(exc, ImportError):
+            why = "its Python package isn't installed"
+        else:
+            try:
+                from core.hf_words import why as hf_why
+                why = hf_why(exc)
+            except Exception:
+                why = str(exc)
+            why = why.removeprefix("Failed to initialize STT model: ") or "it failed to load"
+        self.stt_why = (f"Speech-to-text couldn't start ({why}). Pick the engine again in "
+                        f"Settings › STT to retry, or pick another one.")
         try:
-            from core.event_bus import publish, Events
-            publish(Events.CONTINUITY_TASK_ERROR, {
-                "task": "STT",
-                "error": f"STT provider '{provider_name}' failed to initialize "
-                         f"({type(exc).__name__}: {exc}). Sapphire fell back to null "
-                         f"— check provider config and reinitialize via settings.",
-            })
+            from core import notify
+            notify.notify("Speech-to-text couldn't start", 'error', self.stt_why, source='stt',
+                          go={'view': 'settings', 'tab': 'stt'}, key='stt-down')
         except Exception:
             pass
 
@@ -1228,6 +1430,15 @@ class VoiceChatSystem:
             logger.info(f"Initializing STT provider: {provider}")
             try:
                 self.whisper_client = get_stt_provider(provider)
+                self.stt_why = None
+                if isinstance(self.whisper_client, NullWhisperClient):
+                    # The registry fell back to null (offline with no model,
+                    # a broken CUDA, a missing package): say so - it used to
+                    # read "Speech model loading..." forever (hunt 21).
+                    from core.stt.providers import stt_registry
+                    self._publish_stt_fallback_event(
+                        provider, getattr(stt_registry, 'last_error', None) or RuntimeError("it failed to load"))
+                    return True     # an ear is never worth the app: chat stays up, and Settings can fix it
                 # Router/API providers don't need local mic — audio comes via browser
                 if provider == 'sapphire_router':
                     from core.stt.stt_null import NullAudioRecorder
@@ -1254,12 +1465,12 @@ class VoiceChatSystem:
                 logger.error(f"STT provider '{provider}' not available: {e}")
                 self.whisper_client = NullWhisperClient()
                 self._publish_stt_fallback_event(provider, e)
-                return False
+                return True
             except RuntimeError as e:
                 logger.error(f"Failed to initialize STT provider '{provider}': {e}")
                 self.whisper_client = NullWhisperClient()
                 self._publish_stt_fallback_event(provider, e)
-                return False
+                return True
         else:
             logger.info("STT disabled - skipping initialization")
 
@@ -1275,9 +1486,16 @@ class VoiceChatSystem:
             # can block, or it resurrects a child systemd already SIGTERMed
             # (KillMode=control-group) and the unit hangs in stop-sigterm.
             ("TTS server", lambda: self.tts_server_manager and self.tts_server_manager.stop()),
+            ("STT worker", lambda: self._close_stt(self.whisper_client)),
             ("live turns", self._drain_live_turns),
+            # what still WAITS in the chats' inboxes is dropped with notice (each door's on_drop fires)
+            ("inbox", lambda: __import__('core.chat.inbox', fromlist=['shutdown']).shutdown()),
+            # before the plugins go: their drivers let go of what they started
+            ("device presence", lambda: __import__('core.devices.presence', fromlist=['stop']).stop()),
+            ("device health", lambda: __import__('core.devices.health', fromlist=['stop']).stop()),
             ("plugin services", _pl.stop_all_services),
             ("plugin daemons", _pl.stop_all_daemons),
+            ("plugin tools", _pl.stop_all_tools),
             ("agents", lambda: hasattr(self, 'agent_manager') and self.agent_manager and self.agent_manager.shutdown()),
             ("voice components", self.stop_components),
             ("cadence organ", lambda: __import__('core.cadence', fromlist=['stop']).stop()),
@@ -1308,16 +1526,62 @@ def run():
     def handle_shutdown_signal(signum, frame):
         global _shutdown_requested
         _shutdown_requested = True
+        _switches_closing()
     
     signal.signal(signal.SIGINT, handle_shutdown_signal)
     if hasattr(signal, 'SIGTERM'):
         signal.signal(signal.SIGTERM, handle_shutdown_signal)
     if hasattr(signal, 'SIGHUP'):
         signal.signal(signal.SIGHUP, handle_shutdown_signal)
+    if hasattr(signal, 'SIGBREAK'):
+        signal.signal(signal.SIGBREAK, handle_shutdown_signal)   # Windows: the launcher's graceful stop
+
+    # Another server already LISTENS on the web port: say so now, before a
+    # whole boot (bots logging in, schedulers arming, Kokoro) that could only
+    # end at the bind (hunt 21). A port merely lingering from the last run's
+    # connections (no listener) is left to the bind's own wait.
+    try:
+        from core.single_instance import bind_listener, is_port_taken, port_holder, EXIT_ANOTHER_INSTANCE
+        try:
+            bind_listener(config.WEB_UI_HOST, config.WEB_UI_PORT).close()
+        except OSError as _e:
+            _who = port_holder(config.WEB_UI_PORT) if is_port_taken(_e) else ''
+            if _who:
+                logger.error(f"Port {config.WEB_UI_PORT} is already taken by {_who}. Not starting: stop that "
+                             f"program or change WEB_UI_PORT.")
+                return EXIT_ANOTHER_INSTANCE
+    except Exception as e:
+        logger.debug(f"early port probe skipped: {e}")
+
+    # An unreadable settings file: she runs on defaults and refuses every save
+    # (core/settings_manager.py corrupt_error) - and says so, every boot, until
+    # it is fixed or reset (hunt 21: the wizard came back, the port and SSL
+    # changed, and every change vanished at the next restart, all silently).
+    try:
+        from core.settings_manager import settings as _sm_boot
+        if _sm_boot.corrupt_error:
+            from core import notify
+            notify.notify("Settings file can't be read", 'error', _sm_boot.corrupt_error, source='settings',
+                          key='settings-corrupt', go={'view': 'settings', 'tab': 'system'})
+    except Exception as e:
+        logger.debug(f"settings-corrupt notice skipped: {e}")
+    # The same for her saved keys and passwords: never written over, said every
+    # boot, with a button that starts fresh (the old file is kept beside it).
+    try:
+        from core.credentials_manager import credentials as _creds_boot
+        from core import notify
+        notify.register_repair('credentials-fresh', _creds_boot.start_fresh)
+        if _creds_boot.corrupt_error:
+            notify.notify("Saved keys can't be read", 'error', _creds_boot.corrupt_error, source='settings',
+                          key='credentials-corrupt', action={'repair': 'credentials-fresh', 'label': 'Start fresh'})
+    except Exception as e:
+        logger.debug(f"credentials-corrupt notice skipped: {e}")
     
     # Auto-detect timezone if unset (upgrades skip setup wizard)
+    # 'UTC' is also the DEFAULT, so it only means "unset" when the person
+    # never saved it: someone who picked UTC had it replaced at every boot.
     _tz = getattr(config, 'USER_TIMEZONE', '') or ''
-    if not _tz or _tz == 'UTC':
+    if not _tz or (_tz == 'UTC' and 'USER_TIMEZONE' not in getattr(settings, '_user', {})):
         try:
             _tz_name = None
             # Read /etc/localtime symlink (Linux) — gives proper IANA name
@@ -1369,6 +1633,10 @@ def run():
         # Inject system into FastAPI app
         set_system(voice_chat, restart_callback=request_restart, shutdown_callback=request_shutdown)
 
+        # Conversation mode comes back the way it was left (local here; a browser tab resumes itself)
+        threading.Thread(target=voice_chat.get_conversation_manager().resume,
+                         daemon=True, name='conv-resume').start()
+
         # Continuity - scheduled autonomous tasks
         from core.continuity import ContinuityScheduler, ContinuityExecutor
         continuity_executor = ContinuityExecutor(voice_chat)
@@ -1381,6 +1649,24 @@ def run():
         from core import cadence as _cadence
         _cadence.start(voice_chat)
 
+        # a chat room's seat chats whose room or seat is gone (core/rooms.py)
+        try:
+            from core import rooms as _rooms
+            _rooms.sweep()
+        except Exception as e:
+            logger.warning(f"room seat-chat sweep failed: {e}")
+
+        # The Sapphire Launcher's LLM joins Auto, first, the first boot it is seen
+        from core import launcher_llm
+        launcher_llm.adopt_in_background()
+
+        # The setup wizard's picks that a restart cut short mid-download run again
+        try:
+            from core import provider_switch
+            provider_switch.resume()
+        except Exception as e:
+            logger.warning(f"picks left by a restart were not picked up: {e}")
+
         # Wire scheduler into plugin loader for plugin schedule tasks
         from core.plugin_loader import plugin_loader
         plugin_loader.set_scheduler(continuity_scheduler)
@@ -1389,9 +1675,40 @@ def run():
         from core.updater import updater as app_updater
         app_updater.start_background_checker()
 
+        # Plugin Spotlight: the store's featured list, checked about once a day (never with the store off)
+        try:
+            from core.routes.store import start_spotlight_refresher
+            start_spotlight_refresher()
+        except Exception as e:
+            logger.warning(f"spotlight refresher not started: {e}")
+
         # Scheduled backups (daily at 3am)
         from core.backup import backup_manager
         backup_manager.start_scheduler()
+
+        # Devices whose things come and go (a keyboard is plugged in): their
+        # drivers are kept told. A fault here must never stop the start.
+        try:
+            from core.devices import presence as _presence
+            _presence.start()
+            from core.devices import glass as _glass
+            _glass.start()                   # screens follow their chat's name and scene
+        except Exception as e:
+            logger.error(f"Device presence did not start: {e}", exc_info=True)
+        # Is each device reachable: one keeper believes online or offline.
+        try:
+            from core.devices import health as _health
+            _health.start()
+            from core.devices import engine as _dev_engine
+            _dev_engine.retell()          # the device tools' descriptions name the fleet
+        except Exception as e:
+            logger.error(f"Device health did not start: {e}", exc_info=True)
+        # Devices with storage are backup targets: the 3am run ships to them.
+        try:
+            from core.devices import storage as _dev_storage
+            _dev_storage.register()
+        except Exception as e:
+            logger.error(f"Device backup targets did not register: {e}", exc_info=True)
 
         # Dev mode: auto-reload plugins on file changes
         import os
@@ -1412,6 +1729,9 @@ def run():
         spice_set_manager.start_file_watcher()
         logger.info("Spice set file watcher started")
 
+        from core import gpu_status
+        gpu_status.start_background()   # can this torch see the card? (Status page, voice tabs, log)
+
         # Display clickable URL for user
         protocol = 'https' if config.WEB_UI_SSL_ADHOC else 'http'
         host_display = 'localhost' if config.WEB_UI_HOST in ('0.0.0.0', '127.0.0.1') else config.WEB_UI_HOST
@@ -1422,8 +1742,6 @@ def run():
         BLACK = '\033[30m'
         BOLD = '\033[1m'
         RESET = '\033[0m'
-        print(f"\n{CYAN_BG}{BLACK}{BOLD} * SAPPHIRE IS NOW ACTIVE: {url} {RESET}\n")
-
         # SOCKS boot probe — late on purpose: plugin scan is done, so the
         # load_errors toast lane exists for a dead-proxy warning.
         from core.socks_proxy import start_boot_probe
@@ -1431,8 +1749,30 @@ def run():
 
         logger.info(f"Sapphire is running. Starting uvicorn server...")
 
-        # Run uvicorn - this blocks until shutdown
-        # Using a thread so we can still check for restart signals
+        # Bind the web port HERE, in the main thread, before the banner. uvicorn
+        # binding inside its daemon thread died with a swallowed SystemExit on a
+        # taken port, and the rest of her kept running headless on the same
+        # user/ as the instance that had the port (the twin, 2026-10-16).
+        from core.single_instance import (bind_when_free, is_port_taken, is_addr_not_ready,
+                                          port_holder, EXIT_ANOTHER_INSTANCE, EXIT_CONFIG)
+        try:
+            web_sock = bind_when_free(config.WEB_UI_HOST, config.WEB_UI_PORT, log=logger.warning)
+        except OSError as e:
+            if is_addr_not_ready(e):
+                # Not a config error: exit 44 told systemd never to restart, so a
+                # VPN that came up a minute late kept her down for good.
+                logger.error(f"Address {config.WEB_UI_HOST} is still not up: {e}. Exiting so the runner retries.")
+                return 1
+            if is_port_taken(e):
+                who = port_holder(config.WEB_UI_PORT)
+                logger.error(f"Port {config.WEB_UI_PORT} is already taken{' by ' + who if who else ''}: "
+                             f"another Sapphire is probably running at {url}. Not starting a second one.")
+                return EXIT_ANOTHER_INSTANCE
+            logger.error(f"Cannot listen on {config.WEB_UI_HOST}:{config.WEB_UI_PORT}: {e}. Check WEB_UI_HOST and WEB_UI_PORT.")
+            return EXIT_CONFIG
+
+        # Run uvicorn on that socket, in a thread so the main loop can watch for
+        # restart/shutdown signals and for the server thread itself dying.
         ssl_paths = get_ssl_context()
         server_config = uvicorn.Config(
             app,
@@ -1443,20 +1783,45 @@ def run():
             ssl_keyfile=ssl_paths[1] if ssl_paths else None,
         )
         server = uvicorn.Server(server_config)
+        server_failure = []
+        server_done = threading.Event()
 
         def run_server():
-            server.run()
+            try:
+                server.run(sockets=[web_sock])
+            except BaseException as e:      # SystemExit included: uvicorn exits its thread on a bad start
+                server_failure.append(e)
+            finally:
+                server_done.set()
 
-        server_thread = threading.Thread(target=run_server, daemon=True)
+        server_thread = threading.Thread(target=run_server, daemon=True, name='uvicorn')
         server_thread.start()
 
-        # Main loop - check for restart/shutdown signals
+        # The banner waits for the server to be really up. A bad certificate or
+        # host dies in that thread: a configuration exit, not a headless run.
+        deadline = time.monotonic() + 60
+        while not server.started and not server_done.is_set() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not server.started:
+            why = server_failure[0] if server_failure else ('did not start within 60 s' if not server_done.is_set() else 'stopped before it started')
+            logger.error(f"Web server failed to start on {config.WEB_UI_HOST}:{config.WEB_UI_PORT}: {why!r}. "
+                         "Check WEB_UI_HOST, WEB_UI_PORT and the SSL certificate settings.")
+            return EXIT_CONFIG
+
+        print(f"\n{CYAN_BG}{BLACK}{BOLD} * SAPPHIRE IS NOW ACTIVE: {url} {RESET}\n")
+
+        # Main loop - check for restart/shutdown signals, and for the web server dying
         while not _restart_requested and not _shutdown_requested:
             try:
                 time.sleep(0.5)
             except KeyboardInterrupt:
                 # Windows: KeyboardInterrupt can bypass signal handler during sleep
                 _shutdown_requested = True
+            if server_done.is_set() and not _restart_requested and not _shutdown_requested:
+                # nobody asked and the web server is gone: a headless Sapphire is not a Sapphire
+                logger.error(f"Web server stopped unexpectedly: {server_failure[0]!r}" if server_failure
+                             else "Web server stopped unexpectedly")
+                return 1
 
         # Determine exit code
         if _restart_requested:
@@ -1470,6 +1835,12 @@ def run():
         server.should_exit = True
 
     finally:
+        # If stopping wedges, the watchdog dumps every thread's stack and ends
+        # the process with the code the runner expects, instead of a restart
+        # that never comes. It also covers the interpreter's own wait for
+        # non-daemon threads after this function returns.
+        from core import watchdog
+        watchdog.arm(60, lambda: 42 if _restart_requested else (0 if _shutdown_requested else 1))
         voice_chat.stop()
 
     return exit_code

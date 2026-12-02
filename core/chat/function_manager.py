@@ -38,6 +38,10 @@ scope_private:   ContextVar[bool] = ContextVar('scope_private',   default=False)
 # the same rail scopes do. Consumers read it via set at chat setup →
 # snapshot → restore in execute_function. First consumer: mindpalace metadata.
 tool_context:    ContextVar       = ContextVar('tool_context',    default=None)
+# The tool names THIS turn was given (execute_function's allowed_tools, set on
+# every lane): get_self_info's tool list. The live palette is the operator's
+# web chat, never a Discord / task / satellite turn's (hunt, 2026-10-28).
+turn_tools:      ContextVar       = ContextVar('turn_tools',      default=None)
 
 # Scope registry — single source of truth for all scope operations.
 # Only rag + private at module load; everything else added by plugin_loader.
@@ -47,6 +51,19 @@ SCOPE_REGISTRY = {
     'private':   {'var': scope_private,   'default': False,     'setting': 'private_chat'},
     'tool_context': {'var': tool_context, 'default': None,      'setting': None},
 }
+
+
+# The twelve tool categories (Krem, 2026-10-08). A tool file names one with
+# TOOL_CATEGORY = '...'; a tool overrides with its own top-level "category".
+# Not listed here → the tool's plugin name (its own group, asked for by name:
+# bitcoin, wordpress) or its module name. `meta_danger` is the label on the
+# tools that change HER - prompt, voice, model, toolset, scene; the name is
+# the warning. CATEGORY_SCOPE: the data scope a category's tools read or
+# write; a lane that closed that scope (an agent with memory_scope none)
+# sheds the whole category instead of carrying tools that answer "disabled".
+CATEGORIES = ('web', 'memory', 'knowledge', 'people', 'goals', 'files', 'system',
+              'devices', 'comms', 'media', 'meta_danger', 'agents')
+CATEGORY_SCOPE = {'memory': 'memory', 'knowledge': 'knowledge', 'people': 'people', 'goals': 'goal'}
 
 
 def set_tool_context(scopes: dict = None, **fields):
@@ -261,6 +278,25 @@ def _coerce_args(arguments, parameters):
     return arguments, None
 
 
+def _tool_load_error(plugin_name, error, hint):
+    """A plugin's tool file that would not import: on the boot-toast lane
+    (plugin_loader._load_errors, read by /api/init) as well as the bus. A bare
+    publish at boot reached no tab, so the AI just lost the tools and the
+    plugin still looked on (hunt 21)."""
+    err = {"plugin": plugin_name, "error": error, "hint": hint}
+    try:
+        from core.plugin_loader import plugin_loader
+        if not any(e.get("plugin") == plugin_name and e.get("error") == error for e in plugin_loader._load_errors):
+            plugin_loader._load_errors.append(err)
+    except Exception:
+        pass
+    try:
+        from core.event_bus import publish, Events
+        publish(Events.PLUGIN_LOAD_ERROR, err)
+    except Exception:
+        pass
+
+
 class FunctionManager:
     
     def __init__(self):
@@ -286,6 +322,16 @@ class FunctionManager:
         # a saved toolset (that's how the librarian's system toolset reaches
         # its verbs). Never filter the named-toolset path against this set.
         self._hidden_tools = set()
+        # Tool metadata (2026-10-08): function_name -> {category, writes, module,
+        # plugin}. The first thing Sapphire has ever known about a tool beyond
+        # its schema. `category` is one of CATEGORIES (a module's TOOL_CATEGORY,
+        # a tool's own top-level "category"), else the plugin's name, else the
+        # module's. A category resolves like a module name (an agent's
+        # toolset 'web, memory'), carries the scope its tools need (a lane
+        # whose scope is closed sheds them), and `writes` tells a reader from
+        # a writer (a self agent's read-only memory). Lives BESIDE the schema,
+        # like `hidden`/`network`: providers never see it.
+        self._tool_meta = {}
         # Track what was REQUESTED, not reverse-engineered
         self.current_toolset_name = "none"
         # Set when update_enabled_functions() is called with a dangling toolset
@@ -352,6 +398,8 @@ class FunctionManager:
                     settings_gate = getattr(module, 'SETTINGS_GATED', None)
                     emoji = getattr(module, 'EMOJI', '')
                     group = getattr(module, 'GROUP', None)
+                    category = getattr(module, 'TOOL_CATEGORY', None)
+                    expires = getattr(module, 'TOOL_EXPIRES', None)
 
                     if not tools or not executor:
                         logger.warning(f"Module '{module_name}' missing TOOLS or execute()")
@@ -359,6 +407,7 @@ class FunctionManager:
 
                     if available_functions is not None:
                         tools = [t for t in tools if t['function']['name'] in available_functions]
+                    self._record_tool_meta(tools, module_name, category, expires=expires)
 
                     self.function_modules[module_name] = {
                         'module': module,
@@ -418,13 +467,15 @@ class FunctionManager:
                 except Exception as e:
                     logger.error(f"Failed to load function module '{module_name}': {e}")
 
-    def register_plugin_tools(self, plugin_name: str, plugin_dir, tool_paths: list):
+    def register_plugin_tools(self, plugin_name: str, plugin_dir, tool_paths: list, expires=None):
         """Register tools from a plugin directory.
 
         Args:
             plugin_name: Plugin name for tracking
             plugin_dir: Path to plugin root directory
             tool_paths: List of relative paths to tool files (e.g., ["tools/ha.py"])
+            expires: the manifest's `tool_expires`, the default for every tool
+                here that declares none (a file's TOOL_EXPIRES comes first)
 
         Returns:
             None on success (including per-module non-fatal errors, which are
@@ -497,11 +548,18 @@ class FunctionManager:
                         mod_stub.__file__ = str(tool_path)
                         namespace = mod_stub.__dict__
                         namespace["__file__"] = str(tool_path)
-                        exec(compile(source, str(tool_path), "exec"), namespace)
                         # Install as a real module in sys.modules so future
                         # `from plugins.memory.tools import memory_tools` calls
                         # resolve to the SAME module object (no split state).
+                        # BEFORE the exec: code that looks its own module up
+                        # while it is being defined (`@dataclass` under
+                        # `from __future__ import annotations`) needs it there.
                         sys.modules[canonical_name] = mod_stub
+                        try:
+                            exec(compile(source, str(tool_path), "exec"), namespace)
+                        except BaseException:
+                            sys.modules.pop(canonical_name, None)   # a half-run module must not stay importable
+                            raise
 
                     if not namespace.get('ENABLED', True):
                         logger.info(f"Plugin tool '{module_name}' is disabled")
@@ -536,6 +594,8 @@ class FunctionManager:
                     group = namespace.get('GROUP')
                     mode_filter = namespace.get('MODE_FILTER')
                     settings_gate = namespace.get('SETTINGS_GATED')
+                    category = namespace.get('TOOL_CATEGORY')
+                    module_expires = namespace.get('TOOL_EXPIRES', expires)
 
                     # Check for function name conflicts BEFORE mutating state.
                     # A collision means mutual exclusivity by design (e.g. the
@@ -570,8 +630,10 @@ class FunctionManager:
                         'emoji': emoji,
                         'group': group,  # optional display-group (Toolsets UI merges)
                         '_plugin': plugin_name,
+                        'canonical': canonical_name,  # its sys.modules name, for shutdown()
                         'get_tools': get_tools_fn,  # settings-aware rebuilder, or None
                     }
+                    self._record_tool_meta(tools, module_name, category, plugin_name, expires=module_expires)
 
                     # Track per-tool flags (safe — conflict check passed)
                     for tool in tools:
@@ -635,16 +697,58 @@ class FunctionManager:
                             )
 
                 logger.info(f"Plugin '{plugin_name}' tool '{module_name}': {len(tools)} tools registered")
+                self._startup_tool_module(canonical_name, plugin_name)
 
             except ModuleNotFoundError as e:
                 logger.error(f"Missing dependency for plugin tool '{tool_path}': {e}")
-                from core.event_bus import publish, Events
-                publish(Events.PLUGIN_LOAD_ERROR, {
-                    "plugin": plugin_name, "error": f"Missing pip package: {e.name or e}",
-                    "hint": f"pip install {e.name}" if e.name else str(e)
-                })
+                _tool_load_error(plugin_name, f"Missing pip package: {e.name or e}",
+                                 f"pip install {e.name}" if e.name else str(e))
             except Exception as e:
                 logger.error(f"Failed to load plugin tool '{tool_path}': {e}", exc_info=True)
+                _tool_load_error(plugin_name, f"Its tools in {tool_path} failed to load: {e}",
+                                 "The plugin is on, but the AI can't use these tools until it's fixed")
+
+    @staticmethod
+    def _startup_tool_module(canonical, plugin_name):
+        """A tool module that registers something with core (a contacts
+        provider, an audit sink, a timer) does it in its optional
+        module-level on_load(), which runs every time the loader registers
+        the module: fresh, or REUSED from sys.modules. Registration at import
+        time was the bug: a module imported while its plugin was off (a lazy
+        import from a leftover thread) registered nothing, and the loader
+        then reused that silent copy for the rest of the session (hunt of
+        the hunt 2026-11-01, H2). The mirror of shutdown(). Never raises."""
+        import sys
+        fn = getattr(sys.modules.get(canonical or ''), 'on_load', None)
+        if not callable(fn):
+            return
+        try:
+            fn()
+        except Exception as e:
+            logger.warning(f"Plugin '{plugin_name}' tool module on_load() failed: {e}")
+
+    @staticmethod
+    def _shutdown_tool_module(canonical, plugin_name):
+        """A tool module that holds something (an open port, a thread, a child
+        process) lets go here, before it is dropped from sys.modules: its
+        optional module-level shutdown(). Never raises into core."""
+        import sys
+        fn = getattr(sys.modules.get(canonical or ''), 'shutdown', None)
+        if not callable(fn):
+            return
+        try:
+            fn()
+            logger.info(f"Plugin '{plugin_name}' tool module {canonical} shut down")
+        except Exception as e:
+            logger.warning(f"Plugin '{plugin_name}' tool module shutdown() failed: {e}")
+
+    def shutdown_all_plugin_tools(self):
+        """Sapphire is stopping: every plugin tool module lets go of what it holds."""
+        with self._tools_lock:
+            leaving = [(i.get('canonical'), i.get('_plugin')) for i in self.function_modules.values()
+                       if i.get('_plugin') and i.get('canonical')]
+        for canonical, plugin_name in leaving:
+            self._shutdown_tool_module(canonical, plugin_name)
 
     def unregister_plugin_tools(self, plugin_name: str):
         """Remove all tools belonging to a plugin.
@@ -655,8 +759,18 @@ class FunctionManager:
         would reuse the stale module on reload and the edits would never take
         effect. Since unregister is always called as part of a reload cycle,
         it's safe (and necessary) to drop sys.modules entries here.
+
+        Before any of that, each tool module's optional shutdown() runs (2026-10-18):
+        a module whose globals hold an open MIDI port or a player thread would
+        otherwise be orphaned by the purge, and on Windows an orphaned open
+        port blocks the next open.
         """
         import sys
+        with self._tools_lock:
+            leaving = [info.get('canonical') for info in self.function_modules.values()
+                       if info.get('_plugin') == plugin_name]
+        for canonical in leaving:                # outside the lock: a shutdown may wait on a thread
+            self._shutdown_tool_module(canonical, plugin_name)
         with self._tools_lock:
             to_remove = [name for name, info in self.function_modules.items()
                          if info.get('_plugin') == plugin_name]
@@ -675,6 +789,7 @@ class FunctionManager:
                     self._loop_warn_map.pop(fname, None)
                     self._function_module_map.pop(fname, None)
                     self._hidden_tools.discard(fname)
+                    self._meta().pop(fname, None)
 
                 self.all_possible_tools = [t for t in self.all_possible_tools
                                            if t['function']['name'] not in func_names]
@@ -882,6 +997,7 @@ class FunctionManager:
                 'emoji': emoji,
                 '_plugin': plugin_name,
             }
+            self._record_tool_meta(tools, module_name, None, plugin_name)
 
             for tool in tools:
                 fname = tool['function']['name']
@@ -937,6 +1053,7 @@ class FunctionManager:
                 self._function_module_map.pop(fname, None)
                 self._loop_warn_map.pop(fname, None)
                 self._hidden_tools.discard(fname)
+                self._meta().pop(fname, None)
 
             self.all_possible_tools = [t for t in self.all_possible_tools
                                        if t['function']['name'] not in func_names]
@@ -1055,11 +1172,110 @@ class FunctionManager:
                     t for t in self.all_possible_tools
                     if t['function']['name'] in fn_set)
 
+    # ── tool metadata: category, writes, scope ──────────────────────────────
+    def _record_tool_meta(self, tools, module_name, category=None, plugin_name='', expires=None):
+        meta = self.__dict__.setdefault('_tool_meta', {})    # fixtures build the manager bare
+        for tool in tools:
+            if not isinstance(tool, dict) or not isinstance(tool.get('function'), dict):
+                continue
+            name = tool['function'].get('name')
+            if not name:
+                continue
+            cat = str(tool.get('category') or category or plugin_name or module_name)
+            meta[name] = {'category': cat, 'writes': bool(tool.get('writes')),
+                          'module': module_name, 'plugin': plugin_name or '',
+                          'expires': self.parse_expires(tool['expires'] if 'expires' in tool else expires, name)}
+
+    @staticmethod
+    def parse_expires(raw, name=''):
+        """A tool's `expires` (or its file's TOOL_EXPIRES, its plugin's
+        `tool_expires`), as the budgeter reads it: {'after': 'never' |
+        'superseded' | N user turns, 'group', 'hint'}, or None = undeclared
+        (the global TOOL_EXPIRES_AFTER applies). Expiry only shortens what the
+        MODEL is sent of an old result (core/chat/budget.py); the stored row
+        and the transcript stay whole. Never raises: a malformed value is
+        undeclared, logged."""
+        if raw is None:
+            return None
+        try:
+            spec = dict(raw) if isinstance(raw, dict) else {'after': raw}
+            after = spec.get('after')
+            if isinstance(after, str):
+                after = after.strip().lower()
+                if after.isdigit():
+                    after = int(after)
+            if after not in ('never', 'superseded') and not (isinstance(after, int) and not isinstance(after, bool) and after > 0):
+                raise ValueError(f"after={spec.get('after')!r}")
+            return {'after': after, 'group': str(spec.get('group') or name),
+                    'hint': str(spec.get('hint') or '').strip()[:200]}
+        except Exception as e:
+            logger.warning(f"[TOOLS] '{name}': expires {raw!r} not understood ({e}) - treated as undeclared")
+            return None
+
+    def _meta(self):
+        return getattr(self, '_tool_meta', None) or {}        # fixtures build the manager bare
+
+    def tool_meta(self, name):
+        return self._meta().get(name)
+
+    def categories(self):
+        """{category: [function names]} for every tool loaded, hidden ones out
+        (a category resolves like a module: stale state never reaches it)."""
+        out = {}
+        for name, m in self._meta().items():
+            if name not in self._hidden_tools:
+                out.setdefault(m['category'], []).append(name)
+        return out
+
+    def tools_in_category(self, category, writes=None):
+        """Function names of one category; writes=False → the readers only,
+        True → the writers only (a self agent's read-only memory)."""
+        return [n for n, m in self._meta().items()
+                if m['category'] == category and n not in self._hidden_tools
+                and (writes is None or m['writes'] is writes)]
+
+    def _group_names(self, name):
+        """A category or a plugin's name → its tool names, or None. The third
+        thing a toolset word can be, after a module and a saved toolset."""
+        if not isinstance(name, str) or not name:
+            return None
+        meta = self._meta()
+        by_cat = [n for n, m in meta.items() if m['category'] == name and n not in self._hidden_tools]
+        if by_cat:
+            return by_cat
+        by_plugin = [n for n, m in meta.items() if m['plugin'] and m['plugin'] == name
+                     and n not in self._hidden_tools]
+        return by_plugin or None
+
+    def tool_scope(self, name):
+        """The data scope `name` needs, or None: its category's (CATEGORY_SCOPE),
+        else the ONE scope its plugin registered (an email tool needs email_scope),
+        else nothing - a web tool works with every scope closed."""
+        m = self._meta().get(name)
+        if not m:
+            return None
+        if m['category'] in CATEGORY_SCOPE:
+            key = CATEGORY_SCOPE[m['category']]
+            if key in SCOPE_REGISTRY or not m['plugin']:
+                return key
+            # The category's scope is not registered: the palace keeps goals
+            # and knowledge under its one memory scope, so a task that shut
+            # memory sheds those tools too (migration hunt 2026-11-01, D3).
+            if SCOPE_REGISTRY.get('memory', {}).get('plugin') == m['plugin']:
+                return 'memory'
+            return key
+        if m['plugin']:
+            own = [k for k, r in SCOPE_REGISTRY.items() if r.get('plugin') == m['plugin'] and r.get('setting')]
+            if len(own) == 1:
+                return own[0]
+        return None
+
     def resolve_tool_names(self, enabled_names: list) -> tuple:
         """THE toolset name rule — pure, no state touched (broadsword H12).
 
         `enabled_names` is what a chat/task setting carries: ["all"], ["none"],
-        [<module>], [<saved toolset>], [<unknown>] or an ad-hoc function list.
+        [<module>], [<saved toolset>], [<category or plugin>], [<unknown>] or
+        an ad-hoc function list.
         Returns (names, label, dangling):
           names    — function names the selection resolves to
           label    — what current_toolset_name would become
@@ -1079,11 +1295,16 @@ class FunctionManager:
                          if t['function']['name'] not in self._hidden_tools], "all", None)
             if one == "none":
                 return ([], "none", None)
+            # A saved toolset wins over a module of the same name (a set the
+            # person named "web" used to be silently replaced by the module).
+            if toolset_manager.toolset_exists(one):
+                return (list(toolset_manager.get_toolset_functions(one)), one, None)
             if one in self.function_modules:
                 return ([n for n in self.function_modules[one]['available_functions']
                          if n not in self._hidden_tools], one, None)
-            if toolset_manager.toolset_exists(one):
-                return (list(toolset_manager.get_toolset_functions(one)), one, None)
+            group = self._group_names(one)          # a category, or a plugin by name (2026-10-08)
+            if group is not None:
+                return (group, one, None)
             # Single-name input that's NOT a known toolset / module → a dangling
             # reference (deleted toolset, plugin removed, stale chat settings).
             # "none" is safe-by-default; the caller surfaces the bad name.
@@ -1096,32 +1317,50 @@ class FunctionManager:
         out = set()
         for name in extras or []:
             try:
-                if name in self.function_modules:
+                if toolset_manager.toolset_exists(name):     # saved set first, as in resolve_tool_names
+                    fn_names = toolset_manager.get_toolset_functions(name)
+                elif name in self.function_modules:
                     # same hidden rule as a module named as THE toolset
                     fn_names = [n for n in self.function_modules[name]['available_functions']
                                 if n not in self._hidden_tools]
-                elif toolset_manager.toolset_exists(name):
-                    fn_names = toolset_manager.get_toolset_functions(name)
+                elif self._group_names(name) is not None:
+                    fn_names = self._group_names(name)
                 else:
-                    logger.warning(f"extra_toolsets: '{name}' is no known module/toolset — skipped")
+                    logger.warning(f"extra_toolsets: '{name}' is no known module/toolset/category — skipped")
                     continue
                 out |= set(fn_names) - have - out
             except Exception as e:
                 logger.warning(f"extra_toolsets '{name}' union failed: {e}")
         return out
 
-    def resolve_tools(self, toolset_name, extra_toolsets=None):
+    def resolve_tools(self, toolset_name, extra_toolsets=None, add_tools=None, drop_tools=None,
+                      closed_scopes=None):
         """READ-ONLY tool schemas for a toolset setting + extras: the same
         names as the live setter would enable, then the mode filter and the
         settings gate. None when nothing resolves. Used by every lane that
-        must not mutate the manager (stream-brain chats, ExecutionContext)."""
-        if (not toolset_name or toolset_name == "none") and not extra_toolsets:
+        must not mutate the manager (stream-brain chats, ExecutionContext).
+        add_tools / drop_tools: function NAMES taken off, then put on, before
+        the filters - a lane's own rule about single tools. DROP FIRST: a lane
+        that names a tool in both means "whatever the toolset said, THIS one
+        is on" (a `self` agent drops every memory tool and adds the read set;
+        add-then-drop erased the adds and the agent ran memory-less, 2026-10-08).
+        closed_scopes: scope keys ('memory', 'email', ...) the lane has shut;
+        a tool whose scope (tool_scope) is among them is shed - the lean agent
+        carried nine tools that could only answer "scope disabled"."""
+        if (not toolset_name or toolset_name == "none") and not extra_toolsets and not add_tools:
             return None
         names, _label, dangling = self.resolve_tool_names([toolset_name] if toolset_name else ["none"])
         if dangling:
             logger.warning(f"resolve_tools: toolset '{dangling}' does not exist — no tools")
         want = set(names)
         want |= self._extra_names(extra_toolsets, want)
+        want -= set(drop_tools or ())
+        want |= set(add_tools or ())
+        if closed_scopes:
+            shed = {n for n in want if self.tool_scope(n) in closed_scopes}
+            if shed:
+                logger.info(f"resolve_tools: {len(shed)} tool(s) shed, their scope is closed here: {sorted(shed)}")
+                want -= shed
         tools = [t for t in self.all_possible_tools if t['function']['name'] in want]
         tools = self._apply_settings_gate(self._apply_mode_filter(tools))
         return tools or None
@@ -1216,10 +1455,14 @@ class FunctionManager:
         Used by execute_function() to coerce arg types. Reads the internal
         (pre-mode-filter) list so the schema is found even when the executing
         tool isn't in the current mode-filtered view."""
-        for tool in self._enabled_tools:
-            fn = tool.get('function', {})
-            if fn.get('name') == function_name:
-                return fn.get('parameters')
+        # The operator's set first, then every registered tool: a background
+        # lane (task, Discord, a non-active chat) runs tools that are not in
+        # the operator's live toolset, and skipped arg coercion for them.
+        for tools in (self._enabled_tools, getattr(self, 'all_possible_tools', ())):
+            for tool in tools:
+                fn = tool.get('function', {})
+                if fn.get('name') == function_name:
+                    return fn.get('parameters')
         return None
 
     def has_network_tools_enabled(self) -> bool:
@@ -1247,11 +1490,11 @@ class FunctionManager:
                                   if t['function']['name'] not in self._hidden_tools])
         elif self.current_toolset_name == "none":
             expected_count = 0
+        elif toolset_manager.toolset_exists(self.current_toolset_name):
+            expected_count = len(toolset_manager.get_toolset_functions(self.current_toolset_name))
         elif self.current_toolset_name in self.function_modules:
             expected_count = len([n for n in self.function_modules[self.current_toolset_name]['available_functions']
                                   if n not in self._hidden_tools])
-        elif toolset_manager.toolset_exists(self.current_toolset_name):
-            expected_count = len(toolset_manager.get_toolset_functions(self.current_toolset_name))
         
         mode = self._get_current_prompt_mode()
 
@@ -1322,6 +1565,11 @@ class FunctionManager:
         # False, "endpoint", or anything else — network access, blocked
         return False, f"Tool '{function_name}' requires network access and is blocked in this private chat. Inform the user."
 
+    def tool_plugin(self, function_name: str):
+        """The plugin that owns a tool, or None (a core tool, or unknown)."""
+        info = self.function_modules.get(self._function_module_map.get(function_name) or '')
+        return (info or {}).get('_plugin') or None
+
     def _get_plugin_settings_for(self, function_name: str):
         """Get plugin settings for a function, or None if it's not a plugin tool."""
         module_name = self._function_module_map.get(function_name)
@@ -1336,7 +1584,21 @@ class FunctionManager:
         except Exception:
             return None
 
-    def execute_function(self, function_name, arguments, scopes=None, allowed_tools=None, executor_snapshot=None):
+    def execute_function(self, function_name, arguments, scopes=None, allowed_tools=None, executor_snapshot=None,
+                         with_success=False):
+        """_execute_function with this turn's tool names in `turn_tools` for the
+        call's duration (get_self_info reads them), reset after so they never
+        outlive it into an unrelated call on the same thread."""
+        token = turn_tools.set(frozenset(allowed_tools)) if allowed_tools is not None else None
+        try:
+            return self._execute_function(function_name, arguments, scopes, allowed_tools,
+                                          executor_snapshot, with_success)
+        finally:
+            if token is not None:
+                turn_tools.reset(token)
+
+    def _execute_function(self, function_name, arguments, scopes=None, allowed_tools=None, executor_snapshot=None,
+                          with_success=False):
         """Execute a function using the mapped executor.
 
         scopes: optional dict to re-apply ContextVars before execution.
@@ -1347,15 +1609,22 @@ class FunctionManager:
                        current enabled_tools (prevents race conditions on plugin reload).
         executor_snapshot: optional dict of {name: executor} captured at stream start.
                            Prevents reload from yanking executor mid-chat.
+        with_success: when True, returns (result, success) instead of the bare
+                      result - for a tool that runs another tool and must not
+                      report a failure as a success (device drivers).
         """
+        def _ret(value, ok):
+            return (value, ok) if with_success else value
+
         if scopes:
             restore_scopes(scopes)
 
         start_time = time.time()
 
         # Validate function was available when sent to LLM (snapshot)
-        # or is currently enabled (fallback)
-        check_names = set(allowed_tools) if allowed_tools else self.get_enabled_function_names()
+        # or is currently enabled (fallback). An EMPTY snapshot is a turn that
+        # was given no tools - it must never fall back to the operator's live set.
+        check_names = set(allowed_tools) if allowed_tools is not None else self.get_enabled_function_names()
         if function_name not in check_names:
             logger.warning(f"Function '{function_name}' called but not enabled. Enabled: {check_names}")
             # Make the error LLM-actionable. The old terse message ("not currently
@@ -1373,14 +1642,14 @@ class FunctionManager:
                 f"Either call one of the available tools, or respond directly to the user without tools."
             )
             self._log_tool_call(function_name, arguments, result, time.time() - start_time, False)
-            return result
+            return _ret(result, False)
 
         # Privacy mode check
         allowed, error_msg = self._check_privacy_allowed(function_name)
         if not allowed:
             logger.info(f"Function '{function_name}' blocked by privacy mode: {error_msg}")
             self._log_tool_call(function_name, arguments, error_msg, time.time() - start_time, False)
-            return error_msg
+            return _ret(error_msg, False)
 
         logger.info(f"Executing function: {function_name}")
 
@@ -1393,7 +1662,7 @@ class FunctionManager:
             if type_err:
                 logger.warning(f"Arg type coercion failed for '{function_name}': {type_err}")
                 self._log_tool_call(function_name, arguments, type_err, time.time() - start_time, False)
-                return type_err
+                return _ret(type_err, False)
 
         # pre_execute hook — plugins can mutate arguments or skip execution
         from core.hooks import hook_runner, HookEvent
@@ -1408,7 +1677,7 @@ class FunctionManager:
             if exec_event.skip_llm:
                 result = exec_event.result or "Execution skipped by plugin."
                 self._log_tool_call(function_name, arguments, result, time.time() - start_time, True)
-                return result
+                return _ret(result, True)
 
         # Execute tool
         result = None
@@ -1419,7 +1688,7 @@ class FunctionManager:
             logger.error(f"No executor found for function '{function_name}'")
             result = f"The tool {function_name} is recognized but has no execution logic."
             self._log_tool_call(function_name, arguments, result, time.time() - start_time, False)
-            return result
+            return _ret(result, False)
 
         try:
             # For plugin tools, inject plugin settings (4th arg) + credentials (5th arg)
@@ -1457,6 +1726,10 @@ class FunctionManager:
         execution_time = time.time() - start_time
         if result is None:
             result = "(no output)"
+        # widget markers survive only if core's builders made them: a marker
+        # written in a web page or an email is the outside drawing in her chat
+        from core.ui_markers import only_minted
+        result = only_minted(result)
 
         self._log_tool_call(function_name, arguments, result, execution_time, success)
 
@@ -1467,7 +1740,7 @@ class FunctionManager:
                 result=result, config=config
             ))
 
-        return result
+        return _ret(result, success)
 
     def _load_tool_history(self):
         """Load tool history from disk. Disabled - legacy debug feature."""

@@ -1,6 +1,6 @@
 # Plugin Tools
 
-Plugin tools are registered with the function manager and the AI calls them like any built-in tool. The format is the same across all plugins (see `plugins/memory/tools/` for examples of core tools, or `plugins/email/tools/` for a plugin tool).
+Plugin tools are registered with the function manager and the AI calls them like any built-in tool. The format is the same across all plugins (see `core/plugins/memory/tools/` for examples of core tools, or `core/plugins/email/tools/` for a plugin tool).
 
 For simple tool creation without a full plugin, see [TOOLMAKER.md](../TOOLMAKER.md).
 
@@ -60,14 +60,32 @@ def execute(function_name, arguments, config, plugin_settings=None, credentials=
 
 ### Required Exports
 
+Strictly, only `TOOLS` (or a `get_tools()` function) and `execute()` are required. The rest are optional: `ENABLED` defaults to true, `TOOL_CATEGORY` to your plugin's name.
+
 | Export | Type | Description |
 |--------|------|-------------|
 | `ENABLED` | bool | Whether tool is active |
 | `EMOJI` | str | Display icon |
-| `AVAILABLE_FUNCTIONS` | list | Function names this file provides |
+| `AVAILABLE_FUNCTIONS` | list | Function names this file provides. It is a filter: a tool in `TOOLS` whose name is not in this list is not registered, and nothing is logged. Add every tool to both |
 | `TOOLS` | list | OpenAI-compatible function schemas |
+| `TOOL_CATEGORY` | str | The category of every tool in this file (one of the twelve below, or your plugin's own name). A tool overrides with its own `"category"` flag. Missing → your plugin's name: your tools stand alone as a group, asked for by name |
 | `execute()` | function | Dispatcher — returns `(message, success)` |
 | `get_tools()` | function | *Optional.* Returns `TOOLS`-shaped schemas built from current settings — enables [dynamic descriptions](#dynamic-tool-descriptions) |
+| `on_load()` | function | *Optional.* Called every time the loader registers the module: at boot, on enable, on reload, and when it reuses a copy already in `sys.modules`. Register with core here (a contacts provider, an audit sink, a timer), never at import time: a module imported while its plugin is off must do nothing. An exception is logged, never raised into core |
+| `shutdown()` | function | *Optional.* Called when the plugin is disabled, reloaded or uninstalled, and when Sapphire stops, before the module is dropped from `sys.modules`: let go of what the module holds (an open port, a thread, a child process). Must not call tools. An exception is logged, never raised into core |
+| `GROUP` | str | *Optional.* Display group in the Toolsets picker: files with the same `GROUP` merge under one heading (the Mind Palace's tool files all say `'Mind Palace'`). Display only — categories and toolsets are unaffected |
+| `MODE_FILTER` | dict | *Optional.* `{"monolith": [names], "assembled": [names]}` — a listed tool is offered only while the chat's prompt is in a mode whose list names it. Tools not named in any `MODE_FILTER` list are unaffected (see `functions/meta.py`) |
+| `SETTINGS_GATED` | dict | *Optional.* `{func_name: "CORE_SETTING_KEY"}` — the tool is **invisible** (not merely refused) while that core setting (`config.<KEY>`) is falsy; read per request. Core settings only, not your plugin's own settings: for those, build the list in `get_tools()` |
+
+**Categories** — the words an agent's toolset is made of (`toolset: 'web, files'`), the groups of the
+Toolsets picker, and the scope a tool needs: `web` · `memory` · `knowledge` · `people` · `goals` ·
+`files` · `system` · `devices` · `comms` · `media` · `meta_danger` · `agents`. `memory`, `knowledge`,
+`people` and `goals` tools need that scope; a lane that closed it (an agent with `memory_scope: none`)
+sheds them instead of carrying tools that answer "scope disabled". A tool in any other category is
+assumed to need the ONE scope its plugin registered, if it registered exactly one (an `email` tool
+needs `email_scope`). `meta_danger` is for tools that change *Sapphire herself* — prompt, voice,
+model, toolset, scene — the name is the warning. Pick the plain truth; a plugin that fits nowhere
+uses its own name (`bitcoin`, `wordpress` do).
 
 ### Manifest Declaration
 
@@ -76,6 +94,8 @@ def execute(function_name, arguments, config, plugin_settings=None, credentials=
   "tools": ["tools/my_tool.py"]
 }
 ```
+
+`"tool_expires": "never"` at the manifest's top level keeps every tool of the plugin whole in what the model is sent, whatever the user's setting (the memory plugins do this: what she recalls is who she is). A tool's own `expires` still wins. Tools registered at runtime (MCP servers, `register_dynamic_tools`) declare nothing unless their dict carries `"expires"`, so the user's setting applies to them. A result whose tool is no longer loaded is never shortened.
 
 ---
 
@@ -88,6 +108,9 @@ Inside each tool's schema dict:
 | `is_local` | bool/str | — (unset) | Locality declaration: `True` = touches only this machine or the LAN, `"endpoint"` = calls an external API, `False` = network required. **This flag gates private chats**: in a private chat only `is_local: True` tools run; `False`/`"endpoint"` are refused with a message to the AI, and an *unset* flag is refused too unless the user opts in (Settings > Privacy → allow unflagged tools). Declare it honestly on every tool |
 | `network` | bool | `false` | UI labeling: marks the tool as network-dependent so toolset lists and system status can show a "network tools" indicator. Informational — it doesn't block or route anything |
 | `hidden` | bool | `false` | Hide from the Toolsets UI and from `all`/module/custom selection. The tool still registers and executes; a saved toolset that names it resolves it normally. For internal verbs (e.g. gated sub-agent tools) that would clutter the picker |
+| `category` | str | the file's `TOOL_CATEGORY` | This tool's category when it differs from the file's (`run_command` is `system` in a `files` file) |
+| `writes` | bool | `false` | The tool changes something — saves, deletes, sends, runs, acts. Readers leave it off. A `self` agent with read-only memory gets the `memory` category's readers and not its writers; this flag is how it tells |
+| `expires` | str/int/dict | the file's `TOOL_EXPIRES`, else the manifest's `tool_expires`, else the user's *Old tool results leave her view* setting (off by default) | When an old result of this tool is shortened to one line in what the model is sent (the chat still shows all of it). `"never"`; `3` = after 3 of the person's turns; `{"after": "superseded", "group": "my-view", "hint": "my_look to read it again"}` = as soon as a later result of any tool in the same group exists (a page view replaced by the next one). The stub keeps the result's first line, so put what it was (a URL, a title) there. `hint` tells her how to get it back. The live turn is never shortened unless it alone would overflow |
 
 ```python
 TOOLS = [{
@@ -120,8 +143,52 @@ def execute(function_name, arguments, config):
 - `ci.for_chat(raw)` is the one resize (EXIF-upright, ≤1536px, JPEG); `ci.contact_sheet(list_of_raw)` the one numbered grid. Don't write your own.
 - `ci.resolve(source)` understands `img:<id>`, `doc:<N>` (Mind Palace library image), an absolute path, or an `http(s)` URL (fetched through `core.net`, 20MB cap). Raises `ci.ImageError` with a user-readable message.
 - **Many pictures, one image**: show the model ONE contact sheet and keep the individuals as handles — `h = ci.stash(raw)` stores the bytes in the chat's image store now (same table, vault, cascade and route as every tool image; `visible=False` so the vision window never replays it) and returns `img:<id>`. Name the handle in your numbered text (`3. title — img:abc.jpg`) so she can look again (`memory_view_image(image_id=)`) or `memory_save_image` any one of them. Never cache image bytes anywhere else.
-- Tiles for the user without spending model tokens: append ONE marker, `<!--GALLERY:{"title": "…", "items": [{"handle": "img:<id>", "full": "<lightbox url>", "title": "…", "page": "<source url>"}, ...]}-->`. Tiles with a `handle` are served from the store (vault-aware, offline); an item may carry `thumb` instead for a URL you already serve. Items render as a numbered row — number them the same way as your sheet. The older array forms (`[{thumb, full, title, page}]`, `["url", …]`) still render. Browser-facing external image URLs go through `ci.proxied(url)` — the browser never hot-links a third party. The marker is stripped from the model's copy.
+- Tiles for the user without spending model tokens: ONE gallery marker, built by `ci.gallery(...)` (below). Core keeps only markers it made: a tool result is stripped of any `<!--GALLERY:…-->` that core did not mint, because a web page or an email could otherwise draw tiles in the chat. A hand-written marker vanishes without an error. Tiles with a `handle` are served from the store (vault-aware, offline); an item may carry `thumb` instead for a URL you already serve. Tiles load only from Sapphire's own routes or `ci.proxied(url)`; the browser never hot-links a third party. Items render as a numbered row, so number them the same way as your sheet. The marker is stripped from the model's copy.
 - **All of the above in one call**: `images, tail = ci.gallery(title, entries, view=True)` — `entries` in sheet order, each `{raw, title, page, full?, thumb?, show?, stash?}`. It stashes every `raw` (sets `entry['handle']`), builds the marker and the sheet (or the one image), and returns her pixels plus the note-and-marker tail. Write your own numbered lines with the handles in hand and return `ci.result(text + "\n" + tail, images)` when `images` is non-empty, else the plain string. `stash: False` + `thumb` = a row you already serve (library); `thumb` alone = the fallback tile when the stash refuses. The web image search, the library query and the local-folder view all ride it — don't hand-roll a fourth.
+
+## Returning Files
+
+A tool that wants the user to have a file (a song, an export, a recording) serves it from one of its own [routes](routes.md) and appends ONE marker line to its result:
+
+```python
+from core import attachments
+
+def execute(function_name, arguments, config):
+    row = attachments.marker("Copper Light", [
+        {"url": "/api/plugin/my-plugin/song/ab12.mp3", "name": "copper-light.mp3"},
+        {"url": "/api/plugin/my-plugin/song/ab12.mid", "name": "copper-light.mid"},
+    ])
+    return "Saved Copper Light.\n" + row, True
+```
+
+- The chat renders the marker as a row under the tool result: audio files (`mp3`, `wav`, `ogg`, `oga`, `m4a`, `flac`) get a player, every file gets a download button named by `name`. The player fetches nothing until play is pressed.
+- **URLs are your own plugin routes only** (`/api/plugin/<name>/...`). `attachments.marker` raises `ValueError` on anything else, and the browser renderer drops it too. A tool result can carry text from the open web, so the marker can never point the browser at a third party.
+- The marker is UI-only. It stays in history for the browser and is stripped from every copy the model reads, so say in plain words what you saved. Up to 12 files per marker.
+- The same marker works in the text of a turn your plugin starts itself (see [Starting a turn yourself](#starting-a-turn-yourself)). The row then shows on that message.
+- Serve the bytes with a `FileResponse` so seeking works, and keep them where the user's data lives (`user/plugin_state/<name>_*`). Files outside the chat database are not covered by a private chat's vault, so refuse to write them when `scope_private` is set.
+
+## Slowing a runaway tool
+
+A tool schema may carry a top-level `"loop_warn_after": N` (and an optional `"loop_warn_message"`). When the model calls that tool N or more times in one user turn, the message is added to the result it reads, to stop a spiral (an image tool regenerating forever). The flag never reaches the LLM API.
+
+## Starting a turn yourself
+
+A plugin that has something for the chat outside a tool call — a daemon's result, a device's take, a finished background job — puts it in the chat's **inbox** and the AI answers it as a turn of its own, in order, as soon as she has finished writing whatever she is on now (a streaming-TTS tail is cut over, not waited for). A machine's item waits its turn — through a busy chat, a locked database, even a vault lock (it is held in memory until the unlock) — and is dropped only when the chat is **gone**, when it was queued while the chat was *private* and the chat is public by the time it would run (privacy rolls downhill), when its `ttl` passed, when the user took it out, or on a restart. Each of those calls your `on_drop(why)` with `item.drop_kind` set (`gone`, `privacy`, `stale`, `removed`, `restart`, `unreachable`), so you can leave your own record where that is right — never for `privacy`/`gone`/`sealed`. No browser needs to be open.
+
+```python
+from core.chat import inbox
+
+inbox.tell(chat_name, "Take 3 is in: 42 notes, 9.8 s.",
+           source='my-plugin',
+           header_line=inbox.header('My plugin', 'take', 'a recording finished'),
+           speak='speakers')          # or 'browser', or None for text only
+```
+
+- `header_line` is the one line above your text that says who wrote it and that the user did not type it — `[My plugin (take) — a recording finished; not typed by the user]`. Every door that isn't the user typing leads with one (agents, satellites, MIDI, phone calls); use `inbox.header(who, kind, what)` so yours reads the same.
+- `inbox.ask(chat, text, source, timeout=...)` is the same door when you need her reply back as the return value (it blocks until she answers or the timeout passes).
+- Returns from a machine never fold with each other: each gets her own reply. Only the user's own typed turns fold. Don't pass `coalesce=True`.
+- Private chats take inbox items like any other (the turn runs on the chat's privacy at that moment — a private chat answers locally). `inbox.InboxRefused` is raised for a chat that does not exist, a full inbox (20 items waiting), a room seat's own chat, or an item with no text and no image: always catch it. The one door that refuses private chats is MCP (`ask`/`tell` over the network), which is not yours.
+- `core.cadence.fire_once(chat, text, ...)` is the older door that **raises `ChatBusy` instead of waiting**. Use it only when a stale result is worse than no result (a timer tick that will fire again anyway). Before 2026-10-06 every plugin used it and lost results whenever she was mid-sentence.
 
 ## Networking from Plugins
 
@@ -165,7 +232,7 @@ def execute(function_name, arguments, config):
     # ... use account-specific credentials
 ```
 
-Available scope ContextVars: `scope_rag` and `scope_private` are always present (core). The rest — `scope_email`, `scope_bitcoin`, `scope_knowledge`, `scope_memory`, `scope_people`, `scope_goal`, `scope_github`, etc. — resolve via `__getattr__` against the scope registry and only exist while the owning plugin (memory, email, bitcoin, github…) is loaded, so importing one is safe from a tool in that same plugin.
+Available scope ContextVars: `scope_rag` and `scope_private` are always present (core). The rest — `scope_email`, `scope_bitcoin`, `scope_memory`, `scope_people`, `scope_github`, etc. (`scope_knowledge` and `scope_goal` exist only under the legacy memory plugin, not under Mind Palace, the default) — resolve via `__getattr__` against the scope registry and only exist while the owning plugin (memory, email, bitcoin, github…) is loaded, so importing one is safe from a tool in that same plugin.
 
 ---
 
@@ -187,13 +254,13 @@ def _load_settings():
 Or via the plugin loader (merges with manifest defaults):
 
 ```python
-from pathlib import Path
 import json
+from core.paths import PROJECT_ROOT
 
 DEFAULTS = {"timeout": 30, "max_results": 10}
 
 def _load_settings():
-    path = Path(__file__).parent.parent.parent.parent / "user" / "webui" / "plugins" / "my-plugin.json"
+    path = PROJECT_ROOT / "user" / "webui" / "plugins" / "my-plugin.json"
     settings = DEFAULTS.copy()
     if path.exists():
         try:
@@ -203,6 +270,19 @@ def _load_settings():
             pass
     return settings
 ```
+
+### Finding the project root
+
+Import paths from `core/paths.py` — never count `.parent`s up from `__file__`:
+
+| Constant | Points at |
+|----------|-----------|
+| `PROJECT_ROOT` | The Sapphire folder (where `sapphire.py` lives) |
+| `SYSTEM_PLUGINS_DIR` | `core/plugins/` (shipped band) |
+| `USER_PLUGINS_DIR` | `user/plugins/` (user band) |
+| `PLUGIN_STATE_DIR` | `user/plugin_state/` |
+
+A counted chain that comes up one level short still lands on a real folder (`core/` or `user/`), so nothing errors; your files just quietly go to the wrong place. Standalone scripts and child-env modules that can't import `core` should walk upward until they find `sapphire.py` and use that folder as the root.
 
 ---
 
@@ -265,7 +345,7 @@ state.all()                    # entire dict
 state.clear()                  # wipe everything
 ```
 
-PluginState is thread-safe — daemon threads, continuity tasks, and API handlers can all read/write the same plugin's state concurrently without data loss.
+Each PluginState call is locked, so daemon threads, continuity tasks and API handlers can read and write the same plugin's state side by side. A read followed by a save is NOT one step: two threads doing `state.save("n", state.get("n", 0) + 1)` lose counts. For that use `state.update_with_lock(key, fn, default)`, which runs `fn(old) -> new` under the lock.
 
 ### Chat-Scoped State
 
@@ -353,10 +433,15 @@ Tools are added to toolsets and the AI calls them contextually. See [TOOLS.md](.
 
 ## Reference for AI
 
-- Tool file exports: `ENABLED`, `EMOJI`, `AVAILABLE_FUNCTIONS`, `TOOLS`, `execute(function_name, arguments, config, plugin_settings=None, credentials=None)` → `(message: str, success: bool)`. Signature is inspected — declare 3, 4, or 5 params; extras are passed only if accepted. Optional `get_tools()` returns TOOLS-shaped schemas from current settings.
+- Tool file exports: `ENABLED`, `EMOJI`, `AVAILABLE_FUNCTIONS`, `TOOLS`, `execute(function_name, arguments, config, plugin_settings=None, credentials=None)` → `(message: str, success: bool)`. Signature is inspected — declare 3, 4, or 5 params; extras are passed only if accepted. Optional `get_tools()` returns TOOLS-shaped schemas from current settings. Optional `GROUP` (Toolsets-picker display heading; same GROUP merges), `MODE_FILTER` ({monolith: [names], assembled: [names]} — listed tools only in that prompt mode), `SETTINGS_GATED` ({func: CORE_SETTING_KEY} — tool invisible while config.<KEY> is falsy). Optional `on_load()` runs each time the loader registers the module (fresh or reused from `sys.modules`): register with core there, never at import. Optional `shutdown()` runs before the module is dropped (disable, reload, uninstall, Sapphire stopping): release ports, threads, child processes; never call tools from it.
+- Files for the user: `from core import attachments`; append `attachments.marker(title, [{url, name}, ...])` to the result text. URLs must be the plugin's own routes (`/api/plugin/<name>/...`, else `ValueError`); audio renders a player, every file a download button; max 12; UI-only (stripped from the model's copy). Also valid in the text of a turn the plugin starts through the inbox.
+- Starting a turn yourself: `from core.chat import inbox; inbox.tell(chat, text, source='my-plugin', header_line=inbox.header('My plugin', kind, what), speak=None|'browser'|'speakers', on_drop=fn)` — waits its turn (busy, locked, sealed alike), own reply (no folding); dropped only for gone / privacy-downhill / ttl / removed / restart, with `item.drop_kind` saying which. `inbox.ask(...)` returns her reply. Missing chat → `inbox.InboxRefused`. `core.cadence.fire_once` raises `ChatBusy` instead of waiting — only for a result that goes stale.
 - Schema flags: `is_local` `True|False|"endpoint"` gates PRIVATE chats only (True runs; False/"endpoint" refused; unset refused unless `PRIVATE_ALLOW_UNFLAGGED_TOOLS`); `network: true` = UI "network tools" labeling only; `hidden: true` = out of the Toolsets picker but still registered and callable. No flag routes traffic.
+- Expiry (core/chat/budget.py): per-tool `"expires"`: `"never"` | N (the person's turns) | `{"after": "superseded", "group", "hint"}`; file `TOOL_EXPIRES`; manifest top-level `"tool_expires"`; else global `TOOL_EXPIRES_AFTER` (0 = never). Only the wire copy of an OLD result becomes `[<tool> result left out of your view to save room: <first line> (<n> chars). <hint>]`; stored rows and the transcript stay whole. `FunctionManager.parse_expires`, `tool_meta(name)['expires']`.
+- Tool metadata: file-level `TOOL_CATEGORY = 'web'` (one of web, memory, knowledge, people, goals, files, system, devices, comms, media, meta_danger, agents — or the plugin's own name; missing = the plugin's name), per-tool `"category"` override, per-tool `"writes": True` on anything that changes state or acts. A category resolves like a toolset word (an agent's `toolset: 'web, files'`, `extra_toolsets`), groups the Toolsets picker, and names the scope its tools need (memory/knowledge/people/goals by category; any other tool = the one scope its plugin registered). `FunctionManager.tool_meta(name)`, `categories()`, `tools_in_category(cat, writes=None)`, `tool_scope(name)`; `resolve_tools(..., closed_scopes={...})` sheds tools whose scope is closed.
 - Networking: `from core import net` — `net.get/post/put/delete/request(url, ...)` (requests-shaped), `net.session_for(url)` (pooled, lane-fixed), `net.wan_session()` (WAN lane, browser profile). Host classification is syntactic, never resolves DNS: LAN = loopback / RFC1918 / link-local / `*.local` / `*.lan` / `*.home.arpa` / single-label names / registered direct hosts → direct, redirects refused by default; WAN = everything else → proxy env when SOCKS is on. Register LAN FQDNs: `core.socks_proxy.register_direct_hosts(zero_arg_callable, owner=plugin_name)`; keyed by owner (replace-on-reregister), auto-unregistered on plugin unload.
 - `get_tools()` live refresh: re-run on settings save; only `description`/`parameters` update in place; tool names never change; add/remove needs a reload. Keep a static `TOOLS` fallback.
-- PluginState (`plugin_loader.get_plugin_state(name)`): `get/save/delete/all/clear`; thread-safe; backed by `user/plugin_state/{name}.json`.
+- PluginState (`plugin_loader.get_plugin_state(name)`): `get/save/delete/all/clear` (each call locked) + `update_with_lock(key, fn, default)` for read-modify-write; backed by `user/plugin_state/{name}.json`.
+- Paths: `from core.paths import PROJECT_ROOT, SYSTEM_PLUGINS_DIR, USER_PLUGINS_DIR, PLUGIN_STATE_DIR` — never count `.parent`s (a short chain lands on a real folder, fails silently). Scripts that can't import core: walk up to `sapphire.py`.
 - PluginChatState (`plugin_loader.get_chat_state(name)`): `put/get` (slot), `append` (returns seq), `append_many` (one transaction, all-or-none, returns seqs), `read_all`, `replace` (atomic renumber), `delete(chat[, key])`, `keys`, `get_all_chats(key)`, `meta`. Rows ride rename/vault/delete with the chat; on a hidden (sealed) chat reads return empty and writes RAISE. Rows survive a chat *clear* (register the `chat_cleared` hook to drop turn-anchored ones).
 - Scopes: `from core.chat.function_manager import scope_email` (etc.) — resolves via `__getattr__` against the scope registry; exists only while the owning plugin is loaded. `scope_rag` and `scope_private` are always present (core).

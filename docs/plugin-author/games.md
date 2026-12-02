@@ -2,7 +2,7 @@
 
 Ship a playable game as a plugin. The **Game Room** (system plugin `game-room`) is the host: it owns the Surface room, sessions, the **real chat rail** (table talk IS the chat), per-game settings, and Sapphire's sealed seat for moves. Your plugin brings the game — an engine, a board module, and one manifest declaration. Core carries zero game code; if the host is disabled, your registration just holds harmlessly.
 
-Reference implementations: **`plugins/game-holdem`** (turn game, sealed seat — ships with the app) and **game-darkhorse** (free-mount real-time game — lives in its own external repo and installs like any store plugin).
+Reference implementations: **`core/plugins/game-holdem`** (turn game, sealed seat — ships with the app) and **game-darkhorse** (free-mount real-time game — lives in its own external repo and installs like any store plugin).
 
 ## Anatomy
 
@@ -129,7 +129,7 @@ SETTINGS = [
 ]
 ```
 
-Types: `text` (+`rows`), `string`, `number`, `range` (+`min`/`max`/`step`). `tab` groups fields.
+Types: `text` (+`rows`), `string`, `number`, `range` (+`min`/`max`/`step`), `checkbox`, `select` (+`options`, `allow_custom`). `tab` groups fields.
 
 Saved values are stored per *game*, plugin-wide — a player's house rules carry across every session. They are not chat-scoped and not encrypted with a private chat, so keep conversation content out of them.
 
@@ -151,7 +151,7 @@ Every key is declared once (`gameroom_core.ROOM_KEYS`) with two independent axes
 
 - Players edit the room layer in the library sidebar (accordions Room / Cadence / Voice / Identity, pre-filled with the shipped defaults) and a game's layer in the same accordions inside that game's room sidebar, pre-filled with what the game inherits (the Voice rows join the room's own TTS accordion rather than making a second one). An edited value shows a dot and a ↺ that inherits again; typing the inherited value back is not an override. The session layer has no fields — the room's pause control writes `cadence_paused`.
 - Your engine's own `SETTINGS` keys never collide with room keys — game overrides are stored beside them under `_room`.
-- Read the resolved values from `GET play/room/effective?game=<id>&session=<chat>` (with `layers` naming which layer set each key), or in-process `gameroom_core.effective(game_id, session)` / `effective_for_chat(chat)`.
+- Read the resolved values from `GET /api/plugin/game-room/room/effective?game=<id>&session=<chat>` (with `layers` naming which layer set each key), or in-process `gameroom_core.effective(game_id, session)` / `effective_for_chat(chat)`.
 
 ## Her unprompted turns — cadence and perception
 
@@ -160,7 +160,7 @@ Inside a game room the host arms core's **cadence organ** for the session from t
 - **`turn`** games never arm — she speaks in reply to moves and messages (your seat + the chat).
 - **`event`** games poke moments: `ctx.poke("Wave 12 cleared. Castle 40/100.")`. She gets a turn no sooner than the min gap after her last one. The note is what she reads. When your moments come faster than she can answer, declare `cadence_every` in `room_defaults` (Dark Horse says 3): only every Nth poke becomes her turn, and the room's pill shows the count. Event mode has no min/max gap — every-N is its one lever (the organ keeps a fixed breath between turns). Games that don't use her declare `cadence_mode: off`. `ctx.poke(note, {force: true})` marks a terminal moment (the castle fell, the run ended) that always comes through.
 - **`timer`** games get a random gap in [min, max]; the host feeds her frames of a `<canvas>` in your stage automatically while `send_frames` is on (scaled to `frame_short_edge_px`, the last `frames_per_tick` kept). A board can deposit its own view instead: `ctx.deposit({ frames: [{data, media_type}], text })` — latest wins, taken at fire time, never persisted (the row keeps the words).
-- Her own live turn on the chat = the tick is skipped and the gap stretches; the ⏸ in the stage bar writes the session's `cadence_paused`.
+- Her own live turn on the chat = the tick is skipped and the gap stretches; the ⏸ in the stage bar writes the session's `cadence_paused`. Your turn on the session (a typed line, a board's `sendTurn`) restarts her clock once she has answered: a fresh gap from that moment, never a second line right after.
 - Leaving the room disarms and, when `session_end_summary` is on, runs her summary turn ("the session is ending — write it up in your own words") after you've gone.
 
 Depositors outside the browser use the core door: `POST /api/perception/{chat}` with `{frames, text, source}`; `GET /api/cadence/{chat}` reports the organ's state for a chat.
@@ -172,7 +172,7 @@ Loaded fresh on every room entry as an ES module from `/plugin-web/<your-plugin>
 - **Turn game** — export `renderBoard`/`renderActions`; the host owns all chrome (the real chat rail + composer, her quip strip, voice, sidebar). Helpers arrive via `ctx` — don't import the host. See `game-holdem/app/poker.js`.
 - **Free-mount** — export `{mount, unmount}`; you own the whole stage (canvas, input, your own sim loop). Server stays authoritative for setup and checkpoints. See `app/towerd.js` in the external game-darkhorse repo.
 
-`ctx` (both shapes): `api(path, method, body)` (plugin routes; the session is attached for you), `post(path, body, label)` (a MOVE on the sealed seat — busy gate, board redraw, her quip spoken), `state()`, `cfg()` (her seat), `session()`, `settings` (the session chat's settings, live), `save(patch)`, `busy()`, `esc`, `prettyCodes`, `stageInfo(html)` (one-line status in the stage bar), `showError(msg)`, `composerText()`, `draft(text)` (pre-fill the real composer — the player sends), `sendTurn({text, images, refocus})` (a real chat turn on the session, through the full pipeline), `refreshState()`, plus the cadence trio `poke(note, opts)`, `deposit({frames, text})` and `cadence()` (the organ's current state, or null).
+`ctx` (both shapes): `api(path, method, body)` (the Game Room HOST's routes, `/api/plugin/game-room/<path>`, with the session attached for you; a route of your own plugin needs a plain fetch to `/api/plugin/<yours>/…`), `post(path, body, label)` (a MOVE on the sealed seat — busy gate, board redraw, her quip spoken), `state()`, `cfg()` (her seat), `session()`, `settings` (the session chat's settings, live), `save(patch)`, `busy()`, `esc`, `prettyCodes`, `stageInfo(html)` (one-line status in the stage bar), `showError(msg)`, `composerText()`, `draft(text)` (pre-fill the real composer — the player sends), `sendTurn({text, images, refocus})` (a real chat turn on the session, through the full pipeline), `refreshState()`, plus the cadence trio `poke(note, opts)`, `deposit({frames, text})` and `cadence()` (the organ's current state, or null).
 
 **One table, one transcript.** Whatever the player typed rides the move button they click (`say` on `play/{game}/act`); Send alone is a normal chat turn. Every seat call lands on the session chat as one pair: the player's row (`↳ raise to 20 — you blinked`) and hers (fresh dealer lines, then her quip). If the player typed something and the move gave your seat no turn (a fold ends the hand), the host asks your banter set for her answer, so words at the table are always answered. Silent `_` verbs log nothing. Export `describe_action(action, args) -> str` to phrase the player's row (`'raise to 20'`); the fallback is the verb plus any `amount`. Manifest extras for the room: `stage_mode` (`side` default, `stack`, `fullscreen`), `keeps_focus: true` when your stage owns keyboard focus (the composer won't steal it back after her turn).
 
@@ -183,22 +183,100 @@ const base = new URL('./towerd', import.meta.url).pathname;
 const defs = await fetch(`${base}/defs.json`).then(r => r.json());
 ```
 
+## A WebAssembly engine on the stage
+
+A free-mount board can host a compiled engine (an emulator core, a source port). What the app gives you and what stays yours:
+
+- **It runs.** The page's CSP allows WebAssembly (`'wasm-unsafe-eval'`), and `.wasm` under `app/` is served with the right type.
+- **It is signed** (when a keyholder signs the plugin). `.wasm` files are in the signature like your code, hashed byte for byte. Build before signing, and leave no build folder inside the plugin.
+- **Her view of the screen.** The host copies the first `<canvas>` in your stage for her frames. A WebGL canvas reads back black unless it was created with `preserveDrawingBuffer: true`, so ask for that (wrap `canvas.getContext` before the engine makes its context).
+- **Keys.** Declare `keeps_focus: true` and make the engine listen on its canvas, not the window, or typing in the chat plays the game.
+- **Leaving.** `unmount` must stop the engine for real: its loop, its sound, its listeners. Build it so a second instance can start in the same page.
+- **The player's game files** (a WAD, a ROM) go in `user/game-room/library/<your game>/` through a route of your own. That folder is never backed up: the player keeps the original. Put saves somewhere else under `user/` so they are.
+- **A file the browser streams** (a film into a `<video>`, a ROM the engine fetches, a grid of thumbnails) goes through a route declared `media: true` ([Routes](routes.md)): its GETs are not rate-metered, and a `FileResponse` answers Range requests so seeking works. `game-movie-night` is the worked example: a `<video>` stage with no canvas, the board depositing its own frames and the subtitle window with `ctx.deposit`.
+
+`game-doom` (its own repository) is the worked example.
+
 ## Sessions, saves, and silent verbs
 
 - **Sessions are chats** — the chat IS the save, literally: the host writes your engine's state as a row *on the session chat* (core's chat-scoped store, key `game:<id>`), so your plugin never touches disk for state. Keep state JSON-serializable; it round-trips through JSON on every save.
 - **Saves follow the chat** — renamed with it, encrypted with it if it goes private, deleted with it. They survive your plugin moving or being renamed, but never survive changing the game `id`, so don't.
 - **Private sessions are allowed.** Mark a session chat private (🗝) and its save seals with the chat. While the vault is locked that chat is hidden: the host reads no state and refuses to write (loudly — never a silent drop), and her seat fails closed rather than playing on a fallback provider. Unlock and the table is exactly where you left it.
-- Player actions POST through the host's `play/{game}/act`. Actions prefixed `_` are **silent system verbs** (checkpoints, state syncs from real-time games): no talk line, no AI turn.
+- Player actions POST through the host's `play/{game}/act`. Actions prefixed `_` are **silent system verbs** (checkpoints, state syncs from real-time games): no talk line, no AI turn. The host strips the `_` before your engine sees the verb: send `_checkpoint`, match `checkpoint` in `apply_action`.
 - Real-time games checkpoint at natural boundaries (wave end, hand end) via a silent verb; keep snapshots small (the tower defense engine caps at 60KB).
+
+## Four things that bite
+
+- **A game that declares no nature gets her on a timer.** With no `room_defaults` in your manifest the cadence mode is `timer`: she takes an unprompted turn every 60 to 180 seconds, with a picture of the board. Declare `cadence_mode: "off"` or `"turn"` if that is wrong for your game.
+- **`entry_js` must live under `app/`**, and `tile` is a file name in `web/` (or an `app/…` path). Any other path is served from the wrong folder and the board never loads.
+- **Banter must come back as JSON.** Your `BANTER_CONTRACT` has to make her answer `{"say": "…"}`; anything else is shown as static on the line.
+- **Casting to a device screen** has a fit / stretch / cover picker beside the cast list; the list is every device with a screen, and a board that takes no frames is refused with a reason.
 
 ## Checklist
 
 1. `id` chosen and final; manifest declaration + `meta.json` + `engine.py` + board module.
-2. `python tools/sign_plugin.py <path-to-your-plugin>` — unsigned plugins are blocked by default.
+2. **A game runs only from a signed plugin.** An unsigned game plugin loads and registers (step 3's log line appears), but Game Room refuses to run its engine, even with the unsigned-plugins switch on, so its tile never plays. Running unsigned games with that switch on is planned and not there yet. Until then a third-party game needs a keyholder's signature ([Signing](signing.md), [Publishing](publishing.md)). Don't sign it yourself — a self-made key is always blocked.
 3. Restart, watch for `[GAMES] Game registered: '<id>' from '<your-plugin>'`.
-4. Tile appears in the Game Room library; sessions create, play, save, resume.
+4. Once the plugin is signed: the tile appears in the Game Room library; sessions create, play, save, resume.
 
 See [Publishing](publishing.md) to submit to the store, and [Stories](stories.md) if your idea is narrative rather than mechanical.
+
+## Cast: the stage on a board's glass
+
+A room whose stage is a canvas can be cast to a satellite with a screen that
+takes JPEG frames (the speaker board's glass): the stage bar's **cast** select
+lists such boards, and the host grabs the canvas on the board's own beat
+(`screen.fps`, 3 a second), fits it inside the glass and posts each frame to
+`POST /api/devices/{id}/screen/frame`; core paces the frames and keeps the
+newest (see devices.md, "A stream on a board's glass"). Leaving the room ends
+the cast. Your game does nothing for it: whatever it draws on `#gr-stage
+canvas` is what the board shows.
+
+## The glass: a table on a board's touch screen
+
+A turn game can be PLAYED from a satellite's touch glass with the server as
+the brain (the speaker board, firmware 0.9.0: seven places tiling the glass,
+`screen.zones` and `screen.taps` in its `/health`): the Game Room renders a
+small frame per move (`gameroom_glass.py`), every tap on the board is a move
+through the same `act` / `start` / `new-session` doors the browser uses, her
+seat plays, her lines are spoken on the board, and any open room redraws on the
+`game_state_changed` bus event. The stage bar's select reads `glass:` instead
+of `cast:` for such a game; leaving the room does not end the table (EXIT on
+the board's top place does, or a finger held on it for over a second, or half an hour untouched).
+A private session never goes on a glass. The host owns the frame and EXIT;
+export two functions and your game is on:
+
+- `glass_actions(view, mem) -> {zone: slot}` for the player's view
+  (`redact`) and `mem`, the session's own scratch the host keeps for you.
+  Zones: `top-left`, `top-right`, `bottom-left`, `bottom-right`, `bottom`,
+  `middle` (`top` is EXIT, never yours). A slot is a move
+  `{'label', 'door': 'act' | 'start' | 'new-session', 'action', 'args'}`, a
+  local change `{'label', 'set': {...}}` merged into `mem` with a redraw and
+  nothing else (poker's raise size cycles this way), or a dim place
+  `{'label', 'off': True}`. Leave a zone out and it is empty. Each label is
+  drawn small on a bar inside the hit box of its place, at the glass's edge:
+  the top row along the top edge, the bottom row along the bottom, the
+  middle's on a row across the middle place's centre, so a finger on a word
+  lands in its place and the picture keeps the room between. A `middle` you leave
+  empty is the host's TALK: the board listens and the words ride the player's
+  next `act` as `say` (poker: mid-hand), so leave it empty whenever a move
+  may carry words. The host keeps the taps honest: a press made while her seat
+  thinks (every label dim) was for a frame that is gone and is dropped, never
+  replayed on the next one; a refused move (`({'error'}, 400)`) is said on the
+  middle row; EXIT works at any moment; a move made in the browser meanwhile
+  redraws the glass and is spoken there.
+- `render_glass(draw, box, view, mem, line)`: draw the game's picture (80% of
+  the width, from the top row of labels down to the bottom row: 256x196 on the
+  speaker board) with a PIL `ImageDraw` inside `box = (x0, y0, x1, y1)`.
+  `line` is the host's own row inside that box (the middle place's label:
+  DEAL, TALK, "thinking..."), a box the same way; keep it clear. Poker puts
+  the board above it, the stacks and the pot on the line just above it, the
+  hole cards below. The default font has no suit or fraction glyphs: poker
+  draws its suits as small polygons (`_suit` in its engine) and keeps labels ASCII.
+
+Hold'em is the worked example: FOLD / CHECK or CALL n / RAISE n / ALL-IN in
+the corners, DEAL or SIT DOWN in the middle between hands, the raise size on
+the bottom; everything `off` while her seat acts.
 
 ## Reference for AI
 
@@ -210,8 +288,10 @@ GAME PLUGINS (Game Room host):
 - Rail set (recommended): view_public(state) (the table as the CHAT may see it — no hidden info; persisted with the chat) + build_ghost(view) → one line on the ghost rail every chat turn; the host mirrors chat lines (player + hers) into state['talk'] so the seat hears the table. Banter set (REST `play/{game}/banter` only): BANTER_CONTRACT, view_between(state), build_banter_msg(view). Views may omit my_name/opp_name (host fills from state['session']).
 - Board ctx: api/post/state/cfg/session/settings/save/busy/esc/prettyCodes/stageInfo/showError/composerText/draft/sendTurn/refreshState/poke(note)/deposit({frames,text})/cadence(). ONE TABLE, ONE TRANSCRIPT: the composer's text rides the clicked move (`say`); every seat call appends one pair to the session chat by name — player row `↳ <describe_action> — <say>`, her row = fresh dealer lines + her quip (banter set answers when the seat had no turn); silent `_` verbs log nothing. Optional engine `describe_action(action, args)->str`. Manifest extras: stage_mode (side|stack|fullscreen), keeps_focus.
 - Per-game settings: export SETTINGS = [{key, label, type: text(+rows)|string|number|range(+min/max/step)|checkbox|select(+options), tab?, default}]; saved per game plugin-wide (NOT chat-scoped, NOT vault-encrypted — no conversation content), arrives as cfg.
-- Cadence organ (core/cadence.py, armed by the room from the spine): turn games never arm; event games ctx.poke(note) → her turn no sooner than the min gap (every Nth poke when the spine's cadence_every > 1; poke(note, {force:true}) = terminal moment, always through); timer games = random gap in [min,max]; frames: the host captures a <canvas> stage while send_frames is on, or the board ctx.deposit({frames,text}) (core/perception.py inbox, latest wins, model-only — rows keep the words); her live turn = skip + stretch; ⏸ = session cadence_paused; leaving = disarm + session_end_summary turn. Core doors: POST /api/perception/{chat}, GET /api/cadence/{chat}.
+- Cadence organ (core/cadence.py, armed by the room from the spine): turn games never arm; event games ctx.poke(note) → her turn no sooner than the min gap (every Nth poke when the spine's cadence_every > 1; poke(note, {force:true}) = terminal moment, always through); timer games = random gap in [min,max]; frames: the host captures a <canvas> stage while send_frames is on, or the board ctx.deposit({frames,text}) (core/perception.py inbox, latest wins, model-only — rows keep the words); her live turn = skip + stretch; a player turn on the session (typed or sendTurn) restarts her clock (fresh gap after her answer); ⏸ = session cadence_paused; leaving = disarm + session_end_summary turn. Core doors: POST /api/perception/{chat}, GET /api/cadence/{chat}.
 - Room settings spine: effective(game, session) = shipped ⊕ room defaults ⊕ the game's manifest `room_defaults` ⊕ game overrides ⊕ session overrides; keys declared once in gameroom_core.ROOM_KEYS with a scope ladder + show_in (library|room — where the row renders; per-game user overrides accept only room-shown keys) (cadence_mode off|turn|event|timer — declare yours in `room_defaults` + `cadence_event` noun; cadence_every (event), cadence_min/max (timer only), cadence_paused, send_frames, frames_per_tick, frame_short_edge_px, tts_route, session_end_summary, session_prompt_piece (costume line on the system prompt), new_session_toolset, player_name/llm_primary/return_prompt). UI: the same accordions in the library sidebar (room defaults) and a game room's sidebar (the game's layer), fields pre-filled with the inherited value, dot + ↺ when overridden — no override switches; session layer = the pause control only. Read: GET play/room/effective?game=&session= (+layers) or gameroom_core.effective()/effective_for_chat().
 - Sessions ARE chats: state stored as a chat-scoped row (key `game:<id>`) — keep state JSON-serializable; saves follow the chat (rename/private-encrypt/delete), survive plugin rename, never survive changing the game id. Private (vault-locked) session: host reads no state, refuses writes LOUDLY, AI seat fails closed.
-- Actions prefixed `_` are silent system verbs (checkpoints, state sync): no talk line, no AI turn. Real-time games checkpoint at natural boundaries; keep snapshots small.
-- Ship: sign (`python tools/sign_plugin.py <plugin>`), restart, expect log `[GAMES] Game registered: '<id>' from '<plugin>'`.
+- Actions prefixed `_` are silent system verbs (checkpoints, state sync): no talk line, no AI turn; the host strips the `_`, so the engine matches the bare name. Real-time games checkpoint at natural boundaries; keep snapshots small.
+- Streamed files (video, ROM, thumbnails): a route with `media: true` (GETs unmetered) returning a `FileResponse` (HTTP Range). A `<video>` stage has no canvas, so the board deposits its own frames + text (`ctx.deposit`); the room's grabber deposits frames only and would wipe the text.
+- Ship: a game RUNS ONLY FROM A SIGNED PLUGIN (keyholders sign; signing.md). An unsigned game plugin registers (log `[GAMES] Game registered: '<id>' from '<plugin>'`) but its engine is refused even with unsigned plugins allowed; unsigned games are planned, not there yet.
+- Device screens: a room can be CAST to a board's screen (frames, with a fit / stretch / cover picker), and a turn game can be PLAYED from a touch screen (taps are moves through the same act / start / new-session doors; refused for a private session). Details: section="Cast: the stage on a board's glass" and section="The glass: a table on a board's touch screen".

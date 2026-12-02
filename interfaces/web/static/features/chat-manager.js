@@ -6,6 +6,7 @@ import { getElements, getIsProc, setHistLen, refresh } from '../core/state.js';
 import { updateScene, updateSendButtonLLM } from './scene.js';
 import { applyTrimColor } from './chat-settings.js';
 import { cancelPendingSave, flushPendingSave } from '../views/chat.js';
+import { saveJson } from '../shared/download.js';
 
 let _listPaintSeq = 0;
 let _listRetryTimer = null;
@@ -69,6 +70,9 @@ export async function handleChatChange() {
         // activateChat already returns settings - no need for separate getChatSettings call
         const result = await api.activateChat(selectedChat);
         const settings = result?.settings || {};
+        // Before the transcript paints: the stage (surface/stage.js) must close
+        // before a private chat's history appears beside it, not after.
+        chatSelect?.dispatchEvent(new CustomEvent('chat-switching', { detail: { chat: selectedChat, settings } }));
 
         const len = await refresh(false);
         setHistLen(len);
@@ -120,9 +124,9 @@ export async function handleNewChat() {
     } catch (e) {
         console.error('Failed to create chat:', e);
         if (e.message.includes('already exists')) {
-            alert(`Chat already exists! Try a different name.`);
+            ui.showToast('A chat with that name already exists. Pick a different name.', 'error');
         } else {
-            alert(`Failed to create chat: ${e.message}`);
+            ui.showToast(`Couldn't create the chat. ${e.message}`, 'error');
         }
     }
 }
@@ -140,17 +144,21 @@ export async function handleDeleteChat() {
     const displayName = chatSelect.options[chatSelect.selectedIndex].text;
     if (!confirm(`Delete "${displayName}"?\n\nThis will permanently remove the chat history AND any custom settings for this chat.`)) return;
     
+    // No pre-move to 'default': the SERVER picks where the pointer lands
+    // (history._safe_landing) and publishes chat_switched. A hardcoded
+    // 'default' bricked delete whenever default was sealed in the vault
+    // (Teri 2026-11-07). A refused delete moved nothing, so there's nothing
+    // to roll back — the picker just re-adopts server truth.
     try {
-        await api.activateChat('default');
         await api.deleteChat(selectedChat);
-        await populateChatDropdown();
-        chatSelect.value = 'default';
+        await populateChatDropdown({ forceAdopt: true });
         const len = await refresh(false);
         setHistLen(len);
         ui.forceScrollToBottom();   // the user asked for this transcript — land at the bottom
     } catch (e) {
         console.error('Failed to delete chat:', e);
-        alert(`Failed to delete chat: ${e.message}`);
+        ui.showToast(`Couldn't delete the chat. ${e.message}`, 'error');
+        await populateChatDropdown({ forceAdopt: true });
     }
 }
 
@@ -168,7 +176,7 @@ export async function handleClearChat() {
         ui.showToast('Chat cleared', 'success');
     } catch (e) {
         console.error('Failed to clear chat:', e);
-        ui.showToast('Failed to clear chat', 'error');
+        ui.showToast(`Couldn't clear the chat. ${e.message}`, 'error');
     }
 }
 
@@ -179,19 +187,11 @@ export async function handleExportChat() {
     try {
         const data = await api.fetchRawHistory();
         const chatName = chatSelect.value || 'chat';
-        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `${chatName}_export.json`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        saveJson(`${chatName}_export.json`, data);
         ui.showToast('Chat exported', 'success');
     } catch (e) {
         console.error('Failed to export chat:', e);
-        ui.showToast('Failed to export chat', 'error');
+        ui.showToast(`Couldn't export the chat. ${e.message}`, 'error');
     }
 }
 
@@ -212,7 +212,7 @@ export async function handleImportFile(e) {
         // Support both raw array and {messages: []} format
         const messages = Array.isArray(data) ? data : data.messages;
         if (!messages || !Array.isArray(messages)) {
-            ui.showToast('Invalid chat format', 'error');
+            ui.showToast("That file isn't a chat export. Pick a .json file saved with Export in the chat menu.", 'error');
             return;
         }
         
@@ -223,7 +223,9 @@ export async function handleImportFile(e) {
         ui.showToast(`Imported ${messages.length} messages`, 'success');
     } catch (e) {
         console.error('Failed to import chat:', e);
-        ui.showToast('Failed to import chat', 'error');
+        ui.showToast(e instanceof SyntaxError
+            ? "That file isn't a chat export. Pick a .json file saved with Export in the chat menu."
+            : `Couldn't import the chat. ${e.message}`, 'error');
     } finally {
         e.target.value = '';
     }
@@ -266,7 +268,7 @@ export async function handleRestart() {
         showRestartingScreen();
     } catch (e) {
         console.error('Restart failed:', e);
-        alert('Restart request failed: ' + e.message);
+        ui.showToast(`Couldn't restart Sapphire. ${e.message}`, 'error');
     }
 }
 

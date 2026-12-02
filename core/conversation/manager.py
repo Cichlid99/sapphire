@@ -16,6 +16,10 @@ from core.conversation.driver import ConversationDriver
 
 logger = logging.getLogger(__name__)
 
+# A browser socket that drops without an Off is held this long for the tab to
+# reconnect and resume — no mode exit, no wakeword flap. A dead tab still ends.
+BROWSER_GRACE_S = 45
+
 
 class ConversationManager:
     def __init__(self, system, gate=None, source_factory=None):
@@ -29,6 +33,9 @@ class ConversationManager:
         # ears (and can run local/browser mode concurrently). session_id -> record.
         self.external = {}
         self._external_lock = threading.Lock()     # slot-cap check races endpoint threads
+        self._parked = None                        # browser source waiting out BROWSER_GRACE_S
+        self._park_timer = None
+        self._park_lock = threading.RLock()        # WS loop, the timer, and stop() all touch it
 
     def _default_local_source(self, driver, gate):
         import config
@@ -73,6 +80,26 @@ class ConversationManager:
                           getattr(config, "CONVERSATION_VAD_THRESHOLD", 0.5))
         return SpeechGate(threshold=threshold)
 
+    def remember(self, mode):
+        """Persist the Off/Local/Browser switch's choice so a restart resumes it.
+        Callers record deliberate choices only — a drop or a dead tab is not 'off'."""
+        import config
+        if getattr(config, "CONVERSATION_LAST_MODE", "off") == mode:
+            return                                 # browser reconnects re-confirm; skip the disk write
+        from core.settings_manager import settings
+        settings.set("CONVERSATION_LAST_MODE", mode, persist=True)
+
+    def resume(self):
+        """Boot: bring local mode back if it was on at shutdown. Browser mode
+        resumes from its own tab (it owns the mic), so there is nothing to do here."""
+        import config
+        if getattr(config, "CONVERSATION_LAST_MODE", "off") != "local":
+            return
+        logger.info("[CONV] resuming local conversation mode (it was on at shutdown)")
+        if not self.start_local():
+            logger.warning("[CONV] local conversation mode did not resume — "
+                           "it needs wakeword on and a free mic; it will try again next boot")
+
     @property
     def active(self):
         return bool(getattr(self.system, "conversation_mode_enabled", False))
@@ -108,10 +135,31 @@ class ConversationManager:
             **kw,
         )
 
+    def _refuse_without_stt(self):
+        """Conversation mode is speech in, speech out: with speech recognition
+        off every utterance was heard and dropped without a word. Refuse to
+        start, and say why (self.refused, a toast and a notification)."""
+        self.refused = ""
+        from core.stt.stt_null import NullWhisperClient
+        if not isinstance(getattr(self.system, "whisper_client", None), NullWhisperClient):
+            return False
+        self.refused = ("Conversation mode needs speech recognition, and it is off. "
+                        "Pick a speech-to-text provider in Settings › STT, then try again.")
+        logger.warning(f"[CONV] not started: {self.refused}")
+        try:
+            from core import notify
+            notify.notify("Conversation mode did not start", 'warning', self.refused, source='conversation',
+                          key='conversation-no-stt', go={'view': 'settings', 'tab': 'stt'})
+        except Exception as e:
+            logger.debug(f"[CONV] notice skipped: {e}")
+        return True
+
     def start_local(self):
         """Enter true speech mode on the local mic. Returns True if active."""
         if self.active:
             return True
+        if self._refuse_without_stt():
+            return False
         self.driver = self._build_driver()
         gate = self._build_gate()
 
@@ -129,7 +177,7 @@ class ConversationManager:
         it onto its asyncio loop. Returns the BrowserConversationSource (the route
         pumps PCM/control into it) or None if the mode couldn't start.
         """
-        if self.active:
+        if self.active or self._refuse_without_stt():
             return None
         self.driver = self._build_driver()
         gate = self._build_gate()
@@ -144,6 +192,60 @@ class ConversationManager:
         ok = self.system.enter_conversation_mode_external(acquire, source_label="browser")
         logger.info(f"[CONV] start_browser -> {'ON' if ok else 'failed'}")
         return src if ok else None
+
+    def park_browser(self, src):
+        """The browser WS dropped without an Off: keep the mode, hold `src` for
+        BROWSER_GRACE_S. False if src no longer owns the mode (already replaced/off)."""
+        with self._park_lock:
+            if self.system.conversation_session is not src:
+                return False
+            self._unpark()
+            src.detach()
+            self._parked = src
+            self._park_timer = threading.Timer(BROWSER_GRACE_S, self._park_expired, args=(src,))
+            self._park_timer.daemon = True
+            self._park_timer.start()
+        logger.info(f"[CONV] browser session parked — waiting {BROWSER_GRACE_S}s for the tab to reconnect")
+        return True
+
+    def adopt_browser(self, send_fn):
+        """A new socket takes the browser session over, with no stop/start (no
+        mode or wakeword flap). A parked session resumes. A live one is taken
+        from its socket - another tab, or this tab back before the server saw
+        its old socket die (half-open: the client's retry often wins that
+        race) - which is cut mid-turn and told bye. Returns the session, or
+        None when there is no browser session to adopt."""
+        from core.conversation.browser_source import BrowserConversationSource
+        with self._park_lock:
+            src = self.system.conversation_session
+            if not isinstance(src, BrowserConversationSource):
+                return None
+            parked = self._parked is src
+            self._unpark()
+            if not parked:
+                old = src._send
+                src.detach()
+                old({"type": "bye"})
+            src.resume(send_fn)
+        logger.info(f"[CONV] browser session {'resumed' if parked else 'taken over by a new socket'}")
+        return src
+
+    def _unpark(self):
+        """Caller holds _park_lock."""
+        if self._park_timer is not None:
+            self._park_timer.cancel()
+        self._parked = self._park_timer = None
+
+    def _park_expired(self, src):
+        # check + stop under one lock: a tab reconnecting right now either
+        # resumed first (we bail) or waits and starts fresh after this stop
+        with self._park_lock:
+            if self._parked is not src:
+                return
+            self._unpark()
+            logger.info(f"[CONV] browser tab didn't reconnect within {BROWSER_GRACE_S}s — ending conversation mode")
+            if self.system.conversation_session is src:
+                self.stop()
 
     def start_external(self, source_ctor, chat_name=None, source_label="external",
                        session_id=None, tuning=None, tts_split=None):
@@ -222,6 +324,8 @@ class ConversationManager:
         """Exit the OPERATOR's true speech mode and restore wakeword (idempotent).
         External sessions (phone calls) are untouched — they end individually via
         stop_external()."""
+        with self._park_lock:
+            self._unpark()
         self.system.exit_conversation_mode()
         if self.driver is not None:
             self.driver.reset()
