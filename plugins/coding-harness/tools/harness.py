@@ -36,6 +36,11 @@ DEFAULTS = {
     'output_limit': 6000,
     'max_timeout': 300,
     'blacklist': "rm -rf /\n--no-preserve-root\nmkfs\ndd if=/dev\n:(){ :|:& };:\n> /dev/sda\nchmod -R 777 /\ninit 0\ninit 6\nrm -rf ~\nrm -rf $HOME\nrm -rf \"$HOME\"",
+    # Extra folders the sandbox also allows, beyond working_dir - newline-
+    # separated absolute paths. Added 2026-11-07 so local-model chats can
+    # reach John's memory vault (S:\AI\Personal Assistant\astra-memory),
+    # the same access Astra's own local brain has.
+    'extra_dirs': r'S:\AI\Personal Assistant\astra-memory',
 }
 
 READ_WINDOW = 500            # default lines per read_file call
@@ -171,6 +176,24 @@ def _workdir(settings):
     return wd
 
 
+def _allowed_roots(settings):
+    """working_dir plus every configured extra_dir - the folders the
+    sandbox allows. Relative paths in a tool call still resolve against
+    working_dir specifically (see _resolve); extra_dirs only matter for
+    ABSOLUTE paths reaching outside it (e.g. the memory vault)."""
+    roots = [_workdir(settings)]
+    raw = _setting(settings, 'extra_dirs')
+    lines = raw.split('\n') if isinstance(raw, str) else (raw or [])
+    for line in lines:
+        line = str(line).strip()
+        if not line:
+            continue
+        p = Path(os.path.normpath(os.path.expanduser(line)))
+        if p not in roots:
+            roots.append(p)
+    return roots
+
+
 def _resolve(settings, path_str=None):
     """Resolve a tool path against the working dir; enforce the sandbox.
 
@@ -184,10 +207,13 @@ def _resolve(settings, path_str=None):
         p = wd / p
     p = Path(os.path.normpath(str(p)))
     if _setting(settings, 'sandbox'):
-        if p != wd and wd not in p.parents:
+        roots = _allowed_roots(settings)
+        if not any(p == r or r in p.parents for r in roots):
+            allowed = ', '.join(str(r) for r in roots)
             raise HarnessError(
-                f"{path_str} is outside the working directory ({wd}). "
-                f"Sandbox is on — use relative paths, or turn it off in "
+                f"{path_str} is outside the folders this tool may touch "
+                f"({allowed}). Sandbox is on — use a relative path, add "
+                f"the folder to extra_dirs, or turn sandbox off in "
                 f"Settings > Plugins > Coding Harness.")
     return p, wd
 
