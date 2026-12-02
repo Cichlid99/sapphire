@@ -75,3 +75,10 @@ tools/wardrobe/
 # Wakeword Maker's data folder (recordings, datasets, models): big, and kept out of backups too
 /wakeword/
 tools/avatar
+# Local-only launcher scripts and saved chats (John's personal machine setup + private content)
+chats/
+close_sapphire.ps1
+close_sapphire.ps1.bak*
+minimize_startup_windows.ps1
+start_sapphire.bat
+
